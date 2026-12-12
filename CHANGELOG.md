@@ -6,6 +6,8 @@ All notable changes to `tsuka` are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-12
+
 ### Added
 
 - Whole-program semantic linter for TypeScript built in Rust on top of `tsrs` (TypeScript 7), with byte-identical deterministic output across single- and multi-threaded runs.
@@ -18,3 +20,6 @@ All notable changes to `tsuka` are documented here. The format follows
 - Pretty terminal reporter (`--format text`, `--color auto|always|never`, `NO_COLOR`-aware) showing source snippets, caret underlines, `= evidence:`, `= fix:`, and `= legit if:` escape hatches, alongside machine-readable `--format json`.
 - Closed-world public-API awareness reading `package.json` entry points (`exports`, `main`, `module`, `types`, `typings`) across single packages and monorepo workspaces.
 - Prebuilt native binaries via `@onemorelint/tsuka` on npm (`npx @onemorelint/tsuka check`) and GitHub Releases for macOS (arm64, x64), Linux (x64, arm64 glibc), and Windows (x64).
+
+[unreleased]: https://github.com/OneMoreLint/tsuka/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/OneMoreLint/tsuka/releases/tag/v0.1.0
