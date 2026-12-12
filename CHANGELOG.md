@@ -1,0 +1,20 @@
+# Changelog
+
+All notable changes to `tsuka` are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
+[Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+
+- Whole-program semantic linter for TypeScript built in Rust on top of `tsrs` (TypeScript 7), with byte-identical deterministic output across single- and multi-threaded runs.
+- 12 corpus-validated rules targeting structural and AI-generated slop:
+  - Hollow layers: `pass-through`, `single-impl-abstraction`.
+  - Overwide interfaces: `invariant-argument`, `overwide-contract`, `speculative-generic`, `unused-contract-member`, `undistinguished-error`.
+  - Duplication: `semantic-clone`.
+  - State and layers: `field-leak`, `write-only-state`, `module-cycle`.
+  - Tests: `time-in-test`.
+- Pretty terminal reporter (`--format text`, `--color auto|always|never`, `NO_COLOR`-aware) showing source snippets, caret underlines, `= evidence:`, `= fix:`, and `= legit if:` escape hatches, alongside machine-readable `--format json`.
+- Closed-world public-API awareness reading `package.json` entry points (`exports`, `main`, `module`, `types`, `typings`) across single packages and monorepo workspaces.
+- Prebuilt native binaries via `@onemorelint/tsuka` on npm (`npx @onemorelint/tsuka check`) and GitHub Releases for macOS (arm64, x64), Linux (x64, arm64 glibc), and Windows (x64).

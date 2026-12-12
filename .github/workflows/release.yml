@@ -1,49 +1,111 @@
 name: Release
 
+# Releasing is a dispatch, not a tag push. The workflow cuts the changelog entry and
+# stamps the version, tests and builds every target, and only then commits, tags, and
+# publishes — so the tag always points at a commit containing its own changelog and
+# manifests, and a failed build leaves main untouched. Pushing a tag by hand does nothing.
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, without the leading v (for example 0.1.0)"
+        required: true
+        type: string
 
 permissions:
   contents: read
+
+# Two releases must never interleave: both push main.
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check-version:
-    name: Verify version & tests
+  prepare:
+    name: Cut changelog & verify
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.version.outputs.version }}
+      version: ${{ steps.meta.outputs.version }}
+      base_sha: ${{ steps.meta.outputs.base_sha }}
+      dist_tag: ${{ steps.meta.outputs.dist_tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
 
-      - name: Check tag matches Cargo.toml version
-        id: version
+      - name: Record base commit and dist-tag
+        id: meta
+        env:
+          VERSION: ${{ inputs.version }}
         run: |
-          TAG_VERSION="${GITHUB_REF_NAME#v}"
-          CARGO_VERSION=$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)
-          echo "Tag version:   ${TAG_VERSION}"
-          echo "Cargo version: ${CARGO_VERSION}"
-          if [ "${TAG_VERSION}" != "${CARGO_VERSION}" ]; then
-            echo "::error::Git tag (${GITHUB_REF_NAME}) does not match Cargo.toml workspace version (${CARGO_VERSION})"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "base_sha=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
+          case "${VERSION}" in
+            *-*) echo "dist_tag=next" >> "${GITHUB_OUTPUT}" ;;
+            *)   echo "dist_tag=latest" >> "${GITHUB_OUTPUT}" ;;
+          esac
+
+      # First, because it validates the version format and refuses to release when
+      # [Unreleased] in CHANGELOG.md says nothing.
+      - name: Cut the changelog
+        env:
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: .github/scripts/cut-changelog.sh "${{ inputs.version }}" "$(date -u +%Y-%m-%d)"
+
+      - name: Check the version is free
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          if git rev-parse -q --verify "refs/tags/v${VERSION}" >/dev/null; then
+            echo "Tag v${VERSION} already exists. Delete it, or pick another version." >&2
             exit 1
           fi
-          echo "version=${TAG_VERSION}" >> "${GITHUB_OUTPUT}"
+          if gh release view "v${VERSION}" >/dev/null 2>&1; then
+            echo "Release v${VERSION} already exists." >&2
+            exit 1
+          fi
+
+      - name: Stamp version in Cargo.toml, Cargo.lock, and npm/tsuka/package.json
+        run: .github/scripts/set-version.sh "${{ inputs.version }}"
+
+      - name: Extract release notes from CHANGELOG.md
+        run: .github/scripts/release-notes.sh "${{ inputs.version }}" > release-notes.md
 
       - name: Install Rust toolchain
         run: rustup show active-toolchain
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run tests
+      - name: Format check
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Test
         run: cargo test --locked
+
+      - name: Upload prepared release files
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-patch
+          path: |
+            CHANGELOG.md
+            Cargo.toml
+            Cargo.lock
+            npm/tsuka/package.json
+            release-notes.md
+          if-no-files-found: error
+          retention-days: 1
 
   build:
     name: Build (${{ matrix.target }})
-    needs: check-version
+    needs: prepare
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -51,13 +113,13 @@ jobs:
         include:
           - target: aarch64-apple-darwin
             pkg: darwin-arm64
-            os: macos-14
+            os: macos-latest
             archive: tar.gz
             binary: tsuka
             native: true
           - target: x86_64-apple-darwin
             pkg: darwin-x64
-            os: macos-14
+            os: macos-latest
             archive: tar.gz
             binary: tsuka
             native: false
@@ -80,7 +142,15 @@ jobs:
             binary: tsuka.exe
             native: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.base_sha }}
+
+      - name: Apply stamped version manifests
+        uses: actions/download-artifact@v8
+        with:
+          name: release-patch
+          path: .
 
       - name: Install Rust toolchain and target
         shell: bash
@@ -109,7 +179,7 @@ jobs:
         shell: bash
         run: |
           ACTUAL=$("target/${{ matrix.target }}/release/${{ matrix.binary }}" --version | tr -d '\r')
-          EXPECTED="tsuka ${{ needs.check-version.outputs.version }}"
+          EXPECTED="tsuka ${{ needs.prepare.outputs.version }}"
           echo "Binary reported: ${ACTUAL}"
           test "${ACTUAL}" = "${EXPECTED}"
 
@@ -130,7 +200,7 @@ jobs:
             -DestinationPath "tsuka-${{ matrix.target }}.zip"
 
       - name: Upload binary for npm packaging
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: bin-${{ matrix.pkg }}
           path: target/${{ matrix.target }}/release/${{ matrix.binary }}
@@ -138,26 +208,68 @@ jobs:
           retention-days: 1
 
       - name: Upload archive for GitHub Release
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: archive-${{ matrix.target }}
           path: tsuka-${{ matrix.target }}.${{ matrix.archive }}
           if-no-files-found: error
           retention-days: 1
 
-  github-release:
-    name: Create GitHub Release
-    needs: [check-version, build]
+  publish-release:
+    name: Commit, tag & GitHub Release
+    needs: [prepare, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Download prepared release files
+        uses: actions/download-artifact@v8
+        with:
+          name: release-patch
+          path: release-patch
+
       - name: Download release archives
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: archive-*
           merge-multiple: true
           path: release-assets
+
+      # Nothing has been pushed until here, so a red build costs a workflow run and
+      # nothing else. Fails rather than rebasing if main moved meanwhile: the binaries
+      # above were built from base_sha, not from a later commit.
+      - name: Commit the changelog, manifests, and tag
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+        run: |
+          if [ "$(git rev-parse HEAD)" != "${BASE_SHA}" ]; then
+            echo "::error::main moved while the release was building; re-run the workflow."
+            exit 1
+          fi
+
+          cp release-patch/CHANGELOG.md CHANGELOG.md
+          cp release-patch/Cargo.toml Cargo.toml
+          cp release-patch/Cargo.lock Cargo.lock
+          cp release-patch/npm/tsuka/package.json npm/tsuka/package.json
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add CHANGELOG.md Cargo.toml Cargo.lock npm/tsuka/package.json
+          if git diff --cached --quiet; then
+            echo "Changelog and manifests were already current for ${VERSION}."
+          else
+            git commit -m "Cut ${VERSION} in the changelog and manifests"
+            git push origin main
+          fi
+
+          git tag -a "v${VERSION}" -m "${VERSION}"
+          git push origin "v${VERSION}"
 
       - name: Generate SHA256SUMS.txt
         run: |
@@ -165,34 +277,45 @@ jobs:
           sha256sum tsuka-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
-      - name: Publish GitHub Release
+      - name: Publish the GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" release-assets/* --clobber
-          else
-            gh release create "${GITHUB_REF_NAME}" release-assets/* \
-              --title "${GITHUB_REF_NAME}" \
-              --generate-notes
-          fi
+          EXTRA_FLAGS=()
+          case "${VERSION}" in
+            *-*) EXTRA_FLAGS+=(--prerelease) ;;
+          esac
+
+          gh release create "v${VERSION}" release-assets/* \
+            --title "v${VERSION}" \
+            --notes-file release-patch/release-notes.md \
+            "${EXTRA_FLAGS[@]}"
 
   publish-npm:
     name: Publish to npm
-    needs: [check-version, build, github-release]
+    needs: [prepare, build, publish-release]
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      # Required for npm provenance and Trusted Publishing (OIDC).
       id-token: write
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
         with:
-          node-version: 24
+          ref: v${{ needs.prepare.outputs.version }}
+
+      # Deliberately no registry-url here. It makes setup-node write an .npmrc
+      # that conflicts with OIDC authentication once Trusted Publishing is enabled.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      # Trusted publishing needs a recent CLI; the one bundled with Node may lag.
+      - run: npm install -g npm@latest
 
       - name: Download built binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: bin-*
           path: artifacts
@@ -200,24 +323,25 @@ jobs:
       - name: Prepare npm packages
         run: |
           node scripts/prepare-npm.mjs \
-            --version "${{ needs.check-version.outputs.version }}" \
+            --version "${{ needs.prepare.outputs.version }}" \
             --artifacts artifacts \
             --out dist-npm
 
       - name: Publish npm packages
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          NPM_DIST_TAG: ${{ needs.prepare.outputs.dist_tag }}
         run: |
           set -euo pipefail
-          VERSION="${{ needs.check-version.outputs.version }}"
 
-          # Uses NPM_TOKEN when present; automatically falls back to npm Trusted Publishing (OIDC)
-          # once configured on npmjs.com and NPM_TOKEN is removed from repository secrets.
+          # Uses NPM_TOKEN while present; automatically switches to npm Trusted Publishing
+          # (OIDC) once configured on npmjs.com and NPM_TOKEN is removed from repo secrets.
           if [ -n "${NPM_TOKEN:-}" ]; then
             printf '//registry.npmjs.org/:_authToken=%s\n' "${NPM_TOKEN}" > ~/.npmrc
           fi
 
-          echo "Using npm $(npm --version)"
+          echo "Using npm $(npm --version), dist-tag=${NPM_DIST_TAG}"
 
           publish_pkg() {
             local dir="$1"
@@ -228,7 +352,7 @@ jobs:
               return 0
             fi
             echo "Publishing ${name}@${VERSION}..."
-            (cd "${dir}" && npm publish --provenance --access public)
+            (cd "${dir}" && npm publish --provenance --access public --tag "${NPM_DIST_TAG}")
           }
 
           for pkg in darwin-arm64 darwin-x64 linux-x64-gnu linux-arm64-gnu win32-x64; do
