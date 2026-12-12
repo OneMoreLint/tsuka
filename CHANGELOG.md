@@ -6,6 +6,8 @@ All notable changes to `tsuka` are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-12
+
 ### Fixed
 
 - `field-leak`: writes to a value typed via a mapped type (`{ [K in keyof typeof shape]: ... }`, `z.infer`, `Partial<T>`) or `typeof obj` are no longer reported as mutations of the exported `const` object or class they were derived from.
@@ -30,5 +32,6 @@ All notable changes to `tsuka` are documented here. The format follows
 - Closed-world public-API awareness reading `package.json` entry points (`exports`, `main`, `module`, `types`, `typings`) across single packages and monorepo workspaces.
 - Prebuilt native binaries via `@onemorelint/tsuka` on npm (`npx @onemorelint/tsuka check`) and GitHub Releases for macOS (arm64, x64), Linux (x64, arm64 glibc), and Windows (x64).
 
-[unreleased]: https://github.com/OneMoreLint/tsuka/compare/v0.1.0...HEAD
+[unreleased]: https://github.com/OneMoreLint/tsuka/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/OneMoreLint/tsuka/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/OneMoreLint/tsuka/releases/tag/v0.1.0
