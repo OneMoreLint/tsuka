@@ -3,20 +3,22 @@
 </p>
 
 <p align="center">
-  <strong>Whole-program semantic linter for TypeScript, written in Rust on top of <a href="https://github.com/oxc-project/tsrs">tsrs</a> (TypeScript 7).</strong>
+  <strong>Deterministic TypeScript linter against AI slop — whole-program semantic analysis in Rust for coding agents and teams.</strong>
 </p>
 
 <p align="center">
   <a href="#install--usage">Install &amp; Usage</a> &nbsp;·&nbsp;
   <a href="#why-tsuka">Why tsuka?</a> &nbsp;·&nbsp;
   <a href="#rules">Rules (12)</a> &nbsp;·&nbsp;
-  <a href="#cli-reference">CLI &amp; Agents</a> &nbsp;·&nbsp;
+  <a href="#using-with-coding-agents">Coding Agents</a> &nbsp;·&nbsp;
   <a href="#development">Development</a>
 </p>
 
 ---
 
-`tsuka` catches the structural slop that per-file linters and dead-code tools cannot see: hollow pass-through wrappers, nullable contracts no caller ever passes `null` to, parameters that never vary, single-implementation interfaces, speculative generics, alpha-renamed clones, leaked class state, real runtime import cycles, and flaky test clocks.
+Coding agents routinely produce code that passes `tsc`, ESLint, and tests while quietly accumulating structural slop: hollow pass-through wrappers, defensive `| null` contracts no caller ever passes `null` to, invariant parameters, single-implementation interfaces, speculative generics, alpha-renamed clones, leaked class state, runtime import cycles, and flaky test clocks.
+
+`tsuka` catches that whole-program slop **deterministically** in Rust (built on [`tsrs`](https://github.com/oxc-project/tsrs), TypeScript 7) — no LLM-as-a-judge, no flaky review comments, byte-identical output on every run. Every finding gives your agent (or developer) the exact proof (`= evidence:`), the concrete refactor (`= fix:`), and the escape hatch (`= legit if:`).
 
 ```text
 error[overwide-contract]: `user` of `greet` admits `null` or `undefined`, but no call passes either
@@ -37,15 +39,31 @@ error[overwide-contract]: `user` of `greet` admits `null` or `undefined`, but no
 
 ## Install & Usage
 
-### 1. Install
+### 1. Run directly with `npx` (recommended)
 
-Install directly with Cargo (`rustup` automatically picks up the toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml)):
+No Rust toolchain required — `@onemorelint/tsuka` ships prebuilt native binaries for macOS (arm64, x64), Linux (x64, arm64 glibc), and Windows (x64):
+
+```bash
+# Run immediately in any TypeScript project
+npx @onemorelint/tsuka check
+
+# Or install globally / as a devDependency
+npm install -D @onemorelint/tsuka
+npx tsuka check
+```
+
+<details>
+<summary><strong>Other install methods (Cargo, GitHub Releases, source)</strong></summary>
+
+**Prebuilt binaries:** Download the standalone binary for your platform from [GitHub Releases](https://github.com/OneMoreLint/tsuka/releases).
+
+**Cargo** (`rustup` automatically picks up the toolchain pinned in [`rust-toolchain.toml`](rust-toolchain.toml)):
 
 ```bash
 cargo install --git https://github.com/OneMoreLint/tsuka tsuka
 ```
 
-Or clone and install from source:
+**From source:**
 
 ```bash
 git clone https://github.com/OneMoreLint/tsuka.git
@@ -53,13 +71,15 @@ cd tsuka
 cargo install --path crates/tsuka
 ```
 
-### 2. Run on any TypeScript project
+</details>
+
+### 2. Common commands
 
 Point `tsuka` at any directory with a `tsconfig.json` (defaults to `.`):
 
 ```bash
 # Lint the current project
-tsuka check
+npx @onemorelint/tsuka check
 
 # Lint a specific repo or monorepo package
 tsuka check path/to/project
@@ -102,8 +122,8 @@ If a check can be written per-file without cross-file types or a closed world, `
 
 ### Core guarantees
 
-- **Whole-program, at Rust speed.** Built on `tsrs` (TypeScript 7). Analyzes 8.4M+ LOC across 19 real repositories in ~12 seconds with byte-identical output across 1 or N threads.
-- **Proof, fix, and escape hatch.** Every finding prints the exact code span, full `= evidence:`, a concrete `= fix:`, and a `= legit if:` line explaining when the code is actually justified.
+- **100% deterministic, zero LLM guesswork.** Built on `tsrs` (TypeScript 7) in Rust using ordered structures only — byte-identical findings across 1 or N threads, analyzing 8.4M+ LOC across 19 repositories in ~12 seconds.
+- **Agent-ready diagnostics.** Every finding prints the exact code span, full `= evidence:`, a concrete `= fix:`, and a `= legit if:` escape hatch so coding agents fix the underlying architecture instead of silencing warnings.
 - **Closed-world aware.** Reads `package.json` (`exports`, `main`, `module`, `types`, including monorepo workspace packages) so public library APIs are never flagged as internal slop.
 - **Tests count as variation.** If a test passes a different value or mocks an interface, `tsuka` recognizes the seam and stays silent.
 
@@ -160,7 +180,13 @@ usage: tsuka check [<project>] [--format text|json] [--color auto|always|never] 
 
 ### Using with coding agents
 
-When piped (non-TTY), `tsuka` automatically strips ANSI escapes while keeping concise source snippets, or emits structured JSON with `--format json`. Because every finding ships with `= evidence:`, `= fix:`, and `= legit if:`, coding agents can fix the underlying design issue instead of working around a lint error.
+`tsuka` is designed to sit inside an agent's verification loop right next to `tsc` and tests. When piped (non-TTY), it automatically strips ANSI escapes while keeping compact source snippets — or emits structured JSON with `--format json`. Because every finding carries `= evidence:`, `= fix:`, and `= legit if:`, agents fix the structural issue instead of adding suppressions.
+
+Drop this line into your `AGENTS.md` or `CLAUDE.md`:
+
+```markdown
+After TypeScript changes, run `npx @onemorelint/tsuka check` and resolve structural findings (or verify `= legit if:` applies).
+```
 
 ---
 

@@ -1,0 +1,238 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-version:
+    name: Verify version & tests
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check tag matches Cargo.toml version
+        id: version
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          CARGO_VERSION=$(awk -F'"' '/^version = "/ { print $2; exit }' Cargo.toml)
+          echo "Tag version:   ${TAG_VERSION}"
+          echo "Cargo version: ${CARGO_VERSION}"
+          if [ "${TAG_VERSION}" != "${CARGO_VERSION}" ]; then
+            echo "::error::Git tag (${GITHUB_REF_NAME}) does not match Cargo.toml workspace version (${CARGO_VERSION})"
+            exit 1
+          fi
+          echo "version=${TAG_VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install Rust toolchain
+        run: rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --locked
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: check-version
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            pkg: darwin-arm64
+            os: macos-14
+            archive: tar.gz
+            binary: tsuka
+            native: true
+          - target: x86_64-apple-darwin
+            pkg: darwin-x64
+            os: macos-14
+            archive: tar.gz
+            binary: tsuka
+            native: false
+          - target: x86_64-unknown-linux-gnu
+            pkg: linux-x64-gnu
+            os: ubuntu-22.04
+            archive: tar.gz
+            binary: tsuka
+            native: true
+          - target: aarch64-unknown-linux-gnu
+            pkg: linux-arm64-gnu
+            os: ubuntu-22.04
+            archive: tar.gz
+            binary: tsuka
+            native: false
+          - target: x86_64-pc-windows-msvc
+            pkg: win32-x64
+            os: windows-latest
+            archive: zip
+            binary: tsuka.exe
+            native: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain and target
+        shell: bash
+        run: |
+          rustup show active-toolchain
+          rustup target add ${{ matrix.target }}
+
+      - name: Install Linux arm64 cross-linker
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release binary
+        shell: bash
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin tsuka
+
+      - name: Smoke test binary
+        if: matrix.native
+        shell: bash
+        run: |
+          ACTUAL=$("target/${{ matrix.target }}/release/${{ matrix.binary }}" --version | tr -d '\r')
+          EXPECTED="tsuka ${{ needs.check-version.outputs.version }}"
+          echo "Binary reported: ${ACTUAL}"
+          test "${ACTUAL}" = "${EXPECTED}"
+
+      - name: Package tar.gz archive
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          tar -czf "tsuka-${{ matrix.target }}.tar.gz" \
+            -C "target/${{ matrix.target }}/release" \
+            "${{ matrix.binary }}"
+
+      - name: Package zip archive
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          Compress-Archive `
+            -Path "target\${{ matrix.target }}\release\${{ matrix.binary }}" `
+            -DestinationPath "tsuka-${{ matrix.target }}.zip"
+
+      - name: Upload binary for npm packaging
+        uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.pkg }}
+          path: target/${{ matrix.target }}/release/${{ matrix.binary }}
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload archive for GitHub Release
+        uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ matrix.target }}
+          path: tsuka-${{ matrix.target }}.${{ matrix.archive }}
+          if-no-files-found: error
+          retention-days: 1
+
+  github-release:
+    name: Create GitHub Release
+    needs: [check-version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum tsuka-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" release-assets/* --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" release-assets/* \
+              --title "${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi
+
+  publish-npm:
+    name: Publish to npm
+    needs: [check-version, build, github-release]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Download built binaries
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          path: artifacts
+
+      - name: Prepare npm packages
+        run: |
+          node scripts/prepare-npm.mjs \
+            --version "${{ needs.check-version.outputs.version }}" \
+            --artifacts artifacts \
+            --out dist-npm
+
+      - name: Publish npm packages
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.check-version.outputs.version }}"
+
+          # Uses NPM_TOKEN when present; automatically falls back to npm Trusted Publishing (OIDC)
+          # once configured on npmjs.com and NPM_TOKEN is removed from repository secrets.
+          if [ -n "${NPM_TOKEN:-}" ]; then
+            printf '//registry.npmjs.org/:_authToken=%s\n' "${NPM_TOKEN}" > ~/.npmrc
+          fi
+
+          echo "Using npm $(npm --version)"
+
+          publish_pkg() {
+            local dir="$1"
+            local name
+            name=$(node -p "require('./${dir}/package.json').name")
+            if npm view "${name}@${VERSION}" version >/dev/null 2>&1; then
+              echo "Skipping ${name}@${VERSION} (already published)"
+              return 0
+            fi
+            echo "Publishing ${name}@${VERSION}..."
+            (cd "${dir}" && npm publish --provenance --access public)
+          }
+
+          for pkg in darwin-arm64 darwin-x64 linux-x64-gnu linux-arm64-gnu win32-x64; do
+            publish_pkg "dist-npm/${pkg}"
+          done
+
+          publish_pkg "dist-npm/tsuka"

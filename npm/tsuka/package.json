@@ -1,0 +1,50 @@
+{
+  "name": "@onemorelint/tsuka",
+  "version": "0.1.0",
+  "description": "Deterministic TypeScript linter against AI slop — whole-program semantic checks in Rust built to keep coding agents and teams shipping clean architecture.",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/OneMoreLint/tsuka.git",
+    "directory": "npm/tsuka"
+  },
+  "homepage": "https://github.com/OneMoreLint/tsuka#readme",
+  "bugs": {
+    "url": "https://github.com/OneMoreLint/tsuka/issues"
+  },
+  "keywords": [
+    "typescript",
+    "linter",
+    "ai-slop",
+    "coding-agents",
+    "deterministic",
+    "semantic-analysis",
+    "static-analysis",
+    "code-quality",
+    "architecture",
+    "rust",
+    "tsrs",
+    "tsuka"
+  ],
+  "bin": {
+    "tsuka": "bin/tsuka.js"
+  },
+  "files": [
+    "bin/tsuka.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "optionalDependencies": {
+    "@onemorelint/tsuka-darwin-arm64": "0.1.0",
+    "@onemorelint/tsuka-darwin-x64": "0.1.0",
+    "@onemorelint/tsuka-linux-x64-gnu": "0.1.0",
+    "@onemorelint/tsuka-linux-arm64-gnu": "0.1.0",
+    "@onemorelint/tsuka-win32-x64": "0.1.0"
+  }
+}

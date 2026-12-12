@@ -3,9 +3,12 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
+description = "Deterministic TypeScript linter against AI slop — whole-program semantic checks in Rust for coding agents and teams."
+license = "MIT"
+repository = "https://github.com/OneMoreLint/tsuka"
 publish = false
 
 [workspace.dependencies]
@@ -26,3 +29,6 @@ disallowed_types = "deny"
 
 [profile.dev]
 debug = false
+
+[profile.release]
+strip = true
