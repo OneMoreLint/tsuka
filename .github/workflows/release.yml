@@ -329,17 +329,10 @@ jobs:
 
       - name: Publish npm packages
         env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
           VERSION: ${{ needs.prepare.outputs.version }}
           NPM_DIST_TAG: ${{ needs.prepare.outputs.dist_tag }}
         run: |
           set -euo pipefail
-
-          # Uses NPM_TOKEN while present; automatically switches to npm Trusted Publishing
-          # (OIDC) once configured on npmjs.com and NPM_TOKEN is removed from repo secrets.
-          if [ -n "${NPM_TOKEN:-}" ]; then
-            printf '//registry.npmjs.org/:_authToken=%s\n' "${NPM_TOKEN}" > ~/.npmrc
-          fi
 
           echo "Using npm $(npm --version), dist-tag=${NPM_DIST_TAG}"
 

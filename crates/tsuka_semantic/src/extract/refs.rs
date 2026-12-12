@@ -1,5 +1,5 @@
 use tsrs_ast::{self as ast, Kind, Node, Symbol, SymbolFlags};
-use tsrs_checker::types::ContextFlags;
+use tsrs_checker::types::{ContextFlags, ObjectFlags, TypeFlags};
 use tsrs_core::P;
 
 use super::{Extractor, key_of_declaration, location, resolve_alias, string_literal};
@@ -74,9 +74,12 @@ impl Extractor<'_> {
         } else {
             None
         };
-        let fresh =
-            member && kinds.contains(&RefKind::Write) && parent.expression().is_some_and(|object| self.fresh(object));
-        self.add_refs(symbol, kinds, import, identifier, from_class, fresh);
+        let member_write = member && kinds.contains(&RefKind::Write);
+        let object = member_write.then(|| parent.expression()).flatten();
+        let receiver = object.and_then(|object| self.receiver(object));
+        let fresh = object.is_some_and(|object| self.fresh(object));
+        let mapped_receiver = object.is_some_and(|object| self.is_mapped_receiver(object));
+        self.add_refs(symbol, kinds, import, identifier, from_class, receiver, fresh, mapped_receiver);
     }
 
     /// Whether `identifier` reaches its target through a static `import` in this file, and whether that import is
@@ -115,6 +118,7 @@ impl Extractor<'_> {
         }
     }
 
+    #[expect(clippy::too_many_arguments, reason = "internal helper packing all fields of a Ref")]
     fn add_refs(
         &mut self,
         symbol: P<Symbol>,
@@ -122,7 +126,9 @@ impl Extractor<'_> {
         import: Import,
         node: P<Node>,
         from_class: Option<SymbolKey>,
+        receiver: Option<SymbolKey>,
         fresh: bool,
+        mapped_receiver: bool,
     ) {
         let at = location(self.root, node);
         for to in self.keys(symbol) {
@@ -133,7 +139,9 @@ impl Extractor<'_> {
                     import,
                     at: at.clone(),
                     from_class: from_class.clone(),
+                    receiver: receiver.clone(),
                     fresh,
+                    mapped_receiver,
                 });
             }
         }
@@ -212,7 +220,9 @@ impl Extractor<'_> {
                 import: Import::None,
                 at,
                 from_class: None,
+                receiver: None,
                 fresh: false,
+                mapped_receiver: false,
             });
         }
     }
@@ -232,6 +242,36 @@ impl Extractor<'_> {
 
     fn class_around(&self, node: P<Node>) -> Option<SymbolKey> {
         ast::get_containing_class(node).and_then(|class| key_of_declaration(self.root, class))
+    }
+
+    /// The declared symbol of a property access receiver (`obj` in `obj.prop` or `ns.obj` in `ns.obj.prop`).
+    fn receiver(&mut self, object: P<Node>) -> Option<SymbolKey> {
+        let object = ast::skip_parentheses(object);
+        let target = match object.kind() {
+            Kind::Identifier => object,
+            Kind::PropertyAccessExpression => object.name()?,
+            _ => return None,
+        };
+        self.resolve(target)?.declarations().first().and_then(|&decl| key_of_declaration(self.root, decl))
+    }
+
+    /// Whether `object`'s non-nullable type is a mapped type (or a union of mapped types). Properties of mapped
+    /// types inherit declarations from their source object or class without referring to an instance of it.
+    fn is_mapped_receiver(&mut self, object: P<Node>) -> bool {
+        let is_mapped = |ty: P<tsrs_checker::Type>| {
+            ty.flags().intersects(TypeFlags::Object)
+                && ty.object_flags().intersects(ObjectFlags::Mapped | ObjectFlags::ReverseMapped)
+        };
+        let raw = self.checker.get_type_at_location(object);
+        let ty = self.checker.get_non_nullable_type(raw);
+        if is_mapped(ty) {
+            return true;
+        }
+        if ty.flags().intersects(TypeFlags::Union) {
+            let constituents = ty.types();
+            return !constituents.is_empty() && constituents.iter().all(|&member| is_mapped(member));
+        }
+        false
     }
 
     /// Whether `object` is a variable that the code around it has just set to a new object.
@@ -308,7 +348,7 @@ impl Extractor<'_> {
         else {
             return;
         };
-        self.add_refs(symbol, &[RefKind::Implements], Import::None, literal, None, false);
+        self.add_refs(symbol, &[RefKind::Implements], Import::None, literal, None, None, false, false);
     }
 
     /// A call of a collection method that changes the collection: `a.items.push(x)` changes `items`,
@@ -340,7 +380,7 @@ impl Extractor<'_> {
             },
             Kind::Identifier => {
                 if let Some(symbol) = self.resolve(receiver) {
-                    self.add_refs(symbol, &[RefKind::Mutate], Import::None, receiver, None, false);
+                    self.add_refs(symbol, &[RefKind::Mutate], Import::None, receiver, None, None, false, false);
                 }
                 return;
             }
@@ -353,8 +393,10 @@ impl Extractor<'_> {
             return;
         };
         let from_class = self.class_around(access);
+        let receiver_key = self.receiver(object);
         let fresh = self.fresh(object);
-        self.add_refs(symbol, &[RefKind::Mutate], Import::None, name, from_class, fresh);
+        let mapped_receiver = self.is_mapped_receiver(object);
+        self.add_refs(symbol, &[RefKind::Mutate], Import::None, name, from_class, receiver_key, fresh, mapped_receiver);
     }
 
     pub(super) fn destructured(&mut self, element: P<Node>) {

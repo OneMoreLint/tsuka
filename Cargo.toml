@@ -29,6 +29,3 @@ disallowed_types = "deny"
 
 [profile.dev]
 debug = false
-
-[profile.release]
-strip = true

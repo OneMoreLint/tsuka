@@ -6,6 +6,15 @@ All notable changes to `tsuka` are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `field-leak`: writes to a value typed via a mapped type (`{ [K in keyof typeof shape]: ... }`, `z.infer`, `Partial<T>`) or `typeof obj` are no longer reported as mutations of the exported `const` object or class they were derived from.
+- `write-only-state`: writes through mapped-type receivers (`Partial<C>`) are no longer counted as writes to the underlying class field.
+
+### Changed
+
+- Keep symbol tables in release binaries (removed `strip = true`) so crash backtraces stay readable.
+
 ## [0.1.0] - 2026-12-12
 
 ### Added

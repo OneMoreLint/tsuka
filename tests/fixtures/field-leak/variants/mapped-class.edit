@@ -1,0 +1,12 @@
+A write to a mapped type derived from a class (`Partial<Queue>`) does not mutate a `Queue` instance.
+
+--- src/main.ts
+export function enqueue(queue: Queue, item: string): void {
+  queue.items.push(item);
+  queue.limit = 20;
+}
++++
+export function enqueue(patch: Partial<Queue>, item: string): void {
+  patch.items?.push(item);
+  patch.limit = 20;
+}

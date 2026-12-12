@@ -19,16 +19,18 @@ pub fn check(index: &Index) -> Vec<Finding> {
             if index.is_public(&shared.key) {
                 continue;
             }
-            let changes: Vec<&Location> = std::iter::once(&shared.key)
-                .chain(&shared.properties)
-                .flat_map(|key| index.refs_of(key))
-                .filter(|reference| {
-                    matches!(reference.kind, RefKind::Write | RefKind::Mutate)
-                        && reference.at.file != shared.key.file
-                        && !index.in_test(&reference.at)
-                })
-                .map(|reference| &reference.at)
-                .collect();
+            let direct = index.refs_of(&shared.key).iter().filter(|reference| {
+                matches!(reference.kind, RefKind::Write | RefKind::Mutate)
+                    && reference.at.file != shared.key.file
+                    && !index.in_test(&reference.at)
+            });
+            let property_writes = shared.properties.iter().flat_map(|key| index.refs_of(key)).filter(|reference| {
+                matches!(reference.kind, RefKind::Write | RefKind::Mutate)
+                    && reference.receiver.as_ref() == Some(&shared.key)
+                    && reference.at.file != shared.key.file
+                    && !index.in_test(&reference.at)
+            });
+            let changes: Vec<&Location> = direct.chain(property_writes).map(|reference| &reference.at).collect();
             if changes.is_empty() {
                 continue;
             }
@@ -74,6 +76,7 @@ fn class_leaks(index: &Index, class: &Class) -> Vec<Finding> {
                 kinds.contains(&reference.kind)
                     && reference.at.file != class.key.file
                     && !reference.fresh
+                    && !reference.mapped_receiver
                     && !index.in_test(&reference.at)
                     && !inside(index, &class.key, reference.from_class.as_ref())
             })

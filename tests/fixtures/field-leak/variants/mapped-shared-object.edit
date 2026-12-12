@@ -1,0 +1,19 @@
+A write to a value of a mapped type derived from an exported const object does not change that object.
+
+--- src/config.ts
+export const settings = { verbose: false, retries: 1 };
++++
+export const settings = { verbose: false, retries: 1 };
+type Out<T> = { [K in keyof T]: T[K] extends number ? number : boolean };
+export type SettingsOut = Out<typeof settings>;
+--- src/main.ts
+import { handlers, settings } from "./config.js";
++++
+import { handlers, settings, type SettingsOut } from "./config.js";
+--- src/main.ts
+settings.verbose = true;
++++
+export function setVerbose(out: SettingsOut): SettingsOut {
+  out.verbose = true;
+  return out;
+}

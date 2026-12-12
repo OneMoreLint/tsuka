@@ -87,9 +87,15 @@ pub struct Ref {
     pub at: Location,
     /// For a member reference, the innermost class whose body the reference is written in.
     pub from_class: Option<SymbolKey>,
+    /// For a member write or mutation, the declared symbol of the receiver expression (`obj` in `obj.prop = x`
+    /// or `ns.obj` in `ns.obj.prop = x`).
+    pub receiver: Option<SymbolKey>,
     /// A member is written or changed on an object that the enclosing function, or the module, has just created
     /// with `new` or an object literal and holds in a variable.
     pub fresh: bool,
+    /// A member is written or changed on a value whose type is a mapped type (such as `Partial<T>`, `Pick<T, ...>`,
+    /// or `{ [K in keyof T]: ... }`), which borrows property declarations from `T` without being an instance of it.
+    pub mapped_receiver: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

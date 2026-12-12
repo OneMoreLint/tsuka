@@ -1,0 +1,18 @@
+A write to a value typed with `typeof settings` does not change `settings` itself.
+
+--- src/config.ts
+export const settings = { verbose: false, retries: 1 };
++++
+export const settings = { verbose: false, retries: 1 };
+export type Settings = typeof settings;
+--- src/main.ts
+import { handlers, settings } from "./config.js";
++++
+import { handlers, settings, type Settings } from "./config.js";
+--- src/main.ts
+settings.verbose = true;
++++
+export function setVerbose(copy: Settings): Settings {
+  copy.verbose = true;
+  return copy;
+}

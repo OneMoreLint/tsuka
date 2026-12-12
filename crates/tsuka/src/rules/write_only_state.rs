@@ -38,7 +38,11 @@ pub fn check(index: &Index) -> Vec<Finding> {
 
 /// `exported` is what an entry point would have to export for the state to be read outside the project.
 fn write_only(index: &Index, key: &SymbolKey, at: &Location, name: &str, exported: &str) -> Option<Finding> {
-    let refs = index.refs_of(key);
+    let refs: Vec<_> = index
+        .refs_of(key)
+        .iter()
+        .filter(|reference| !(reference.mapped_receiver && reference.kind == RefKind::Write))
+        .collect();
     if refs.is_empty() || refs.iter().any(|reference| reference.kind != RefKind::Write) {
         return None;
     }
