@@ -1,0 +1,8 @@
+`getUser` takes a narrower type than `findUser`, so it says something `findUser` does not.
+
+--- src/repo.ts
+export function findUser(id: string): User {
+  return { id };
++++
+export function findUser(id: string | number): User {
+  return { id: String(id) };

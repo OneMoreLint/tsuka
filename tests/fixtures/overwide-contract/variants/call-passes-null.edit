@@ -1,0 +1,6 @@
+A call passes `null`, so `user` must admit it.
+
+--- src/main.ts
+greet(bob, "?")
++++
+greet(null, "?")

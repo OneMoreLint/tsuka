@@ -1,0 +1,10 @@
+No class implements the interface: it describes data, and that is for other tools.
+
+--- src/plugins.ts
+export class Analytics implements Plugin {
++++
+export class Analytics {
+--- src/plugins.ts
+export class Telemetry implements Plugin {
++++
+export class Telemetry {

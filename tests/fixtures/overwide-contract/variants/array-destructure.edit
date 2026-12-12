@@ -1,0 +1,9 @@
+Array destructuring (`const [row] = rows`) may yield `undefined` at run time when `noUncheckedIndexedAccess` is off.
+
+--- src/main.ts
+const bob: User = { id: "2", name: "Bob" };
+console.log(greet(ada, "!"), greet(bob, "?"), requireUser("1"));
++++
+const list: User[] = [{ id: "2", name: "Bob" }];
+const [bob] = list;
+console.log(greet(ada, "!"), greet(bob, "?"), requireUser("1"));

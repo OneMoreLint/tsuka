@@ -1,0 +1,6 @@
+The object is spread, so every field is read.
+
+--- src/counter.ts
+  return new Counter("runs").increment();
++++
+  return Object.keys({ ...new Counter("runs") }).length;

@@ -1,0 +1,6 @@
+A default value is a decision of the wrapper.
+
+--- src/service.ts
+export function createCache(size: number): Cache {
++++
+export function createCache(size: number = 10): Cache {

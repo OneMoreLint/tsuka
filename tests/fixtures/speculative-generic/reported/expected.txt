@@ -1,0 +1,29 @@
+error[speculative-generic]: type parameter `T` of `firstOf` is `Item` in every use
+  --> src/collections.ts:5:17
+   = evidence: 3 uses, tests included, give `T` the type `Item`: src/main.ts:16:3, src/main.ts:17:3, src/main.ts:18:3
+   = evidence: `firstOf` is not passed around as a value and is not reachable from an entry point
+   = fix: replace `T` with `Item` in `firstOf` and remove the type parameter
+   = legit if: code outside the project uses `firstOf` with other types; then export it from an entry point
+
+error[speculative-generic]: type parameter `T` of `Box` is `string` in every use
+  --> src/collections.ts:9:14
+   = evidence: 3 uses, tests included, give `T` the type `string`: src/main.ts:19:3, src/main.ts:20:3, src/main.ts:21:3
+   = evidence: `Box` is not passed around as a value and is not reachable from an entry point
+   = fix: replace `T` with `string` in `Box` and remove the type parameter
+   = legit if: code outside the project uses `Box` with other types; then export it from an entry point
+
+error[single-impl-abstraction]: `Source` has one implementation, `Clock`
+  --> src/collections.ts:21:18
+   = evidence: `Clock` at src/collections.ts:25:14 is its only implementation; no other class, object literal, assertion or type argument makes one, tests included
+   = evidence: `Source` is not reachable from an entry point
+   = evidence: named as a type at src/main.ts:3:25, src/main.ts:7:28
+   = fix: name `Clock` where `Source` is named, and remove `Source`
+   = legit if: a second implementation is planned, or code outside the project implements `Source`; then export it from an entry point
+
+error[speculative-generic]: type parameter `T` of `Source` is `number` in every use
+  --> src/collections.ts:21:18
+   = evidence: 3 uses, tests included, give `T` the type `number`: src/collections.ts:25:31, src/main.ts:3:25, src/main.ts:7:28
+   = evidence: `Source` is not passed around as a value and is not reachable from an entry point
+   = fix: replace `T` with `number` in `Source` and remove the type parameter
+   = legit if: code outside the project uses `Source` with other types; then export it from an entry point
+

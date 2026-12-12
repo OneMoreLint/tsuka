@@ -1,0 +1,23 @@
+error[unused-contract-member]: no member of `Plugin` is used through `Plugin`
+  --> src/plugins.ts:1:18
+   = evidence: `Analytics`, `Telemetry` implement `Plugin`, but no code, tests included, reaches a member through it or reads one by name from a value of another type
+   = evidence: `Plugin` is not reachable from an entry point
+   = fix: remove `Plugin` and its `implements` clauses; where it is named as a type, name the classes
+   = legit if: code outside the project uses the classes through `Plugin`; then export it from an entry point
+
+error[unused-contract-member]: `Store.clear` is never used through `Store`
+  --> src/store.ts:4:3
+   = evidence: `MemoryStore`, `NoStore` implement `Store`, but no code, tests included, reaches `clear` through it or reads `clear` by name from a value of another type
+   = evidence: code uses `clear` on the classes directly, at src/main.ts:14:8
+   = evidence: `Store` is not reachable from an entry point
+   = fix: remove `clear` from `Store`; the classes keep it
+   = legit if: code outside the project calls `clear` through `Store`; then export `Store` from an entry point
+
+error[unused-contract-member]: `Store.size` is never used through `Store`
+  --> src/store.ts:5:3
+   = evidence: `MemoryStore`, `NoStore` implement `Store`, but no code, tests included, reaches `size` through it or reads `size` by name from a value of another type
+   = evidence: nothing uses `size` on `MemoryStore`, `NoStore` either
+   = evidence: `Store` is not reachable from an entry point
+   = fix: remove `size` from `Store` and from the classes
+   = legit if: code outside the project calls `size` through `Store`; then export `Store` from an entry point
+

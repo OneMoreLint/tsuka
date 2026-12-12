@@ -1,0 +1,11 @@
+`clear` is called by name on a value of another type that the store is passed as.
+
+--- src/main.ts
+function remember(store: Store, key: string): string {
++++
+function reset(target: { clear(): void }): void {
+  target.clear();
+}
+
+function remember(store: Store, key: string): string {
+  reset(store);

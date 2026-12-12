@@ -1,0 +1,7 @@
+A class without methods is a plain record.
+
+--- src/queue.ts
+  next(): string | undefined {
+    return this.items.length < this.limit ? this.items.shift() : undefined;
+  }
++++

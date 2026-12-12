@@ -1,0 +1,17 @@
+The only uses are in another generic that passes its own type parameter on, so the type is open.
+
+--- src/main.ts
+  firstOf([a, b]),
+  firstOf([b]),
+  firstOf([c]),
++++
+  firstTwo([a]),
+  firstTwo([{ id: "4", extra: true }]),
+--- src/main.ts
+console.log(sample(new Clock()), readTwice(new Clock()));
++++
+console.log(sample(new Clock()), readTwice(new Clock()));
+
+function firstTwo<U extends Item>(items: U[]): [U | undefined, U | undefined] {
+  return [firstOf(items), firstOf(items.slice(1))];
+}

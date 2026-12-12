@@ -1,0 +1,7 @@
+A setup file, with no test cases of its own, turns on fake timers for every test.
+
+--- test/setup.ts
++++
+declare const vi: { useFakeTimers(): void };
+
+vi.useFakeTimers();

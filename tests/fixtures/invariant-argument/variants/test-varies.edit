@@ -1,0 +1,7 @@
+A test passes another value: the parameter is a seam for tests.
+
+--- test/api.test.ts
++++
+import { fetchUser } from "../src/api.js";
+
+fetchUser("t", 0);

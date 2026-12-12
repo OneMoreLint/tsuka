@@ -1,0 +1,28 @@
+Accessing a property or method on an object typed with `import type` does not create a runtime import edge.
+
+--- src/a.ts
+export const PREFIX = "#";
+
+export function label(id: number): string {
+  return format(id).trim();
+}
++++
+export class Prefix {
+  value = "#";
+}
+
+export function label(id: number): string {
+  return format(id, new Prefix()).trim();
+}
+--- src/b.ts
+import { PREFIX } from "./a.js";
+
+export function format(id: number): string {
+  return `${PREFIX}${id}`;
+}
++++
+import type { Prefix } from "./a.js";
+
+export function format(id: number, prefix: Prefix): string {
+  return `${prefix.value}${id}`;
+}

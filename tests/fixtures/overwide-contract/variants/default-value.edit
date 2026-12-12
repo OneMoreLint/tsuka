@@ -1,0 +1,6 @@
+A parameter with a default value is left to invariant-argument.
+
+--- src/users.ts
+punctuation?: string
++++
+punctuation: string | undefined = "!"

@@ -1,0 +1,6 @@
+The wrapper changes an argument on the way.
+
+--- src/service.ts
+  return new Cache(size);
++++
+  return new Cache(size * 2);

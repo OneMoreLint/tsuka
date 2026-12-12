@@ -1,0 +1,6 @@
+A call leaves `punctuation` out.
+
+--- src/main.ts
+greet(bob, "?")
++++
+greet(bob)

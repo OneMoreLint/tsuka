@@ -1,0 +1,7 @@
+error[invariant-argument]: every call of `open` passes `true` as `secure`
+  --> packages/lib/src/connect.ts:5:50
+   = evidence: production calls: packages/lib/src/connect.ts:2:10, packages/lib/src/connect.ts:2:35
+   = evidence: tests do not vary it; `open` is not reachable from an entry point and is never used as a value
+   = fix: remove `secure` and use `true` inside `open`
+   = legit if: callers outside this project need other values; then export `open` from an entry point
+

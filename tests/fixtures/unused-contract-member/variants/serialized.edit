@@ -1,0 +1,7 @@
+The store is serialized, so every member is read.
+
+--- src/main.ts
+  store.set(key, "seen");
++++
+  store.set(key, "seen");
+  console.log(JSON.stringify(store));

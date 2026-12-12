@@ -1,0 +1,116 @@
+use std::collections::BTreeSet;
+
+use tsuka_semantic::facts::{Function, SymbolKey, Target};
+
+use super::list_locations;
+use crate::Finding;
+use crate::index::Index;
+
+pub(super) const RULE: &str = "pass-through";
+
+pub fn check(index: &Index) -> Vec<Finding> {
+    let wrapped: BTreeSet<&SymbolKey> = index
+        .functions
+        .values()
+        .filter_map(|function| match &forward_target(function)? {
+            Target::Workspace(key) => Some(key),
+            Target::External(_) => None,
+        })
+        .collect();
+    index
+        .functions
+        .values()
+        .filter(|function| forward_target(function).is_some() && !wrapped.contains(&function.key))
+        .filter_map(|head| report(index, head))
+        .collect()
+}
+
+/// A deprecated wrapper is kept for old callers on purpose.
+fn forward_target(function: &Function) -> Option<&Target> {
+    function.forward.as_ref().filter(|_| !function.deprecated).map(|forward| &forward.target)
+}
+
+/// Reports the chain of wrappers that starts at `head`, which no other wrapper calls.
+fn report(index: &Index, head: &Function) -> Option<Finding> {
+    let mut chain = vec![head];
+    let mut target = forward_target(head)?;
+    while let Target::Workspace(key) = target
+        && let Some(&next) = index.functions.get(key)
+        && let Some(next_target) = forward_target(next)
+        && !chain.iter().any(|seen| seen.key == next.key)
+    {
+        chain.push(next);
+        target = next_target;
+    }
+    let last = chain.last().and_then(|function| function.forward.as_ref())?;
+    let target_name = match target {
+        Target::Workspace(key) => key.name.as_str(),
+        Target::External(text) => text.as_str(),
+    };
+    let call = if last.construct { format!("new {target_name}") } else { target_name.to_string() };
+    let names: Vec<&str> = chain.iter().map(|function| function.key.name.as_str()).collect();
+    let head_name = names[0];
+
+    // A `new Class(...)` factory passed around as a value cannot be replaced with `new Class`.
+    if last.construct && index.used_as_value(&head.key) {
+        return None;
+    }
+
+    let in_chain =
+        |key: &Option<SymbolKey>| key.as_ref().is_some_and(|key| chain.iter().any(|function| &function.key == key));
+    let callers: Vec<_> = chain
+        .iter()
+        .flat_map(|function| index.calls_of(&function.key))
+        .filter(|call| !in_chain(&call.from))
+        .map(|call| &call.at)
+        .collect();
+    if is_test_seam_name(head_name) && callers.iter().all(|at| index.in_test(at)) {
+        return None;
+    }
+
+    let fix = if index.is_public(&head.key) {
+        // A public factory, or a public name for a library function, is an API decision the rule leaves alone.
+        if last.construct || matches!(target, Target::External(_)) {
+            return None;
+        }
+        if head_name == target_name {
+            format!("re-export `{target_name}` directly instead of wrapping it")
+        } else {
+            format!("re-export `{target_name}` as `{head_name}` instead of wrapping it")
+        }
+    } else {
+        let removed = names.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ");
+        format!("call `{call}` directly and remove {removed}")
+    };
+    let message = if chain.len() == 1 {
+        if let Target::Workspace(key) = target
+            && head_name == target_name
+            && key.file != head.key.file
+        {
+            format!("`{head_name}` only passes its arguments to `{call}` in `{}`", key.file)
+        } else {
+            format!("`{head_name}` only passes its arguments to `{call}`")
+        }
+    } else {
+        format!("`{head_name}` only passes its arguments on: {} → {call}", names.join(" → "))
+    };
+
+    let mut evidence = vec![format!("parameter and return types are identical to those of `{call}`")];
+    if !callers.is_empty() {
+        evidence.push(format!("callers: {}", list_locations(callers.into_iter())));
+    }
+    let legit_if = match target {
+        Target::Workspace(_) => format!(
+            "callers must not depend on `{target_name}` directly, for example because it belongs to another layer"
+        ),
+        Target::External(_) => format!(
+            "callers must not depend on the library behind `{target_name}`; then give `{head_name}` types of its own"
+        ),
+    };
+    Some(Finding { rule: RULE, at: head.at.clone(), message, evidence, fix, legit_if })
+}
+
+fn is_test_seam_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with("fortesting") || lower.ends_with("fortest") || lower.ends_with("fortests")
+}

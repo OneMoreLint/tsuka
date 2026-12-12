@@ -1,0 +1,9 @@
+Calling a member on an inferred union of implementing classes is a polymorphic use of that member.
+
+--- src/main.ts
+memory.clear();
++++
+function pickStore(flag: boolean) {
+  return flag ? memory : new NoStore();
+}
+pickStore(true).clear();

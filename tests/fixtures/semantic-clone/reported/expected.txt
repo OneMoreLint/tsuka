@@ -1,0 +1,6 @@
+error[semantic-clone]: `showTotal` repeats the logic of `formatPrice` in src/billing/price.ts
+  --> src/cart/total.ts:1:14
+   = evidence: with locals renamed, the parameters and body match `formatPrice` at src/billing/price.ts:1:17; both use the same declarations
+   = fix: call `formatPrice` from `src/billing/price.ts` instead, and remove `showTotal`
+   = legit if: the copies are meant to change apart, for example in features owned by different teams
+

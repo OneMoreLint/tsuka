@@ -1,0 +1,6 @@
+The calls pass the same object, which is state rather than a constant.
+
+--- src/api.ts
+export const RETRIES = 3;
++++
+export const RETRIES = { count: 3 };

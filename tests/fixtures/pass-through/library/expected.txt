@@ -1,0 +1,6 @@
+error[pass-through]: `calculate` only passes its arguments to `compute`
+  --> src/index.ts:3:17
+   = evidence: parameter and return types are identical to those of `compute`
+   = fix: re-export `compute` as `calculate` instead of wrapping it
+   = legit if: callers must not depend on `compute` directly, for example because it belongs to another layer
+

@@ -1,0 +1,20 @@
+The error carries a field of its own that callers read.
+
+--- src/errors.ts
+export class NotFoundError extends Error {}
++++
+export class NotFoundError extends Error {
+  constructor(readonly id: string) {
+    super(id);
+  }
+}
+--- src/main.ts
+  throw new NotFoundError(id);
+}
++++
+  throw new NotFoundError(id);
+}
+
+export function missingId(error: NotFoundError): string {
+  return error.id;
+}

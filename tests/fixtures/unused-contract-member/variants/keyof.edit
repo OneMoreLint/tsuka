@@ -1,0 +1,8 @@
+The member names are read through `keyof`.
+
+--- src/store.ts
+export class MemoryStore implements Store {
++++
+export const commands: (keyof Store)[] = ["clear"];
+
+export class MemoryStore implements Store {

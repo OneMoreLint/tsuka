@@ -1,0 +1,17 @@
+A nested local closure (such as an event listener or React `useEffectEvent` wrapper) is not a hollow layer.
+
+--- src/service.ts
+export const loadUser = (id: string): User => getUser(id);
++++
+export function bindLoader(): (id: string) => User {
+  const loadUser = (id: string): User => getUser(id);
+  return loadUser;
+}
+--- src/main.ts
+import { loadUser, createCache, log } from "./service.js";
+
+loadUser("1");
++++
+import { bindLoader, createCache, log } from "./service.js";
+
+bindLoader()("1");

@@ -1,0 +1,1 @@
+- error[write-only-state]: `Counter.label` is written but never read

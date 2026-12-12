@@ -1,0 +1,17 @@
+A caller tells the error apart by the name it sets.
+
+--- src/main.ts
+  throw new NotFoundError(id);
+}
++++
+  throw new NotFoundError(id);
+}
+
+export function tryFind(id: string): string | null {
+  try {
+    return find(id);
+  } catch (error) {
+    if ((error as Error).name === "ValidationError") return null;
+    throw error;
+  }
+}

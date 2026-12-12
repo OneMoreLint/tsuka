@@ -1,0 +1,6 @@
+An argument of type `any` may be `null`.
+
+--- src/main.ts
+const bob: User = { id: "2", name: "Bob" };
++++
+declare const bob: any;

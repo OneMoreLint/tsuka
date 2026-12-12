@@ -1,0 +1,15 @@
+error[single-impl-abstraction]: abstract class `Handler` has one subclass, `UpperHandler`
+  --> src/handlers.ts:1:23
+   = evidence: `UpperHandler` at src/handlers.ts:9:14 is its only implementation; no other class, object literal, assertion or type argument makes one, tests included
+   = evidence: `Handler` is not reachable from an entry point
+   = fix: move the members of `Handler` into `UpperHandler` and remove `Handler`
+   = legit if: a second implementation is planned, or code outside the project implements `Handler`; then export it from an entry point
+
+error[single-impl-abstraction]: `UserRepository` has one implementation, `MemoryUserRepository`
+  --> src/users.ts:6:18
+   = evidence: `MemoryUserRepository` at src/users.ts:11:14 is its only implementation; no other class, object literal, assertion or type argument makes one, tests included
+   = evidence: `UserRepository` is not reachable from an entry point
+   = evidence: named as a type at src/signup.ts:3:31
+   = fix: name `MemoryUserRepository` where `UserRepository` is named, and remove `UserRepository`
+   = legit if: a second implementation is planned, or code outside the project implements `UserRepository`; then export it from an entry point
+

@@ -1,0 +1,23 @@
+error[overwide-contract]: `requireUser` declares `User | undefined`, but never returns `null` or `undefined`
+  --> src/users.ts:8:42
+   = evidence: every `return` gives a value whose type rules out `null` and `undefined`, and the end of the body is unreachable
+   = evidence: `requireUser` is not reachable from an entry point
+   = fix: remove `null` and `undefined` from the return type of `requireUser`, and the checks callers make on its result
+   = legit if: a missing result is part of the contract and an implementation that returns one is planned
+
+error[overwide-contract]: `user` of `greet` admits `null` or `undefined`, but no call passes either
+  --> src/users.ts:14:23
+   = evidence: 2 calls, tests included, pass a value whose type rules out `null` and `undefined`: src/main.ts:5:13, src/main.ts:5:30
+   = evidence: `greet` is not passed around as a value and is not reachable from an entry point
+   = evidence: these checks of `user` are then dead: src/users.ts:15:7, src/users.ts:16:16
+   = fix: remove `null` and `undefined` from the type of `user`, and remove the checks
+   = legit if: callers outside the project leave it out; then export `greet` from an entry point
+
+error[overwide-contract]: `punctuation` of `greet` is optional, but every call passes it
+  --> src/users.ts:14:42
+   = evidence: 2 calls, tests included, pass a value whose type rules out `null` and `undefined`: src/main.ts:5:13, src/main.ts:5:30
+   = evidence: `greet` is not passed around as a value and is not reachable from an entry point
+   = evidence: these checks of `punctuation` are then dead: src/users.ts:16:29
+   = fix: make `punctuation` required, and remove the checks
+   = legit if: callers outside the project leave it out; then export `greet` from an entry point
+

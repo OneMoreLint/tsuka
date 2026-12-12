@@ -1,0 +1,15 @@
+A field that no method of the class reads is not part of its invariant.
+
+--- src/queue.ts
+  next(): string | undefined {
+    return this.items.length < this.limit ? this.items.shift() : undefined;
+  }
++++
+  next(): string | undefined {
+    return this.items.shift();
+  }
+--- src/main.ts
+  queue.limit = 20;
++++
+  queue.limit = 20;
+  console.log(queue.limit);

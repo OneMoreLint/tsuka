@@ -1,0 +1,6 @@
+A call leaves `unit` out, so its default is used.
+
+--- src/page.ts
+format(n, "s")
++++
+format(n)

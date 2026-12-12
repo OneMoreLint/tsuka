@@ -1,0 +1,18 @@
+The member repeats one that a base interface declares, and that one is used.
+
+--- src/plugins.ts
+export interface Plugin {
+  setup(): void;
+}
++++
+export interface Startable {
+  setup(): void;
+}
+
+export interface Plugin extends Startable {
+  setup(): void;
+}
+
+export function start(plugin: Startable): void {
+  plugin.setup();
+}

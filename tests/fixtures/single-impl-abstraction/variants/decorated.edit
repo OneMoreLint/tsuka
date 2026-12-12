@@ -1,0 +1,9 @@
+A framework works with the decorated abstract class.
+
+--- src/handlers.ts
+export abstract class Handler {
++++
+function injectable(_class: unknown, _context: ClassDecoratorContext) {}
+
+@injectable
+export abstract class Handler {

@@ -1,0 +1,13 @@
+Uses only in tests do not show that production code fixes the type parameter.
+
+--- src/main.ts
+  firstOf([a, b]),
+  firstOf([b]),
+  firstOf([c]),
++++
+--- test/collections.test.ts
++++
+import { firstOf, type Item } from "../src/collections.js";
+
+const x: Item = { id: "1" };
+console.log(firstOf([x]), firstOf([x]), firstOf([x]));

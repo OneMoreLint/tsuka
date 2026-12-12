@@ -1,0 +1,6 @@
+An empty `{}` options default is not flagged as unused when callers pass option objects.
+
+--- src/page.ts
+draw("box") + draw("circle")
++++
+draw("box", { color: "red" }) + draw("circle", { color: "blue" })

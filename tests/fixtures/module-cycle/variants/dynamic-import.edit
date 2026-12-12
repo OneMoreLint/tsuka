@@ -1,0 +1,21 @@
+A dynamic `import()` does not create a static module-load cycle.
+
+--- src/b.ts
+import { PREFIX } from "./a.js";
+
+export function format(id: number): string {
+  return `${PREFIX}${id}`;
+}
++++
+export async function format(id: number): Promise<string> {
+  const { PREFIX } = await import("./a.js");
+  return `${PREFIX}${id}`;
+}
+--- src/a.ts
+export function label(id: number): string {
+  return format(id).trim();
+}
++++
+export async function label(id: number): Promise<string> {
+  return (await format(id)).trim();
+}

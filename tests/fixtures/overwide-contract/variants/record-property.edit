@@ -1,0 +1,10 @@
+A property read through an index signature may be missing, whatever its type says.
+
+--- src/main.ts
+greet(bob, "?")
++++
+greet(team.bob, "?")
+--- src/main.ts
+const bob: User = { id: "2", name: "Bob" };
++++
+const team: Record<string, User> = {};

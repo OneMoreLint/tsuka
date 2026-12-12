@@ -1,0 +1,5 @@
+One call says nothing about the next one.
+
+--- src/page.ts
+  fetchUser("b", 3);
++++

@@ -1,0 +1,1 @@
+- error[single-impl-abstraction]: abstract class `Handler` has one subclass, `UpperHandler`

@@ -1,0 +1,12 @@
+A test tells the error apart.
+
+--- test/main.test.ts
++++
+import { NotFoundError } from "../src/errors.js";
+import { find } from "../src/main.js";
+
+try {
+  find("a");
+} catch (error) {
+  if (!(error instanceof NotFoundError)) throw error;
+}

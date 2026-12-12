@@ -1,0 +1,35 @@
+error[field-leak]: `settings` is changed from other modules
+  --> src/config.ts:1:14
+   = evidence: changed at src/main.ts:14:10
+   = evidence: `settings` is not reachable from an entry point
+   = fix: make the changes through functions that `src/config.ts` exports, or pass the object to the code that changes it
+   = legit if: it is a registry that other modules fill in once, at startup
+
+error[field-leak]: `handlers` is changed from other modules
+  --> src/config.ts:3:14
+   = evidence: changed at src/main.ts:15:1
+   = evidence: `handlers` is not reachable from an entry point
+   = fix: make the changes through functions that `src/config.ts` exports, or pass the object to the code that changes it
+   = legit if: it is a registry that other modules fill in once, at startup
+
+error[field-leak]: `Queue.items` is changed from outside `Queue`
+  --> src/queue.ts:2:3
+   = evidence: changed at src/main.ts:5:9
+   = evidence: `Queue` has methods that may rely on it: `next`
+   = fix: move the changes into methods of `Queue` and make `items` private
+   = legit if: the methods of `Queue` do not rely on `items`, or the caller owns the object at that point, for example while it builds it
+
+error[field-leak]: `Queue.limit` is changed from outside `Queue`
+  --> src/queue.ts:3:3
+   = evidence: changed at src/main.ts:6:9
+   = evidence: `Queue` has methods that may rely on it: `next`
+   = fix: move the changes into methods of `Queue` and make `limit` private
+   = legit if: the methods of `Queue` do not rely on `limit`, or the caller owns the object at that point, for example while it builds it
+
+error[field-leak]: `Cart.#lines` is changed from outside `Cart`
+  --> src/queue.ts:11:3
+   = evidence: `lines` hands it out, and callers change it at src/main.ts:10:8
+   = evidence: `Cart` has methods that may rely on it: `total`
+   = fix: return a copy from `lines` and add a method to `Cart` for the change
+   = legit if: the methods of `Cart` do not rely on `#lines`, or the caller owns the object at that point, for example while it builds it
+

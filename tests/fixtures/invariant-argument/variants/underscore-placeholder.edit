@@ -1,0 +1,10 @@
+An underscore-prefixed optional parameter is an intentionally unused signature placeholder.
+
+--- src/api.ts
+export function fetchUser(id: string, retries: number, verbose?: boolean): string {
+  return `${id}:${retries}:${verbose}`;
+}
++++
+export function fetchUser(id: string, retries: number, _verbose?: boolean): string {
+  return `${id}:${retries}`;
+}

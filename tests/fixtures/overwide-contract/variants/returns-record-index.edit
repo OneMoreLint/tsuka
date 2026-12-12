@@ -1,0 +1,11 @@
+An index into a record may be missing, whatever its type says.
+
+--- src/users.ts
+  return user;
++++
+  return byId[id];
+--- src/users.ts
+const users = new Map<string, User>();
++++
+const users = new Map<string, User>();
+const byId: Record<string, User> = {};

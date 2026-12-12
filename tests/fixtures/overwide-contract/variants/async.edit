@@ -1,0 +1,6 @@
+An async function is left alone.
+
+--- src/users.ts
+export function requireUser(id: string): User | undefined {
++++
+export async function requireUser(id: string): Promise<User | undefined> {

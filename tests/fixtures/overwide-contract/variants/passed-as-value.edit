@@ -1,0 +1,7 @@
+`greet` is passed around as a value, so its callers are not all known.
+
+--- src/main.ts
+const ada: User = { id: "1", name: "Ada" };
++++
+const ada: User = { id: "1", name: "Ada" };
+const say: (user: User) => string = greet;

@@ -1,0 +1,6 @@
+Every call passes the same `punctuation`: invariant-argument reports that instead.
+
+--- src/main.ts
+greet(bob, "?")
++++
+greet(bob, "!")

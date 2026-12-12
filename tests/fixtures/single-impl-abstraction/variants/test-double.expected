@@ -1,0 +1,1 @@
+- error[single-impl-abstraction]: `UserRepository` has one implementation, `MemoryUserRepository`

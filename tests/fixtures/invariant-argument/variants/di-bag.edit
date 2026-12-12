@@ -1,0 +1,10 @@
+An optional `= {}` parameter whose type holds injected functions is a dependency-injection seam.
+
+--- src/api.ts
+export function draw(shape: string, { color }: { color?: string } = {}): string {
+  return `${shape}:${color}`;
+}
++++
+export function draw(shape: string, deps: { now?: () => number } = {}): string {
+  return `${shape}:${deps.now ? deps.now() : 0}`;
+}

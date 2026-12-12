@@ -1,0 +1,12 @@
+A framework watches a decorated field, and code outside is meant to change it.
+
+--- src/queue.ts
+  items: string[] = [];
++++
+  @observable items: string[] = [];
+--- src/queue.ts
+export class Queue {
++++
+function observable(_value: undefined, _context: ClassFieldDecoratorContext) {}
+
+export class Queue {

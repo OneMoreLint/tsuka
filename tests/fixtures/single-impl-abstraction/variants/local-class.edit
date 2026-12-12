@@ -1,0 +1,25 @@
+A class declared inside a function body cannot be named by callers outside the function.
+
+--- src/handlers.ts
+export class UpperHandler extends Handler {
+  handle(input: string): string {
+    return input.toUpperCase();
+  }
+}
++++
+export function makeUpperHandler(): Handler {
+  class UpperHandler extends Handler {
+    handle(input: string): string {
+      return input.toUpperCase();
+    }
+  }
+  return new UpperHandler();
+}
+--- src/main.ts
+import { UpperHandler } from "./handlers.js";
++++
+import { makeUpperHandler } from "./handlers.js";
+--- src/main.ts
+console.log(new UpperHandler().run(" hi "));
++++
+console.log(makeUpperHandler().run(" hi "));

@@ -1,0 +1,6 @@
+An unconstrained, non-defaulted type parameter inferred at every call site is a parametric utility.
+
+--- src/collections.ts
+export function firstOf<T extends Item>(items: T[]): T | undefined {
++++
+export function firstOf<T>(items: T[]): T | undefined {

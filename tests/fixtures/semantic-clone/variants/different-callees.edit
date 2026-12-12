@@ -1,0 +1,28 @@
+The same text calls two different functions, so the logic differs.
+
+--- src/billing/round.ts
++++
+export function round(value: number): number {
+  return Math.round(value);
+}
+--- src/cart/round.ts
++++
+export function round(value: number): number {
+  return Math.ceil(value);
+}
+--- src/billing/price.ts
+export function formatPrice(amount: number, currency: string): string {
+  const rounded = Math.round(amount * 100) / 100;
++++
+import { round } from "./round.js";
+
+export function formatPrice(amount: number, currency: string): string {
+  const rounded = round(amount * 100) / 100;
+--- src/cart/total.ts
+export const showTotal = (value: number, unit: string): string => {
+  const rounded = Math.round(value * 100) / 100;
++++
+import { round } from "./round.js";
+
+export const showTotal = (value: number, unit: string): string => {
+  const rounded = round(value * 100) / 100;

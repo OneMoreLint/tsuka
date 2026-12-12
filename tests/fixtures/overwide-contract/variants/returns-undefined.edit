@@ -1,0 +1,6 @@
+One branch returns `undefined`.
+
+--- src/users.ts
+  if (!user) throw new Error(`no user ${id}`);
++++
+  if (!user) return undefined;

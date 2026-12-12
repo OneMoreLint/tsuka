@@ -1,0 +1,14 @@
+Two classes implement the interface.
+
+--- src/users.ts
+export class MemoryUserRepository implements UserRepository {
++++
+export class NullUserRepository implements UserRepository {
+  find(): User | undefined {
+    return undefined;
+  }
+
+  save(): void {}
+}
+
+export class MemoryUserRepository implements UserRepository {

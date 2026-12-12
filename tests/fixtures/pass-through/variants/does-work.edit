@@ -1,0 +1,8 @@
+The wrapper does more than return the call.
+
+--- src/service.ts
+  return findUser(id);
++++
+  const user = findUser(id);
+  console.log(user.id);
+  return user;

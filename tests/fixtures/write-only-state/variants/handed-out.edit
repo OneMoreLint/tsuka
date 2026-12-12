@@ -1,0 +1,8 @@
+The object is handed to code outside the project, which may read any field.
+
+--- src/counter.ts
+  return new Counter("runs").increment();
++++
+  const counter = new Counter("runs");
+  console.log(counter);
+  return counter.increment();

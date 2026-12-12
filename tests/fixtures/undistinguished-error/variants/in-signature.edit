@@ -1,0 +1,12 @@
+A signature names the error type, so callers work with it as a type.
+
+--- src/main.ts
+  throw new NotFoundError(id);
+}
++++
+  throw new NotFoundError(id);
+}
+
+export function missing(id: string): NotFoundError {
+  return new NotFoundError(id);
+}

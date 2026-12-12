@@ -1,0 +1,6 @@
+`size` is called through the interface.
+
+--- src/main.ts
+  const known = store.get(key);
++++
+  const known = store.size() > 0 ? store.get(key) : undefined;

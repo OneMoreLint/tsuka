@@ -1,0 +1,12 @@
+A function called only in tests has no production contract to narrow.
+
+--- src/main.ts
+console.log(greet(ada, "!"), greet(bob, "?"), requireUser("1"));
++++
+console.log(requireUser("1"));
+--- test/users.test.ts
++++
+import { greet, type User } from "../src/users.js";
+
+const ada: User = { id: "1", name: "Ada" };
+console.log(greet(ada, "!"));

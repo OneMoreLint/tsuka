@@ -1,0 +1,11 @@
+{
+  "name": "@workspace/lib",
+  "exports": {
+    ".": {
+      "@workspace/source": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  }
+}

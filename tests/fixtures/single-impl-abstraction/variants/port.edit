@@ -1,0 +1,42 @@
+A port: the implementation depends on the code that uses the interface, so that code cannot name it.
+
+--- src/users.ts
+export class MemoryUserRepository implements UserRepository {
+  private users = new Map<string, User>();
+
+  find(id: string): User | undefined {
+    return this.users.get(id);
+  }
+
+  save(user: User): void {
+    this.users.set(user.id, user);
+  }
+}
++++
+--- src/memory.ts
++++
+import { WELCOME } from "./signup.js";
+import type { User, UserRepository } from "./users.js";
+
+export class MemoryUserRepository implements UserRepository {
+  private users = new Map<string, User>();
+
+  find(id: string): User | undefined {
+    return this.users.get(id);
+  }
+
+  save(user: User): void {
+    console.log(WELCOME);
+    this.users.set(user.id, user);
+  }
+}
+--- src/signup.ts
+export function signup(
++++
+export const WELCOME = "welcome";
+
+export function signup(
+--- src/main.ts
+import { MemoryUserRepository } from "./users.js";
++++
+import { MemoryUserRepository } from "./memory.js";

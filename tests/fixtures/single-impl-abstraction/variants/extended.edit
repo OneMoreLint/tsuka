@@ -1,0 +1,10 @@
+Another interface extends it.
+
+--- src/users.ts
+export class MemoryUserRepository implements UserRepository {
++++
+export interface AdminRepository extends UserRepository {
+  ban(id: string): void;
+}
+
+export class MemoryUserRepository implements UserRepository {

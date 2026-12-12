@@ -1,0 +1,10 @@
+Uses with `any` say nothing about the type, even when they agree.
+
+--- src/main.ts
+  firstOf([a, b]),
+  firstOf([b]),
+  firstOf([c]),
++++
+  firstOf([a, b] as any[]),
+  firstOf([b] as any[]),
+  firstOf([c] as any[]),

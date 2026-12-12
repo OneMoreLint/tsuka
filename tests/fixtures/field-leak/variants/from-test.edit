@@ -1,0 +1,15 @@
+Tests may reach into a class.
+
+--- src/main.ts
+export function enqueue(queue: Queue, item: string): void {
+  queue.items.push(item);
+  queue.limit = 20;
+}
++++
+--- test/queue.test.ts
++++
+import { Queue } from "../src/queue.js";
+
+const queue = new Queue();
+queue.items.push("a");
+queue.limit = 20;

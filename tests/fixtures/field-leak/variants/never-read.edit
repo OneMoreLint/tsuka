@@ -1,0 +1,6 @@
+A field nobody reads is left to write-only-state.
+
+--- src/queue.ts
+    return this.items.length < this.limit ? this.items.shift() : undefined;
++++
+    return this.items.shift();

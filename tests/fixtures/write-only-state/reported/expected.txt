@@ -1,0 +1,21 @@
+error[write-only-state]: `Counter.count` is written but never read
+  --> src/counter.ts:2:3
+   = evidence: written at src/counter.ts:11:10
+   = evidence: no code, tests included, reads it by name or reads the whole object; `Counter` is not reachable from an entry point
+   = fix: remove `Counter.count` and the assignments to it
+   = legit if: code outside the project reads it, then export `Counter` from an entry point; or a serializer or framework reads it without naming it
+
+error[write-only-state]: `Counter.label` is written but never read
+  --> src/counter.ts:3:3
+   = evidence: written at src/counter.ts:7:10
+   = evidence: no code, tests included, reads it by name or reads the whole object; `Counter` is not reachable from an entry point
+   = fix: remove `Counter.label` and the assignments to it
+   = legit if: code outside the project reads it, then export `Counter` from an entry point; or a serializer or framework reads it without naming it
+
+error[write-only-state]: `lastRun` is written but never read
+  --> src/counter.ts:17:12
+   = evidence: written at src/counter.ts:20:3
+   = evidence: no code, tests included, reads it by name or reads the whole object; `lastRun` is not reachable from an entry point
+   = fix: remove `lastRun` and the assignments to it
+   = legit if: code outside the project reads it, then export `lastRun` from an entry point; or a serializer or framework reads it without naming it
+

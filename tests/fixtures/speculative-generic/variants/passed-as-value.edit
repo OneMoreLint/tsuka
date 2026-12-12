@@ -1,0 +1,6 @@
+`firstOf` is passed around as a value, so not every use is a call that shows its type.
+
+--- src/main.ts
+console.log(sample(new Clock()), readTwice(new Clock()));
++++
+console.log(sample(new Clock()), readTwice(new Clock()), [[a]].map(firstOf));

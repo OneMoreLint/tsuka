@@ -1,0 +1,14 @@
+error[pass-through]: `loadUser` only passes its arguments on: loadUser → getUser → findUser
+  --> src/service.ts:7:14
+   = evidence: parameter and return types are identical to those of `findUser`
+   = evidence: callers: src/main.ts:3:1
+   = fix: call `findUser` directly and remove `loadUser`, `getUser`
+   = legit if: callers must not depend on `findUser` directly, for example because it belongs to another layer
+
+error[pass-through]: `createCache` only passes its arguments to `new Cache`
+  --> src/service.ts:13:17
+   = evidence: parameter and return types are identical to those of `new Cache`
+   = evidence: callers: src/main.ts:4:1
+   = fix: call `new Cache` directly and remove `createCache`
+   = legit if: callers must not depend on `Cache` directly, for example because it belongs to another layer
+

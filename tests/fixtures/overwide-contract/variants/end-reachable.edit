@@ -1,0 +1,7 @@
+The end of the body is reachable, so the function may return `undefined`.
+
+--- src/users.ts
+  if (!user) throw new Error(`no user ${id}`);
+  return user;
++++
+  if (user) return user;

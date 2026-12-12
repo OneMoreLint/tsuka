@@ -1,0 +1,1 @@
+- error[unused-contract-member]: no member of `Plugin` is used through `Plugin`

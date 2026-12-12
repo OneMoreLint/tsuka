@@ -1,0 +1,17 @@
+An explicit `*ForTesting` wrapper called only from tests is a deliberate test seam.
+
+--- src/service.ts
+export const loadUser = (id: string): User => getUser(id);
++++
+export const loadUserForTesting = (id: string): User => getUser(id);
+--- src/main.ts
+import { loadUser, createCache, log } from "./service.js";
+
+loadUser("1");
++++
+import { createCache, log } from "./service.js";
+--- test/service.test.ts
++++
+import { loadUserForTesting } from "../src/service.js";
+
+loadUserForTesting("1");

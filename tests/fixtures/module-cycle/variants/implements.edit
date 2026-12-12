@@ -1,0 +1,26 @@
+`implements` names a type only.
+
+--- src/b.ts
+import { PREFIX } from "./a.js";
+
+export function format(id: number): string {
+  return `${PREFIX}${id}`;
+}
++++
+import { type Formatter } from "./a.js";
+
+export class Hash implements Formatter {
+  format(id: number): string {
+    return `#${id}`;
+  }
+}
+
+export function format(id: number): string {
+  return new Hash().format(id);
+}
+--- src/a.ts
+export const PREFIX = "#";
++++
+export interface Formatter {
+  format(id: number): string;
+}

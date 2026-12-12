@@ -1,0 +1,6 @@
+The calls pass different values.
+
+--- src/page.ts
+  fetchUser("b", 3);
++++
+  fetchUser("b", 4);

@@ -1,0 +1,14 @@
+A subclass is an insider.
+
+--- src/main.ts
+export function enqueue(queue: Queue, item: string): void {
+  queue.items.push(item);
+  queue.limit = 20;
+}
++++
+export class Inbox extends Queue {
+  enqueue(item: string): void {
+    this.items.push(item);
+    this.limit = 20;
+  }
+}

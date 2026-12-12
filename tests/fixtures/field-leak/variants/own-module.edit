@@ -1,0 +1,13 @@
+A shared object changed only by its own module.
+
+--- src/main.ts
+settings.verbose = true;
++++
+--- src/config.ts
+export const handlers = new Map<string, () => void>();
++++
+export const handlers = new Map<string, () => void>();
+
+export function quiet(): void {
+  settings.verbose = false;
+}

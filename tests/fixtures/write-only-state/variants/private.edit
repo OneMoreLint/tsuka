@@ -1,0 +1,6 @@
+A private field is left to the compiler, which reports it when nothing reads it.
+
+--- src/counter.ts
+  count = 0;
++++
+  private count = 0;

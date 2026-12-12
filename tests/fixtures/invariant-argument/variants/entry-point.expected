@@ -1,0 +1,6 @@
+- error[invariant-argument]: every call of `fetchUser` passes `3` as `retries`
+- error[invariant-argument]: every call of `format` passes `unit`, so its default `"ms"` is never used
+- error[invariant-argument]: every call of `run` passes `Mode.Fast` as `mode`
+- error[invariant-argument]: every call of `run` passes `RETRIES` as `attempts`
+- error[invariant-argument]: no call of `draw` passes parameter 2
+- error[invariant-argument]: no call of `fetchUser` passes `verbose`

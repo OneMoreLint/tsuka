@@ -1,0 +1,7 @@
+The field is read by destructuring.
+
+--- src/counter.ts
+  return new Counter("runs").increment();
++++
+  const { label } = new Counter("runs");
+  return label.length;

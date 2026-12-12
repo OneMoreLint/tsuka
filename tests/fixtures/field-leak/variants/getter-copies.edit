@@ -1,0 +1,6 @@
+A getter that returns a copy keeps the field to itself.
+
+--- src/queue.ts
+    return this.#lines;
++++
+    return [...this.#lines];

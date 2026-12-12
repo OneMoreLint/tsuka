@@ -1,0 +1,2 @@
+- error[invariant-argument]: every call of `fetchUser` passes `3` as `retries`
+- error[invariant-argument]: no call of `fetchUser` passes `verbose`

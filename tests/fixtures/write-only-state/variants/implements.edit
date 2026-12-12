@@ -1,0 +1,10 @@
+The field implements an interface member, so the interface decides whether it is needed.
+
+--- src/counter.ts
+export class Counter {
++++
+export interface Counted {
+  count: number;
+}
+
+export class Counter implements Counted {

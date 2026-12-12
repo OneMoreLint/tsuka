@@ -1,0 +1,16 @@
+Storybook files are non-production support code.
+
+--- src/main.ts
+export function enqueue(queue: Queue, item: string): void {
+  queue.items.push(item);
+  queue.limit = 20;
+}
++++
+--- src/queue.stories.ts
++++
+import { Queue } from "./queue.js";
+
+export function story(queue: Queue, item: string): void {
+  queue.items.push(item);
+  queue.limit = 20;
+}

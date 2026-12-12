@@ -1,0 +1,17 @@
+Companion code in the same module file shares the encapsulation boundary.
+
+--- src/main.ts
+export function enqueue(queue: Queue, item: string): void {
+  queue.items.push(item);
+  queue.limit = 20;
+}
++++
+--- src/queue.ts
+export class Cart {
++++
+export function enqueue(queue: Queue, item: string): void {
+  queue.items.push(item);
+  queue.limit = 20;
+}
+
+export class Cart {

@@ -1,0 +1,9 @@
+A local variable initialized from an unchecked record index may still be `undefined` at run time.
+
+--- src/main.ts
+const bob: User = { id: "2", name: "Bob" };
+console.log(greet(ada, "!"), greet(bob, "?"), requireUser("1"));
++++
+const byId: Record<string, User> = {};
+const bob = byId["2"];
+console.log(greet(ada, "!"), greet(bob, "?"), requireUser("1"));

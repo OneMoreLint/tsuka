@@ -1,0 +1,7 @@
+A file with `@ts-nocheck` is not checked.
+
+--- src/service.ts
+import { findUser, Cache, type User } from "./repo.js";
++++
+// @ts-nocheck
+import { findUser, Cache, type User } from "./repo.js";

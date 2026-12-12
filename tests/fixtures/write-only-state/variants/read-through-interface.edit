@@ -1,0 +1,14 @@
+The field is read through an interface the class fits.
+
+--- src/counter.ts
+export let lastRun = 0;
++++
+interface Labeled {
+  label: string;
+}
+
+export function show(item: Labeled): string {
+  return item.label;
+}
+
+export let lastRun = 0;

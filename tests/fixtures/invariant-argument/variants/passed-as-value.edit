@@ -1,0 +1,8 @@
+`fetchUser` is passed around as a value, so not every call is known.
+
+--- src/page.ts
+export function page(n: number): string {
++++
+export const load = fetchUser;
+
+export function page(n: number): string {

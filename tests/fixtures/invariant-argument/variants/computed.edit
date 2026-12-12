@@ -1,0 +1,8 @@
+The calls pass a value computed at run time, not a constant.
+
+--- src/page.ts
+  fetchUser("a", 3, undefined);
+  fetchUser("b", 3);
++++
+  fetchUser("a", n, undefined);
+  fetchUser("b", n);

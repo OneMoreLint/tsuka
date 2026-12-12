@@ -1,0 +1,9 @@
+A framework sets the fields of a decorated class.
+
+--- src/queue.ts
+export class Queue {
++++
+function entity(_class: unknown, _context: ClassDecoratorContext) {}
+
+@entity
+export class Queue {

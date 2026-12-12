@@ -1,0 +1,2 @@
+- error[write-only-state]: `Counter.count` is written but never read
++ error[single-impl-abstraction]: `Counted` has one implementation, `Counter`

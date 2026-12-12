@@ -1,0 +1,32 @@
+A subclass of a project error whose own fields are read is distinguished through those base fields.
+
+--- src/errors.ts
+class AppError extends Error {}
+
+export class TimeoutError extends AppError {}
++++
+export class AppError extends Error {
+  constructor(message: string, readonly code: number) {
+    super(message);
+  }
+}
+
+export class TimeoutError extends AppError {
+  constructor() {
+    super("timed out", 504);
+  }
+}
+--- src/main.ts
+import { NotFoundError, TimeoutError, ValidationError } from "./errors.js";
++++
+import { AppError, NotFoundError, TimeoutError, ValidationError } from "./errors.js";
+--- src/main.ts
+  throw new NotFoundError(id);
+}
++++
+  throw new NotFoundError(id);
+}
+
+export function statusOf(error: AppError): number {
+  return error.code;
+}

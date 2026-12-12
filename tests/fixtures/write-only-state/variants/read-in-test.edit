@@ -1,0 +1,9 @@
+A test reads the field.
+
+--- test/counter.test.ts
++++
+import { Counter } from "../src/counter.js";
+
+const counter = new Counter("test");
+counter.increment();
+if (counter.count !== 1) throw new Error("count");

@@ -1,0 +1,7 @@
+Another module reads the variable through a namespace import.
+
+--- src/main.ts
++++
+import * as counter from "./counter.js";
+
+console.log(counter.run(), counter.lastRun);

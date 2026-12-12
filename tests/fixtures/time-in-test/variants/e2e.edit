@@ -1,0 +1,21 @@
+End-to-end tests (`*.e2e.*`) test real processes and network I/O and cannot use fake timers.
+
+--- test/clock.test.ts
+it("stamps the current time", async () => {
+  const before = Date.now();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const started = performance.now();
+  if (stamp() < before || performance.now() < started) throw new Error("the clock went back");
+});
++++
+--- test/clock.e2e.test.ts
++++
+import { stamp } from "../src/clock.js";
+
+declare function it(name: string, body: () => Promise<void>): void;
+
+it("stamps the current time", async () => {
+  const before = Date.now();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  if (stamp() < before) throw new Error("the clock went back");
+});

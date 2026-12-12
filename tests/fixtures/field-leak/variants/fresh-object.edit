@@ -1,0 +1,14 @@
+A function that fills in an object it has just created owns it.
+
+--- src/main.ts
+export function enqueue(queue: Queue, item: string): void {
+  queue.items.push(item);
+  queue.limit = 20;
+}
++++
+export function enqueue(item: string): Queue {
+  const queue = new Queue();
+  queue.items.push(item);
+  queue.limit = 20;
+  return queue;
+}

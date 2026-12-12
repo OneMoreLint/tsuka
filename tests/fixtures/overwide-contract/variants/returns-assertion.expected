@@ -1,0 +1,1 @@
+- error[overwide-contract]: `requireUser` declares `User | undefined`, but never returns `null` or `undefined`

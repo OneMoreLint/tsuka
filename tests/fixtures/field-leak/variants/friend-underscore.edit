@@ -1,0 +1,18 @@
+An underscore-prefixed field written only by sibling modules in the same directory is package-internal friend state.
+
+--- src/queue.ts
+  limit = 10;
+
+  next(): string | undefined {
+    return this.items.length < this.limit ? this.items.shift() : undefined;
+  }
++++
+  _limit = 10;
+
+  next(): string | undefined {
+    return this.items.length < this._limit ? this.items.shift() : undefined;
+  }
+--- src/main.ts
+  queue.limit = 20;
++++
+  queue._limit = 20;

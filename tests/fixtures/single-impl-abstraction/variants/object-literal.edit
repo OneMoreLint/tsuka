@@ -1,0 +1,8 @@
+An object literal implements the interface too.
+
+--- src/users.ts
+export class MemoryUserRepository implements UserRepository {
++++
+export const noUsers: UserRepository = { find: () => undefined, save: () => {} };
+
+export class MemoryUserRepository implements UserRepository {

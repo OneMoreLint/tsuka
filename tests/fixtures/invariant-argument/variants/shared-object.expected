@@ -1,0 +1,1 @@
+- error[invariant-argument]: every call of `run` passes `RETRIES` as `attempts`

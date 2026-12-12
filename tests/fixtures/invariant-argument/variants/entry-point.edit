@@ -1,0 +1,6 @@
+Exported from an entry point, the functions have callers outside the project.
+
+--- package.json
+{ "name": "app", "private": true }
++++
+{ "name": "app", "exports": "./src/api.ts" }

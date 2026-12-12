@@ -1,0 +1,6 @@
+An assertion drops the `undefined` that the value may hold.
+
+--- src/users.ts
+  return user;
++++
+  return users.get(id) as User;

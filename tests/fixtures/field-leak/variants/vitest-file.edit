@@ -1,0 +1,15 @@
+Vitest test files (`*.vitest.ts`) are recognized as tests.
+
+--- src/main.ts
+export function enqueue(queue: Queue, item: string): void {
+  queue.items.push(item);
+  queue.limit = 20;
+}
++++
+--- src/queue.vitest.ts
++++
+import { Queue } from "./queue.js";
+
+const queue = new Queue();
+queue.items.push("a");
+queue.limit = 20;

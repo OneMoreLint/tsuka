@@ -1,0 +1,6 @@
+A constructor factory passed around as a callback value cannot be replaced with `new Class`.
+
+--- src/main.ts
+createCache(10);
++++
+[10].map(createCache);

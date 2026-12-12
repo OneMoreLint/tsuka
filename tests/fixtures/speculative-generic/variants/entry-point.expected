@@ -1,0 +1,4 @@
+- error[single-impl-abstraction]: `Source` has one implementation, `Clock`
+- error[speculative-generic]: type parameter `T` of `Box` is `string` in every use
+- error[speculative-generic]: type parameter `T` of `Source` is `number` in every use
+- error[speculative-generic]: type parameter `T` of `firstOf` is `Item` in every use

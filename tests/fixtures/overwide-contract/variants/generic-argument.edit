@@ -1,0 +1,9 @@
+A value of a type parameter may be anything.
+
+--- src/main.ts
+console.log(greet(ada, "!"), greet(bob, "?"), requireUser("1"));
++++
+function welcome<T extends User>(user: T): string {
+  return greet(user, "?");
+}
+console.log(greet(ada, "!"), greet(bob, "?"), requireUser("1"), welcome(ada));

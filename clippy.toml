@@ -1,0 +1,2 @@
+# Output must not depend on hash order.
+disallowed-types = ["std::collections::HashMap", "std::collections::HashSet"]

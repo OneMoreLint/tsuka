@@ -1,0 +1,7 @@
+A spread argument hides which value lands in which parameter.
+
+--- src/page.ts
+  fetchUser("b", 3);
++++
+  const args: [string, number] = ["b", 3];
+  fetchUser(...args);

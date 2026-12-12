@@ -1,0 +1,8 @@
+A named type alias that happens to include `undefined` (like `ReactNode`) is not an explicit nullable union.
+
+--- src/users.ts
+export function requireUser(id: string): User | undefined {
++++
+type MaybeUser = User | undefined;
+
+export function requireUser(id: string): MaybeUser {

@@ -1,0 +1,12 @@
+The error is serialized, so its class shows in the output.
+
+--- src/main.ts
+  throw new NotFoundError(id);
+}
++++
+  throw new NotFoundError(id);
+}
+
+export function report(id: string): string {
+  return JSON.stringify(new NotFoundError(id));
+}

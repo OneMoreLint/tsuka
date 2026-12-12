@@ -1,0 +1,6 @@
+The Jest configuration turns on fake timers for every test.
+
+--- package.json
+{ "name": "app", "private": true }
++++
+{ "name": "app", "private": true, "jest": { "fakeTimers": { "enableGlobally": true } } }

@@ -1,0 +1,6 @@
+A runtime or dependency-injection default (such as `Date.now()`) is a seam, not a dead constant.
+
+--- src/api.ts
+export function format(value: number, unit: string = "ms"): string {
++++
+export function format(value: number, unit: string = String(Date.now())): string {

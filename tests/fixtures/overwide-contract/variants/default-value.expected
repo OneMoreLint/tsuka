@@ -1,0 +1,2 @@
+- error[overwide-contract]: `punctuation` of `greet` is optional, but every call passes it
++ error[invariant-argument]: every call of `greet` passes `punctuation`, so its default `"!"` is never used

@@ -1,0 +1,10 @@
+Passing a `string | undefined` expression may trigger the default at run time.
+
+--- src/page.ts
+export function page(n: number): string {
++++
+export function page(n: number, unit?: string): string {
+--- src/page.ts
+format(n, "s")
++++
+format(n, unit)

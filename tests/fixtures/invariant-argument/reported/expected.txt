@@ -1,0 +1,42 @@
+error[invariant-argument]: every call of `fetchUser` passes `3` as `retries`
+  --> src/api.ts:4:39
+   = evidence: production calls: src/page.ts:4:3, src/page.ts:5:3
+   = evidence: tests do not vary it; `fetchUser` is not reachable from an entry point and is never used as a value
+   = fix: remove `retries` and use `3` inside `fetchUser`
+   = legit if: callers outside this project need other values; then export `fetchUser` from an entry point
+
+error[invariant-argument]: no call of `fetchUser` passes `verbose`
+  --> src/api.ts:4:56
+   = evidence: production calls: src/page.ts:4:3, src/page.ts:5:3
+   = evidence: tests do not vary it; `fetchUser` is not reachable from an entry point and is never used as a value
+   = fix: remove `verbose` and the code that handles it being `undefined`
+   = legit if: callers outside this project need other values; then export `fetchUser` from an entry point
+
+error[invariant-argument]: every call of `format` passes `unit`, so its default `"ms"` is never used
+  --> src/api.ts:8:39
+   = evidence: production calls: src/page.ts:8:10, src/page.ts:8:27
+   = evidence: tests do not vary it; `format` is not reachable from an entry point and is never used as a value
+   = fix: remove the default and make `unit` required
+   = legit if: callers outside this project need other values; then export `format` from an entry point
+
+error[invariant-argument]: every call of `run` passes `Mode.Fast` as `mode`
+  --> src/api.ts:12:35
+   = evidence: production calls: src/page.ts:6:3, src/page.ts:7:3
+   = evidence: tests do not vary it; `run` is not reachable from an entry point and is never used as a value
+   = fix: remove `mode` and use `Mode.Fast` inside `run`
+   = legit if: callers outside this project need other values; then export `run` from an entry point
+
+error[invariant-argument]: every call of `run` passes `RETRIES` as `attempts`
+  --> src/api.ts:12:47
+   = evidence: production calls: src/page.ts:6:3, src/page.ts:7:3
+   = evidence: tests do not vary it; `run` is not reachable from an entry point and is never used as a value
+   = fix: remove `attempts` and use `RETRIES` inside `run`
+   = legit if: callers outside this project need other values; then export `run` from an entry point
+
+error[invariant-argument]: no call of `draw` passes parameter 2
+  --> src/api.ts:16:37
+   = evidence: production calls: src/page.ts:8:48, src/page.ts:8:62
+   = evidence: tests do not vary it; `draw` is not reachable from an entry point and is never used as a value
+   = fix: remove parameter 2 and use its default `{}` inside `draw`
+   = legit if: callers outside this project need other values; then export `draw` from an entry point
+

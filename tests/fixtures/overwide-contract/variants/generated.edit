@@ -1,0 +1,7 @@
+Generated code is not checked.
+
+--- src/users.ts
+export interface User {
++++
+// @generated
+export interface User {

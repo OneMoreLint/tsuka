@@ -1,0 +1,10 @@
+An element of an array may be missing, whatever its type says.
+
+--- src/main.ts
+greet(bob, "?")
++++
+greet(team[0], "?")
+--- src/main.ts
+const bob: User = { id: "2", name: "Bob" };
++++
+const team: User[] = [];

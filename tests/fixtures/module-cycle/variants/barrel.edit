@@ -1,0 +1,21 @@
+A barrel file that re-exports both modules is seen through: `a` takes `format` from `b`, and `b` no longer
+uses `a`, so there is no cycle through `index`.
+
+--- src/index.ts
++++
+export * from "./a.js";
+export { format } from "./b.js";
+--- src/a.ts
+import { format } from "./b.js";
++++
+import { format } from "./index.js";
+--- src/b.ts
+import { PREFIX } from "./a.js";
+
+export function format(id: number): string {
+  return `${PREFIX}${id}`;
+}
++++
+export function format(id: number): string {
+  return `#${id}`;
+}

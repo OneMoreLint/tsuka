@@ -1,0 +1,17 @@
+A test double implements the interface.
+
+--- test/users.test.ts
++++
+import type { User, UserRepository } from "../src/users.js";
+
+class FakeUsers implements UserRepository {
+  saved: User[] = [];
+  find(): User | undefined {
+    return undefined;
+  }
+  save(user: User): void {
+    this.saved.push(user);
+  }
+}
+
+new FakeUsers().save({ id: "1", name: "Ada" });

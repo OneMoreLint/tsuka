@@ -1,0 +1,342 @@
+use std::collections::BTreeSet;
+
+use serde::Serialize;
+
+/// A declaration, identified by where its name is written. Paths are relative to the project root.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SymbolKey {
+    pub file: String,
+    pub pos: u32,
+    pub name: String,
+}
+
+/// 1-based line and column.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Location {
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
+    /// Character length of the highlighted node on `line` (clamped to the first line for multi-line nodes).
+    #[serde(skip)]
+    pub length: u32,
+}
+
+#[derive(Debug)]
+pub struct ProgramFacts {
+    pub files: Vec<FileFacts>,
+    /// Declarations reachable from the package's entry points.
+    pub public: BTreeSet<SymbolKey>,
+    /// The Jest configuration turns fake timers on for every test.
+    pub fake_timers_everywhere: bool,
+}
+
+#[derive(Debug)]
+pub struct FileFacts {
+    pub path: String,
+    pub test: bool,
+    /// Non-production files that are not unit tests: Storybook stories, fixtures, mocks, benchmarks and examples.
+    pub support: bool,
+    /// The header marks the file `@generated` or `@ts-nocheck`: it is generated or vendored.
+    pub generated: bool,
+    pub functions: Vec<Function>,
+    pub calls: Vec<Call>,
+    pub classes: Vec<Class>,
+    pub interfaces: Vec<Interface>,
+    /// Exported module-level `let` and `var` variables.
+    pub mutable_exports: Vec<Variable>,
+    /// Exported module-level `const` objects, arrays and collections, which other modules can change.
+    pub shared_objects: Vec<SharedObject>,
+    pub refs: Vec<Ref>,
+    /// Names of properties read where no class member can be named: through `any`, an interface, a type literal
+    /// or destructuring.
+    pub structural_reads: Vec<String>,
+    /// Classes and interfaces whose values are read as a whole: spread, iterated over by key, serialized or handed
+    /// to code outside the project.
+    pub whole_reads: Vec<SymbolKey>,
+    /// String literals compared with some value's `name` property.
+    pub name_compares: Vec<String>,
+    /// Uses of project generics with their type arguments, outside the generic's own declaration.
+    pub instantiations: Vec<Instantiation>,
+    /// Normalized bodies of functions and methods, for finding clones.
+    pub bodies: Vec<BodyShape>,
+    /// In a test file: calls that read the real clock or wait for real time.
+    pub clock_reads: Vec<ClockRead>,
+    /// In a test file: a call of `useFakeTimers`.
+    pub fake_timers: bool,
+    /// In a test file: a call of `spyOn(Date, "now")` or `setSystemTime`, mocking `Date.now` without fake timers.
+    pub date_mocked: bool,
+    /// In a test file: a call of `it` or `test`, so the file holds test cases rather than only setup.
+    pub test_cases: bool,
+}
+
+/// `Date.now()`, `process.hrtime()`, or `setTimeout` and `setInterval` with a delay, resolved to the lib or Node
+/// declarations. `new Date()` is left out: tests use it for any date at all.
+#[derive(Debug)]
+pub struct ClockRead {
+    pub call: &'static str,
+    pub at: Location,
+}
+
+/// A use of a project declaration by name.
+#[derive(Debug)]
+pub struct Ref {
+    pub to: SymbolKey,
+    pub kind: RefKind,
+    /// Whether this reference reaches its target through a static `import` in the current file.
+    pub import: Import,
+    pub at: Location,
+    /// For a member reference, the innermost class whose body the reference is written in.
+    pub from_class: Option<SymbolKey>,
+    /// A member is written or changed on an object that the enclosing function, or the module, has just created
+    /// with `new` or an object literal and holds in a variable.
+    pub fresh: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Import {
+    None,
+    Type,
+    Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefKind {
+    /// Any use of the value that the other kinds do not describe.
+    Read,
+    /// Assignment. `x++` and `x += 1` whose result is unused are writes only.
+    Write,
+    /// The callee of a call or a `new` expression.
+    Call,
+    /// A type position, `typeof` in a type included.
+    Type,
+    /// A type position that reads the type's member names: `keyof`, an indexed access, or a type argument of a
+    /// type alias such as `Partial` or `Pick`.
+    Keys,
+    InstanceOf,
+    Extends,
+    /// A class names the type in `implements`, or an object of the type is made without a class of its own: an
+    /// object literal that its context types with it, an `as` assertion to it, or a type argument of a call, as in
+    /// `mock<T>()`.
+    Implements,
+    /// A method of `Array`, `Map`, `Set`, `WeakMap` or `WeakSet` that changes the collection is called on the value.
+    Mutate,
+    /// A parameter is checked for `null` or `undefined`: `x == null`, `x === undefined`, `x?.y` or `x ?? y`.
+    NullCheck,
+}
+
+impl RefKind {
+    /// A use of the value rather than of the type: the kinds that order module loading.
+    pub fn by_value(self) -> bool {
+        !matches!(self, RefKind::Type | RefKind::Keys | RefKind::Implements)
+    }
+}
+
+#[derive(Debug)]
+pub struct Class {
+    pub key: SymbolKey,
+    pub at: Location,
+    pub is_abstract: bool,
+    pub module_level: bool,
+    /// The project class it extends.
+    pub extends: Option<SymbolKey>,
+    /// The project interfaces and classes it implements.
+    pub implements: Vec<SymbolKey>,
+    /// `Error` is among its base types.
+    pub error: bool,
+    pub decorated: bool,
+    /// String literals the class assigns to its `name`.
+    pub error_names: Vec<String>,
+    pub type_params: Vec<TypeParam>,
+    pub members: Vec<Member>,
+}
+
+#[derive(Debug)]
+pub struct Member {
+    pub key: SymbolKey,
+    pub at: Location,
+    pub kind: MemberKind,
+    pub access: Access,
+    pub is_static: bool,
+    pub decorated: bool,
+    /// A base type declares a member with the same name, so the member can be read through that type.
+    pub inherited: bool,
+    pub body: Option<Body>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Public,
+    Protected,
+    Private,
+}
+
+/// What a method or getter does, if its body is a single statement of a known form.
+#[derive(Debug)]
+pub enum Body {
+    /// `return this.field`: hands out the field's value.
+    Returns(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberKind {
+    Field,
+    Method,
+    Accessor,
+}
+
+/// An interface declared once. A merged interface is left out: its members have more than one home.
+#[derive(Debug)]
+pub struct Interface {
+    pub key: SymbolKey,
+    pub at: Location,
+    /// The project interfaces it extends.
+    pub extends: Vec<SymbolKey>,
+    /// Has a call, construct or index signature, so functions or dictionaries implement it rather than classes.
+    pub callable: bool,
+    pub type_params: Vec<TypeParam>,
+    pub members: Vec<Member>,
+}
+
+#[derive(Debug)]
+pub struct SharedObject {
+    pub key: SymbolKey,
+    pub at: Location,
+    /// The properties of an object literal.
+    pub properties: Vec<SymbolKey>,
+}
+
+#[derive(Debug)]
+pub struct Variable {
+    pub key: SymbolKey,
+    pub at: Location,
+}
+
+#[derive(Debug)]
+pub struct Function {
+    pub key: SymbolKey,
+    pub at: Location,
+    /// Marked `@deprecated` in JSDoc.
+    pub deprecated: bool,
+    pub type_params: Vec<TypeParam>,
+    pub params: Vec<Param>,
+    pub forward: Option<Forward>,
+    pub returns: Option<Returns>,
+}
+
+#[derive(Debug)]
+pub struct TypeParam {
+    pub name: String,
+    pub constrained: bool,
+    pub has_default: bool,
+}
+
+#[derive(Debug)]
+pub struct Param {
+    /// `None` for a destructuring pattern.
+    pub key: Option<SymbolKey>,
+    pub at: Location,
+    pub optional: bool,
+    pub default: Option<String>,
+    /// The default expression computes a runtime value or references an injected/ambient dependency rather than a
+    /// static constant.
+    pub ambient_default: bool,
+    pub rest: bool,
+    /// Its declared type admits `null` or `undefined`, `?` included.
+    pub nullable: bool,
+}
+
+/// A return type that the function declares and that admits `null` or `undefined`.
+#[derive(Debug)]
+pub struct Returns {
+    /// The annotation as written.
+    pub declared: String,
+    pub at: Location,
+    /// A `return` may give `null` or `undefined`, or the end of the body is reachable.
+    pub nullish: bool,
+}
+
+#[derive(Debug)]
+pub struct Instantiation {
+    pub target: SymbolKey,
+    pub at: Location,
+    /// Whether the use wrote explicit type arguments (`fn<T>(...)` or `Box<T>`).
+    pub explicit: bool,
+    /// One per type parameter: the type, or `None` when it involves a type parameter.
+    pub args: Vec<Option<TypeName>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeName {
+    /// Fully qualified, so that two types with the same name differ.
+    pub qualified: String,
+    pub shown: String,
+}
+
+#[derive(Debug)]
+pub struct BodyShape {
+    pub key: SymbolKey,
+    pub at: Location,
+    /// A hash of the parameters and body with locals renamed by order of appearance and other names replaced by
+    /// what they resolve to.
+    pub hash: u64,
+    /// The number of syntax nodes hashed.
+    pub size: u32,
+    pub is_method: bool,
+    pub exported: bool,
+}
+
+/// The function's body is a single call that passes its parameters on, unchanged and in order, to a function
+/// with the same parameter and return types, named directly or through a namespace import. A method called on
+/// a value is not a forward.
+#[derive(Debug)]
+pub struct Forward {
+    pub target: Target,
+    /// The call is a `new` expression.
+    pub construct: bool,
+}
+
+#[derive(Debug)]
+pub enum Target {
+    Workspace(SymbolKey),
+    /// A declaration outside the project, named as the call writes it.
+    External(String),
+}
+
+#[derive(Debug)]
+pub struct Call {
+    pub callee: SymbolKey,
+    /// The function the call is written in, if the extractor records that function.
+    pub from: Option<SymbolKey>,
+    pub at: Location,
+    /// Arguments up to the first spread; with a spread, the arguments after it are unknown.
+    pub args: Vec<Arg>,
+    /// Per argument: the parameter admits `null` or `undefined`, and so may the argument's type.
+    pub maybe_nullish: Vec<bool>,
+    /// Per argument: the parameter has a default value, and the argument may be `undefined` at run time.
+    pub maybe_undefined: Vec<bool>,
+    pub spread: bool,
+}
+
+#[derive(Debug)]
+pub enum Arg {
+    /// A literal, as written.
+    Literal(String),
+    /// A module-level `const` or an enum member, and how the call writes it.
+    Constant {
+        key: SymbolKey,
+        written: String,
+    },
+    Other,
+}
+
+/// Two constants are equal if they are the same declaration, however the calls write them.
+impl PartialEq for Arg {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Arg::Literal(a), Arg::Literal(b)) => a == b,
+            (Arg::Constant { key: a, .. }, Arg::Constant { key: b, .. }) => a == b,
+            (Arg::Other, Arg::Other) => true,
+            _ => false,
+        }
+    }
+}

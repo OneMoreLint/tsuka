@@ -1,0 +1,1 @@
+- error[invariant-argument]: every call of `fetchUser` passes `3` as `retries`

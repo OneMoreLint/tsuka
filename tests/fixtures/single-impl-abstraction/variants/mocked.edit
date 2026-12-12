@@ -1,0 +1,9 @@
+Tests make one with a mocking library.
+
+--- test/users.test.ts
++++
+import type { UserRepository } from "../src/users.js";
+
+declare function mock<T>(): T;
+
+mock<UserRepository>().find("1");

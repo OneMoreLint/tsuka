@@ -1,0 +1,9 @@
+Fewer than three uses do not show that the type parameter never varies.
+
+--- src/main.ts
+  firstOf([a, b]),
+  firstOf([b]),
+  firstOf([c]),
++++
+  firstOf([a, b]),
+  firstOf([b]),

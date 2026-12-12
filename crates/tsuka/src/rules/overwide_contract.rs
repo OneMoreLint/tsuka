@@ -1,0 +1,99 @@
+use std::collections::BTreeSet;
+
+use tsuka_semantic::facts::{Function, Location, Param, RefKind, Returns};
+
+use super::invariant_argument::{self, label};
+use super::{list_locations, snippet};
+use crate::Finding;
+use crate::index::Index;
+
+pub(super) const RULE: &str = "overwide-contract";
+
+pub fn check(index: &Index) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for function in index.functions.values() {
+        if index.is_public(&function.key) {
+            continue;
+        }
+        if let Some(returns) = function.returns.as_ref().filter(|returns| !returns.nullish) {
+            findings.push(return_finding(function, returns));
+        }
+        // A function passed around as a value may be called with anything; test-only calls do not establish a
+        // production contract.
+        let calls = index.calls_of(&function.key);
+        if calls.is_empty() || !calls.iter().any(|call| !index.in_test(&call.at)) || index.used_as_value(&function.key)
+        {
+            continue;
+        }
+        let invariant: BTreeSet<usize> =
+            invariant_argument::findings(index, function).into_iter().map(|(position, _)| position).collect();
+        for (position, param) in function.params.iter().enumerate().take_while(|(_, param)| !param.rest) {
+            let never_nullish =
+                calls.iter().all(|call| call.maybe_nullish.get(position).is_some_and(|&maybe_nullish| !maybe_nullish));
+            if param.nullable && param.default.is_none() && !invariant.contains(&position) && never_nullish {
+                let sites = calls.iter().map(|call| &call.at).collect();
+                findings.push(param_finding(index, function, param, position, sites));
+            }
+        }
+    }
+    findings
+}
+
+fn param_finding(index: &Index, function: &Function, param: &Param, position: usize, calls: Vec<&Location>) -> Finding {
+    let name = &function.key.name;
+    let label = label(param, position);
+    let checks: Vec<&Location> = param
+        .key
+        .iter()
+        .flat_map(|key| index.refs_of(key))
+        .filter(|reference| reference.kind == RefKind::NullCheck)
+        .map(|reference| &reference.at)
+        .collect();
+    let (message, mut fix) = if param.optional {
+        (format!("{label} of `{name}` is optional, but every call passes it"), format!("make {label} required"))
+    } else {
+        (
+            format!("{label} of `{name}` admits `null` or `undefined`, but no call passes either"),
+            format!("remove `null` and `undefined` from the type of {label}"),
+        )
+    };
+    let mut evidence = vec![
+        format!(
+            "{} calls, tests included, pass a value whose type rules out `null` and `undefined`: {}",
+            calls.len(),
+            list_locations(calls.into_iter())
+        ),
+        format!("`{name}` is not passed around as a value and is not reachable from an entry point"),
+    ];
+    if !checks.is_empty() {
+        evidence.push(format!("these checks of {label} are then dead: {}", list_locations(checks.into_iter())));
+        fix.push_str(", and remove the checks");
+    }
+    Finding {
+        rule: RULE,
+        at: param.at.clone(),
+        message,
+        evidence,
+        fix,
+        legit_if: format!("callers outside the project leave it out; then export `{name}` from an entry point"),
+    }
+}
+
+fn return_finding(function: &Function, returns: &Returns) -> Finding {
+    let name = &function.key.name;
+    Finding {
+        rule: RULE,
+        at: returns.at.clone(),
+        message: format!("`{name}` declares `{}`, but never returns `null` or `undefined`", snippet(&returns.declared)),
+        evidence: vec![
+            "every `return` gives a value whose type rules out `null` and `undefined`, and the end of the body is \
+             unreachable"
+                .into(),
+            format!("`{name}` is not reachable from an entry point"),
+        ],
+        fix: format!(
+            "remove `null` and `undefined` from the return type of `{name}`, and the checks callers make on its result"
+        ),
+        legit_if: "a missing result is part of the contract and an implementation that returns one is planned".into(),
+    }
+}

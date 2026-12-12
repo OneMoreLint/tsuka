@@ -1,0 +1,136 @@
+//! Runs tsuka on every project under `tests/fixtures/<rule>/<case>` and compares the text report with the
+//! case's `expected.txt`.
+//!
+//! A variant, `tests/fixtures/<rule>/variants/<name>.edit`, is the rule's `reported` case with a few lines
+//! changed. Its `<name>.expected` lists the findings that the change takes away (`-`) or adds (`+`), so each
+//! variant shows which edit silences which finding. A variant that changes no finding fails.
+//!
+//! An edit file opens with a description, then has blocks of `--- <path>`, the old text, `+++` and the new
+//! text. The old text must occur exactly once in the file; an empty old text creates the file.
+//!
+//! `TSUKA_BLESS=1` rewrites `expected.txt` and `.expected` files.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use tsuka::Options;
+
+#[test]
+fn fixtures() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let bless = std::env::var_os("TSUKA_BLESS").is_some();
+    let mut failed = Vec::new();
+    for rule in sorted(&root) {
+        let mut base = None;
+        for case in sorted(&rule).into_iter().filter(|case| !case.ends_with("variants")) {
+            let report = run(&case, None);
+            assert_eq!(report, run(&case, Some(1)), "{}: output depends on the checker count", case.display());
+            compare(&case.join("expected.txt"), &report, bless, &mut failed);
+            if case.ends_with("reported") {
+                base = Some((case, report));
+            }
+        }
+        let variants = rule.join("variants");
+        if !variants.exists() {
+            continue;
+        }
+        let (reported, base) = base.unwrap_or_else(|| panic!("{}: variants need a reported case", rule.display()));
+        for edit in sorted(&variants).into_iter().filter(|path| path.extension().is_some_and(|ext| ext == "edit")) {
+            let project = apply(&reported, &edit);
+            let changes = changes(&base, &run(&project, None));
+            if changes.is_empty() {
+                failed.push(format!("{}: the edit changes no finding\n", edit.display()));
+            } else {
+                compare(&edit.with_extension("expected"), &changes, bless, &mut failed);
+            }
+        }
+    }
+    assert!(failed.is_empty(), "snapshots differ (TSUKA_BLESS=1 to accept):\n\n{}", failed.join("\n"));
+}
+
+fn run(case: &Path, checkers: Option<usize>) -> String {
+    let options = Options { checkers, ..Options::default() };
+    let findings = tsuka::check(case, &options).unwrap_or_else(|error| panic!("{}: {error}", case.display()));
+    tsuka::report::text(&findings)
+}
+
+fn compare(expected: &Path, actual: &str, bless: bool, failed: &mut Vec<String>) {
+    if bless {
+        std::fs::write(expected, actual).unwrap();
+    } else if std::fs::read_to_string(expected).unwrap_or_default() != actual {
+        failed.push(format!("{}:\n{actual}", expected.display()));
+    }
+}
+
+fn sorted(dir: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<_> = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()).collect();
+    paths.sort();
+    paths
+}
+
+/// The findings, by headline, that one report has and the other lacks. Locations are left out because an edit
+/// moves the lines below it.
+fn changes(base: &str, variant: &str) -> String {
+    let mut count: BTreeMap<&str, i32> = BTreeMap::new();
+    let headlines = |report| str::lines(report).filter(|line| line.starts_with("error["));
+    for line in headlines(base) {
+        *count.entry(line).or_default() -= 1;
+    }
+    for line in headlines(variant) {
+        *count.entry(line).or_default() += 1;
+    }
+    let mut changes = String::new();
+    for (sign, gone) in [('-', true), ('+', false)] {
+        for (line, &n) in count.iter().filter(|(_, n)| (**n < 0) == gone && **n != 0) {
+            for _ in 0..n.abs() {
+                changes.push_str(&format!("{sign} {line}\n"));
+            }
+        }
+    }
+    changes
+}
+
+/// Copies the reported case to a scratch directory and applies the edit file to it.
+fn apply(reported: &Path, edit: &Path) -> PathBuf {
+    let rule = reported.parent().unwrap().file_name().unwrap();
+    let name = edit.file_stem().unwrap();
+    let project = Path::new(env!("CARGO_TARGET_TMPDIR")).join("variants").join(rule).join(name);
+    let _ = std::fs::remove_dir_all(&project);
+    copy(reported, &project);
+
+    let text = std::fs::read_to_string(edit).unwrap();
+    let mut blocks = text.split("\n--- ");
+    let description = blocks.next().unwrap_or_default();
+    assert!(!description.trim().is_empty(), "{}: the edit has no description", edit.display());
+    for block in blocks {
+        let mut lines = block.lines();
+        let path = lines.next().unwrap();
+        assert!(block.lines().any(|line| line == "+++"), "{}: a block for {path} has no `+++` line", edit.display());
+        let old = lines.by_ref().take_while(|&line| line != "+++").collect::<Vec<_>>().join("\n");
+        let new = lines.collect::<Vec<_>>().join("\n");
+        let file = project.join(path);
+        let source = if old.is_empty() {
+            assert!(!file.exists(), "{}: {path} exists, so the old text must not be empty", edit.display());
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            format!("{new}\n")
+        } else {
+            let source = std::fs::read_to_string(&file).unwrap_or_default();
+            assert_eq!(source.matches(&old).count(), 1, "{}: the old text must occur once in {path}", edit.display());
+            source.replacen(&old, &new, 1)
+        };
+        std::fs::write(&file, source).unwrap();
+    }
+    project
+}
+
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for path in sorted(from) {
+        let target = to.join(path.file_name().unwrap());
+        if path.is_dir() {
+            copy(&path, &target);
+        } else if !path.ends_with("expected.txt") {
+            std::fs::copy(&path, target).unwrap();
+        }
+    }
+}

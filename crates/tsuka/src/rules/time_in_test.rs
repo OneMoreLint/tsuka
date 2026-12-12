@@ -1,0 +1,39 @@
+use std::collections::BTreeSet;
+
+use super::{list_locations, list_names};
+use crate::Finding;
+use crate::index::Index;
+
+pub(super) const RULE: &str = "time-in-test";
+
+/// Test files that read the real clock or wait for real time, so they pass or fail with the machine's speed and
+/// the hour they run at. Fake timers in the file, in a setup file or in the Jest configuration silence it.
+pub fn check(index: &Index) -> Vec<Finding> {
+    let tests = || index.facts.files.iter().filter(|file| file.test);
+    if index.facts.fake_timers_everywhere || tests().any(|file| file.fake_timers && !file.test_cases) {
+        return Vec::new();
+    }
+    tests()
+        .filter(|file| file.test_cases && !file.fake_timers && !file.generated)
+        .filter_map(|file| {
+            let reads: Vec<_> =
+                file.clock_reads.iter().filter(|read| !(file.date_mocked && read.call == "Date.now")).collect();
+            let first = reads.first()?;
+            let calls: BTreeSet<&str> = reads.iter().map(|read| read.call).collect();
+            Some(Finding {
+                rule: RULE,
+                at: first.at.clone(),
+                message: format!("{} uses the real clock: {}", file.path, list_names(calls.iter().copied())),
+                evidence: vec![
+                    format!("calls at {}", list_locations(reads.iter().map(|read| &read.at))),
+                    "neither this file, a setup file nor the test runner configuration turns on fake timers".to_owned(),
+                ],
+                fix: "turn on fake timers (`vi.useFakeTimers()`, `jest.useFakeTimers()`) and set the time the test \
+                      needs; instead of a fixed delay, wait for the event itself"
+                    .to_owned(),
+                legit_if: "the test measures real time on purpose, such as a benchmark or a timeout of real I/O"
+                    .to_owned(),
+            })
+        })
+        .collect()
+}

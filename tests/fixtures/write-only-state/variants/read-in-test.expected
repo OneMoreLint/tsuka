@@ -1,0 +1,1 @@
+- error[write-only-state]: `Counter.count` is written but never read

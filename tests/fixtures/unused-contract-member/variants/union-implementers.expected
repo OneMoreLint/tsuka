@@ -1,0 +1,1 @@
+- error[unused-contract-member]: `Store.clear` is never used through `Store`

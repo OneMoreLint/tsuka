@@ -1,0 +1,6 @@
+The uses give `T` two different types.
+
+--- src/main.ts
+  firstOf([c]),
++++
+  firstOf([{ id: "3", label: "three" }]),

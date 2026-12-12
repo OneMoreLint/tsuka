@@ -1,0 +1,6 @@
+The old value of `count++` is used, so the field is read.
+
+--- src/counter.ts
+    this.count++;
++++
+    console.log(this.count++);

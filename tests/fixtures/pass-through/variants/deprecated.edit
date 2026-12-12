@@ -1,0 +1,7 @@
+A deprecated alias is on its way out already.
+
+--- src/service.ts
+export const loadUser =
++++
+/** @deprecated Use `getUser` instead. */
+export const loadUser =

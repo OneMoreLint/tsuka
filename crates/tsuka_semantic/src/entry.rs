@@ -1,0 +1,277 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use serde_json::Value;
+use tsrs_ast::{Kind, SourceFile};
+use tsrs_checker::Checker;
+use tsrs_compiler::Program;
+use tsrs_core::P;
+use tsrs_core::context::Context;
+use tsrs_core::tspath;
+use tsrs_tsoptions::outputpaths::{ForceEmitPaths, get_output_paths_for};
+
+use crate::extract::{key_of_declaration, resolve_alias};
+use crate::facts::SymbolKey;
+
+const ASSET_EXTENSIONS: &[&str] = &[
+    ".json", ".css", ".scss", ".less", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".wasm", ".md", ".txt",
+    ".html", ".map",
+];
+const SOURCE_EXTENSIONS: &[&str] = &[".ts", ".tsx", ".mts", ".cts"];
+const EMIT_PREFIXES: &[&str] = &["dist/", "lib/", "build/", "out/"];
+
+/// The declarations that code outside the package (or outside a workspace package in a monorepo) can reach through
+/// entry points in `package.json`. A package without `package.json` or without entry fields is an application, and
+/// none of its code is public. A pattern export, or an export group that matches no source file, makes every module
+/// export of that package public, since its public surface is then unknown. The exception is a missing file in a
+/// private package: nobody installs the package, so such an entry is a leftover.
+pub(crate) fn public_declarations(
+    root: &str,
+    program: &'static Program,
+    ctx: &Context,
+    files: &[P<SourceFile>],
+) -> Result<BTreeSet<SymbolKey>, String> {
+    let packages = group_by_package(root, files);
+    if packages.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+
+    let by_output = files_by_output_path(program, files);
+    let mut entries = Vec::new();
+    for (pkg_dir, pkg_files) in &packages {
+        let manifest_path = format!("{pkg_dir}/package.json");
+        let text = match std::fs::read_to_string(&manifest_path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("{manifest_path}: {error}")),
+        };
+        let manifest = serde_json::from_str::<Value>(&text).map_err(|error| format!("{manifest_path}: {error}"))?;
+        let private = manifest.get("private") == Some(&Value::Bool(true));
+        if pkg_dir != root && private {
+            continue;
+        }
+        collect_package_entries(pkg_dir, &manifest, private, pkg_files, &by_output, &mut entries);
+    }
+
+    let mut checker = program.get_type_checker(ctx);
+    let mut public = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    for file in entries {
+        collect_exports(root, &mut checker, file, &mut visited, &mut public);
+    }
+    Ok(public)
+}
+
+/// Groups each source file under the nearest ancestor directory (up to `root`) that contains a `package.json`.
+fn group_by_package(root: &str, files: &[P<SourceFile>]) -> BTreeMap<String, Vec<P<SourceFile>>> {
+    let mut cache: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut packages: BTreeMap<String, Vec<P<SourceFile>>> = BTreeMap::new();
+    let root_path = Path::new(root);
+    for &file in files {
+        let Some(parent) = Path::new(file.file_name()).parent() else {
+            continue;
+        };
+        let dir_key = parent.to_string_lossy().into_owned();
+        let pkg_dir = if let Some(cached) = cache.get(&dir_key) {
+            cached.clone()
+        } else {
+            let mut found = None;
+            let mut cur = Some(parent);
+            while let Some(dir) = cur {
+                if !dir.starts_with(root_path) {
+                    break;
+                }
+                if dir.join("package.json").is_file() {
+                    found = Some(dir.to_string_lossy().into_owned());
+                    break;
+                }
+                if dir == root_path {
+                    break;
+                }
+                cur = dir.parent();
+            }
+            cache.insert(dir_key, found.clone());
+            found
+        };
+        if let Some(pkg_dir) = pkg_dir {
+            packages.entry(pkg_dir).or_default().push(file);
+        }
+    }
+    packages
+}
+
+fn collect_package_entries(
+    pkg_dir: &str,
+    manifest: &Value,
+    private: bool,
+    pkg_files: &[P<SourceFile>],
+    by_output: &BTreeMap<String, P<SourceFile>>,
+    entries: &mut Vec<P<SourceFile>>,
+) {
+    let mut groups: Vec<Vec<String>> = Vec::new();
+    let mut root_group = Vec::new();
+    for field in ["main", "module", "types", "typings"] {
+        if let Some(value) = manifest.get(field) {
+            collect_strings(value, &mut root_group);
+        }
+    }
+    if !root_group.is_empty() {
+        groups.push(root_group);
+    }
+    if let Some(exports) = manifest.get("exports") {
+        collect_export_groups(exports, &mut groups);
+    }
+
+    // `bin` targets are CLI executables rather than library API surfaces: resolve matching source files if any,
+    // without treating a JS wrapper shim as an unknown library export surface.
+    if let Some(bin) = manifest.get("bin") {
+        let mut bins = Vec::new();
+        collect_strings(bin, &mut bins);
+        for specifier in &bins {
+            if !specifier.contains('*')
+                && let Some(file) = resolve_entry(pkg_dir, specifier, by_output)
+            {
+                entries.push(file);
+            }
+        }
+    }
+
+    for group in &groups {
+        let code: Vec<&str> = group.iter().map(String::as_str).filter(|s| is_code_specifier(s)).collect();
+        if code.is_empty() {
+            continue;
+        }
+        let mut has_pattern = false;
+        let mut matched = Vec::new();
+        for specifier in code {
+            if specifier.contains('*') {
+                has_pattern = true;
+            } else if let Some(file) = resolve_entry(pkg_dir, specifier, by_output) {
+                matched.push(file);
+            }
+        }
+        if !matched.is_empty() && !has_pattern {
+            entries.extend(matched);
+        } else if !private || has_pattern {
+            entries.extend(pkg_files.iter().copied());
+            return;
+        }
+    }
+}
+
+fn collect_export_groups(exports: &Value, groups: &mut Vec<Vec<String>>) {
+    if let Value::Object(map) = exports
+        && map.keys().any(|key| key.starts_with('.'))
+    {
+        for value in map.values() {
+            let mut group = Vec::new();
+            collect_strings(value, &mut group);
+            if !group.is_empty() {
+                groups.push(group);
+            }
+        }
+    } else {
+        let mut group = Vec::new();
+        collect_strings(exports, &mut group);
+        if !group.is_empty() {
+            groups.push(group);
+        }
+    }
+}
+
+fn is_code_specifier(specifier: &str) -> bool {
+    let lower = specifier.to_ascii_lowercase();
+    !ASSET_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
+}
+
+fn resolve_entry(pkg_dir: &str, specifier: &str, by_output: &BTreeMap<String, P<SourceFile>>) -> Option<P<SourceFile>> {
+    let path = tspath::normalize_path(&format!("{pkg_dir}/{specifier}"));
+    if let Some(&file) = by_output.get(&path).or_else(|| by_output.get(&format!("{path}.js"))) {
+        return Some(file);
+    }
+    let rel = specifier.strip_prefix("./").unwrap_or(specifier);
+    let stem = strip_module_extension(rel);
+    let try_stem = |candidate: &str| {
+        SOURCE_EXTENSIONS.iter().find_map(|ext| {
+            let full = tspath::normalize_path(&format!("{pkg_dir}/{candidate}{ext}"));
+            by_output.get(&full).copied()
+        })
+    };
+    if let Some(file) = try_stem(stem) {
+        return Some(file);
+    }
+    for prefix in EMIT_PREFIXES {
+        if let Some(rest) = stem.strip_prefix(prefix)
+            && let Some(file) = try_stem(&format!("src/{rest}")).or_else(|| try_stem(rest))
+        {
+            return Some(file);
+        }
+    }
+    if !stem.contains('/') {
+        return try_stem(&format!("src/{stem}"));
+    }
+    None
+}
+
+fn strip_module_extension(path: &str) -> &str {
+    for ext in [".d.ts", ".d.mts", ".d.cts", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"] {
+        if let Some(stem) = path.strip_suffix(ext) {
+            return stem;
+        }
+    }
+    path
+}
+
+fn collect_strings(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(text) => out.push(text.clone()),
+        Value::Object(map) => map.values().for_each(|value| collect_strings(value, out)),
+        Value::Array(items) => items.iter().for_each(|value| collect_strings(value, out)),
+        _ => {}
+    }
+}
+
+/// Each source file under its own path and the paths of the JavaScript and declarations emitted for it.
+fn files_by_output_path(program: &'static Program, files: &[P<SourceFile>]) -> BTreeMap<String, P<SourceFile>> {
+    let options = program.options();
+    let mut by_path = BTreeMap::new();
+    for &file in files {
+        let outputs = get_output_paths_for(
+            file,
+            &options,
+            program,
+            ForceEmitPaths { dts: true, js: true, declaration_map: false },
+        );
+        for path in [file.file_name(), outputs.js_file_path(), outputs.declaration_file_path()] {
+            if !path.is_empty() {
+                by_path.insert(tspath::normalize_path(path), file);
+            }
+        }
+    }
+    by_path
+}
+
+fn collect_exports(
+    root: &str,
+    checker: &mut Checker,
+    file: P<SourceFile>,
+    visited: &mut BTreeSet<String>,
+    public: &mut BTreeSet<SymbolKey>,
+) {
+    if !visited.insert(file.file_name().to_string()) {
+        return;
+    }
+    let Some(module) = file.symbol() else {
+        return;
+    };
+    for export in checker.get_exports_of_module_exported(module) {
+        let target = resolve_alias(checker, export);
+        for &declaration in target.declarations() {
+            if declaration.kind() == Kind::SourceFile {
+                collect_exports(root, checker, declaration.as_source_file_p(), visited, public);
+            } else if let Some(key) = key_of_declaration(root, declaration) {
+                public.insert(key);
+            }
+        }
+    }
+}
