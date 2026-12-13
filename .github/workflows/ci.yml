@@ -10,7 +10,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  KORSAI_VERSION: v0.2.0
+  KORSAI_VERSION: v0.3.0
 
 jobs:
   check:

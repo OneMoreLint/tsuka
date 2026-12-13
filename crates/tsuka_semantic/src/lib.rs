@@ -21,6 +21,7 @@ pub enum Error {
     Manifest { path: String, source: serde_json::Error },
     TsConfig { path: String, message: String },
     NoSourceFiles { path: String },
+    Thread(std::io::Error),
     Compiler(String),
 }
 
@@ -34,6 +35,7 @@ impl fmt::Display for Error {
                 f,
                 "{path} includes no source files; if it only references other projects, run tsuka on each of them"
             ),
+            Self::Thread(source) => write!(f, "cannot start the analysis thread: {source}"),
             Self::Compiler(message) => f.write_str(message),
         }
     }
@@ -44,6 +46,7 @@ impl std::error::Error for Error {
         match self {
             Self::Io { source, .. } => Some(source),
             Self::Manifest { source, .. } => Some(source),
+            Self::Thread(source) => Some(source),
             Self::TsConfig { .. } | Self::NoSourceFiles { .. } | Self::Compiler(_) => None,
         }
     }
@@ -65,7 +68,7 @@ pub fn analyze(root: &Path, options: &Options) -> Result<ProgramFacts, Error> {
             .name("tsuka".into())
             .stack_size(STACK_SIZE)
             .spawn_scoped(scope, || analyze_here(root, options))
-            .map_err(|error| Error::Compiler(format!("cannot start the analysis thread: {error}")))?;
+            .map_err(Error::Thread)?;
         worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     })
 }
