@@ -17,7 +17,7 @@ All notable changes to `tsuka` are documented here. The format follows
 
 ### Changed
 
-- `--format json` prints a versioned object instead of a bare array: `schema_version`, `tool`, `count`, `suppressed`, `baselined`, `findings` and `notes`. Each finding adds `severity`, `profile`, `category`, `fingerprint` and `docs_url`, and its position moves from `at` to `location`, which now includes `end_line` and `end_column`.
+- `--format json` prints a versioned object instead of a bare array: `schema_version`, `tool`, `count`, `suppressed`, `baselined`, `findings` and `notes`. Each finding adds `severity`, `profile`, `category`, `fingerprint`, `suppress` (the comment that silences it) and `docs_url`, and its position moves from `at` to `location`, which now includes `end_line` and `end_column`.
 - Rules outside the `slop` profile report as `warning[<rule>]` in the text output. Any finding still exits with `1`.
 - The text output ends with a summary line when there are no findings too, with the suppressed and baselined counts.
 

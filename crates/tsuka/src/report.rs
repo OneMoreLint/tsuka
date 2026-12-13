@@ -104,6 +104,7 @@ struct JsonFinding<'a> {
     evidence: &'a [String],
     fix: &'a str,
     legit_if: &'a str,
+    suppress: String,
     docs_url: String,
 }
 
@@ -130,6 +131,7 @@ pub fn json(outcome: &Outcome) -> String {
                 evidence: &finding.evidence,
                 fix: &finding.fix,
                 legit_if: &finding.legit_if,
+                suppress: rule.suppress(),
                 docs_url: rule.docs_url(),
             }
         })
@@ -159,7 +161,7 @@ pub fn sarif(outcome: &Outcome) -> String {
                 "shortDescription": { "text": rule.summary },
                 "fullDescription": { "text": rule.summary },
                 "helpUri": rule.docs_url(),
-                "help": { "text": format!("{} See {}", rule.summary, rule.docs_url()) },
+                "help": { "text": format!("{} Suppress with `{}`. See {}", rule.summary, rule.suppress(), rule.docs_url()) },
                 "defaultConfiguration": { "level": rule.profile.severity().name() },
                 "properties": { "tags": [rule.category, rule.profile.name()] },
             })
@@ -382,6 +384,7 @@ mod tests {
         assert_eq!(finding["profile"], "experimental");
         assert_eq!(finding["fingerprint"], sample().findings[0].fingerprint());
         assert_eq!(finding["location"]["end_column"], 54);
+        assert_eq!(finding["suppress"], "// tsuka-ignore[invariant-argument]: <reason>");
         assert_eq!(
             finding["docs_url"],
             "https://github.com/OneMoreLint/tsuka/blob/main/docs/rules/invariant-argument.md"

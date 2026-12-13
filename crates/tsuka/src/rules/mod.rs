@@ -74,6 +74,11 @@ pub struct Rule {
 }
 
 impl Rule {
+    /// The comment that silences one of its findings.
+    pub fn suppress(&self) -> String {
+        format!("// tsuka-ignore[{}]: <reason>", self.name)
+    }
+
     pub fn docs_url(&self) -> String {
         format!("https://github.com/OneMoreLint/tsuka/blob/main/docs/rules/{}.md", self.name)
     }

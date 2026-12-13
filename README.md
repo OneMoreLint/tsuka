@@ -251,6 +251,7 @@ The comment covers the next line of code (past blank lines, other comments and d
       "evidence": ["parameter and return types are identical to those of `findUser`", "callers: src/main.ts:3:1"],
       "fix": "call `findUser` directly and remove `loadUser`, `getUser`",
       "legit_if": "callers must not depend on `findUser` directly, for example because it belongs to another layer",
+      "suppress": "// tsuka-ignore[pass-through]: <reason>",
       "docs_url": "https://github.com/OneMoreLint/tsuka/blob/main/docs/rules/pass-through.md"
     }
   ],
@@ -273,7 +274,7 @@ Each result carries the finding's fingerprint as `partialFingerprints["tsuka/v1"
 
 ### Using with coding agents
 
-`tsuka` is designed to sit inside an agent's verification loop right next to `tsc` and tests. When piped (non-TTY), it strips ANSI escapes and keeps compact source snippets. Agents that parse output should use `--format json`: every finding carries `evidence`, `fix`, `legit_if` and a `docs_url`, so the agent can fix the structure instead of guessing.
+`tsuka` is designed to sit inside an agent's verification loop right next to `tsc` and tests. When piped (non-TTY), it strips ANSI escapes and keeps compact source snippets. Agents that parse output should use `--format json`: every finding carries `evidence`, `fix`, `legit_if`, the `suppress` comment to use when `legit_if` holds, and a `docs_url`, so the agent can fix the structure instead of guessing.
 
 Drop this into your `AGENTS.md` or `CLAUDE.md`:
 
