@@ -24,8 +24,10 @@ Before finishing any code change, run:
 cargo fmt --check
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
+korsai check .
 ```
 
+- `korsai` is part of CI (pinned via `KORSAI_VERSION` in `.github/workflows/ci.yml`); install or update locally with `brew install onemorelint/tap/korsai` / `brew upgrade onemorelint/tap/korsai`.
 - Every false-positive fix or new rule guard **must** add a regression variant (`variants/<case>.edit` and `variants/<case>.expected`) under `tests/fixtures/<rule>/`.
 - Use `TSUKA_BLESS=1 cargo test` only after intentional diagnostic text changes, and inspect the snapshot diff before committing.
 

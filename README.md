@@ -212,6 +212,7 @@ Every rule has a fixture project under `tests/fixtures/<rule>/reported/` plus `v
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+korsai check .   # optional: Rust sibling linter (brew install onemorelint/tap/korsai)
 ```
 
 Run `TSUKA_BLESS=1 cargo test` to update fixture snapshots after intentional output changes.

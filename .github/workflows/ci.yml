@@ -10,6 +10,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  KORSAI_VERSION: v0.2.0
 
 jobs:
   check:
@@ -31,3 +32,26 @@ jobs:
 
       - name: Test
         run: cargo test --locked
+
+  korsai:
+    name: korsai
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        run: rustup show active-toolchain
+
+      - name: Cache korsai bundle
+        id: korsai-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.local/share/korsai
+          key: korsai-${{ runner.os }}-${{ runner.arch }}-${{ env.KORSAI_VERSION }}
+
+      - name: Install korsai
+        if: steps.korsai-cache.outputs.cache-hit != 'true'
+        run: curl -LsSf "https://github.com/OneMoreLint/korsai/releases/download/${KORSAI_VERSION}/install.sh" | sh
+
+      - name: Run korsai
+        run: ~/.local/share/korsai/bin/korsai check .
