@@ -3,7 +3,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use tsrs_ast::{self as ast, Kind, ModifierFlags, Node, Symbol, SymbolFlags};
 use tsrs_core::P;
 
-use super::{Extractor, key_of_declaration, location, resolve_alias, source_text};
+use super::{Extractor, key_of_declaration, location, source_text};
 use crate::facts::BodyShape;
 
 /// Symbols that a function body declares and that renaming leaves the same.
@@ -76,9 +76,7 @@ impl Extractor<'_> {
     /// A local is hashed by the order it first appears in, a project declaration outside the function by its
     /// key, and anything else, such as a property of an object literal or a lib global, by its text.
     fn hash_name(&mut self, shape: &mut Shape, name: P<Node>) {
-        let symbol =
-            self.checker.get_symbol_at_location_exported(name).map(|symbol| resolve_alias(self.checker, symbol));
-        if let Some(symbol) = symbol
+        if let Some(symbol) = self.resolve(name)
             && let Some(&declaration) = symbol.declarations().first()
         {
             let declared_inside = ast::is_node_descendant_of(declaration, shape.function);

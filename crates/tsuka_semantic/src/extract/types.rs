@@ -25,14 +25,17 @@ impl Extractor<'_> {
     /// access or a read through an index signature (including through a local variable), an optional chain, or an
     /// `as` assertion that drops `null`.
     pub(super) fn may_be_nullish(&mut self, expression: P<Node>) -> bool {
-        let value = self.checker.get_type_at_location(expression);
-        may_be_nullish(value) || self.hidden_nullish(expression, true, 0)
+        self.expr_may_be_nullish(expression, true)
     }
 
     /// Whether an expression may give `undefined` at run time (triggering a parameter default).
     pub(super) fn may_be_undefined(&mut self, expression: P<Node>) -> bool {
+        self.expr_may_be_nullish(expression, false)
+    }
+
+    fn expr_may_be_nullish(&mut self, expression: P<Node>, include_null: bool) -> bool {
         let value = self.checker.get_type_at_location(expression);
-        may_be_undefined(value) || self.hidden_nullish(expression, false, 0)
+        type_may_be_nullish(value, include_null) || self.hidden_nullish(expression, include_null, 0)
     }
 
     /// Nullishness hidden from the static type (e.g. unchecked index access without `noUncheckedIndexedAccess`,
@@ -84,33 +87,24 @@ impl Extractor<'_> {
                 let data = expression.as_binary_expression();
                 match data.operator_token.kind() {
                     Kind::QuestionQuestionToken | Kind::BarBarToken => {
-                        if include_null {
-                            self.may_be_nullish(data.left) || self.may_be_nullish(data.right.get())
-                        } else {
-                            self.may_be_undefined(data.right.get())
-                        }
+                        (include_null && self.expr_may_be_nullish(data.left, true))
+                            || self.expr_may_be_nullish(data.right.get(), include_null)
                     }
                     Kind::AmpersandAmpersandToken => {
-                        if include_null {
-                            self.may_be_nullish(data.left) || self.may_be_nullish(data.right.get())
-                        } else {
-                            self.may_be_undefined(data.left) || self.may_be_undefined(data.right.get())
-                        }
+                        self.expr_may_be_nullish(data.left, include_null)
+                            || self.expr_may_be_nullish(data.right.get(), include_null)
                     }
                     _ => false,
                 }
             }
             Kind::ConditionalExpression => {
                 let data = expression.as_conditional_expression();
-                if include_null {
-                    self.may_be_nullish(data.when_true) || self.may_be_nullish(data.when_false)
-                } else {
-                    self.may_be_undefined(data.when_true) || self.may_be_undefined(data.when_false)
-                }
+                self.expr_may_be_nullish(data.when_true, include_null)
+                    || self.expr_may_be_nullish(data.when_false, include_null)
             }
-            Kind::AsExpression | Kind::TypeAssertionExpression => expression.expression().is_some_and(|operand| {
-                if include_null { self.may_be_nullish(operand) } else { self.may_be_undefined(operand) }
-            }),
+            Kind::AsExpression | Kind::TypeAssertionExpression => {
+                expression.expression().is_some_and(|operand| self.expr_may_be_nullish(operand, include_null))
+            }
             _ => false,
         }
     }
@@ -267,20 +261,15 @@ fn admits_nullish(t: P<Type>) -> bool {
             && t.types().iter().any(|part| part.flags().intersects(TypeFlags::Nullable)))
 }
 
-/// Whether a value of type `t` may be `null` or `undefined`, as far as the type tells: `any`, `unknown` and type
-/// parameters may be anything, and `never` means the checker believes the code unreachable when it is not.
-fn may_be_nullish(t: P<Type>) -> bool {
+/// Whether a value of type `t` may be `null` or `undefined` (or `undefined` only when `include_null` is false),
+/// as far as the type tells: `any`, `unknown` and type parameters may be anything, and `never` means the checker
+/// believes the code unreachable when it is not.
+fn type_may_be_nullish(t: P<Type>, include_null: bool) -> bool {
     let flags = t.flags();
-    flags.intersects(
-        TypeFlags::AnyOrUnknown | TypeFlags::Nullable | TypeFlags::Void | TypeFlags::Never | TypeFlags::Instantiable,
-    ) || (flags.intersects(TypeFlags::UnionOrIntersection) && t.types().iter().any(|&part| may_be_nullish(part)))
-}
-
-fn may_be_undefined(t: P<Type>) -> bool {
-    let flags = t.flags();
-    flags.intersects(
-        TypeFlags::AnyOrUnknown | TypeFlags::Undefined | TypeFlags::Void | TypeFlags::Never | TypeFlags::Instantiable,
-    ) || (flags.intersects(TypeFlags::UnionOrIntersection) && t.types().iter().any(|&part| may_be_undefined(part)))
+    let nullish = if include_null { TypeFlags::Nullable } else { TypeFlags::Undefined };
+    flags.intersects(TypeFlags::AnyOrUnknown | nullish | TypeFlags::Void | TypeFlags::Never | TypeFlags::Instantiable)
+        || (flags.intersects(TypeFlags::UnionOrIntersection)
+            && t.types().iter().any(|&part| type_may_be_nullish(part, include_null)))
 }
 
 /// The `return` statements of a function body, without those of nested functions and classes.

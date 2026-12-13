@@ -1,4 +1,4 @@
-use tsuka_semantic::facts::{Body, Class, Location, MemberKind, RefKind, SymbolKey};
+use tsuka_semantic::facts::{Class, Location, MemberKind, RefKind, SymbolKey};
 
 use super::{list_locations, list_names};
 use crate::Finding;
@@ -115,7 +115,7 @@ fn class_leaks(index: &Index, class: &Class) -> Vec<Finding> {
             fixes.push(format!("move the changes into methods of `{owner}` and make `{name}` private"));
         }
         for getter in &class.members {
-            if !matches!(&getter.body, Some(Body::Returns(returned)) if returned == name) {
+            if getter.returns_field.as_deref() != Some(name) {
                 continue;
             }
             let through: Vec<&Location> = changes_outside(&getter.key, &[RefKind::Mutate])

@@ -30,7 +30,7 @@ pub struct ProgramFacts {
     pub fake_timers_everywhere: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct FileFacts {
     pub path: String,
     pub test: bool,
@@ -161,26 +161,12 @@ pub struct Member {
     pub key: SymbolKey,
     pub at: Location,
     pub kind: MemberKind,
-    pub access: Access,
-    pub is_static: bool,
+    pub is_private: bool,
     pub decorated: bool,
     /// A base type declares a member with the same name, so the member can be read through that type.
     pub inherited: bool,
-    pub body: Option<Body>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Access {
-    Public,
-    Protected,
-    Private,
-}
-
-/// What a method or getter does, if its body is a single statement of a known form.
-#[derive(Debug)]
-pub enum Body {
-    /// `return this.field`: hands out the field's value.
-    Returns(String),
+    /// For a single-statement `return this.field` method or getter, the name of that field.
+    pub returns_field: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -25,22 +25,7 @@ pub(crate) fn file_facts(root: &str, checker: &mut Checker, file: P<SourceFile>)
             support,
             generated,
             path,
-            functions: Vec::new(),
-            calls: Vec::new(),
-            classes: Vec::new(),
-            interfaces: Vec::new(),
-            mutable_exports: Vec::new(),
-            shared_objects: Vec::new(),
-            refs: Vec::new(),
-            structural_reads: Vec::new(),
-            whole_reads: Vec::new(),
-            name_compares: Vec::new(),
-            instantiations: Vec::new(),
-            bodies: Vec::new(),
-            clock_reads: Vec::new(),
-            fake_timers: false,
-            date_mocked: false,
-            test_cases: false,
+            ..FileFacts::default()
         },
         enclosing: None,
     };
@@ -156,15 +141,14 @@ impl Extractor<'_> {
             Kind::CaseClause => self.name_compare(node),
             _ => {}
         }
-        let outer = match entered {
-            Some(key) => self.enclosing.replace(key),
-            None => self.enclosing.clone(),
-        };
+        let outer = entered.map(|key| self.enclosing.replace(key));
         node.for_each_child(&mut |child| {
             self.visit(child);
             false
         });
-        self.enclosing = outer;
+        if let Some(outer) = outer {
+            self.enclosing = outer;
+        }
     }
 
     fn function(&mut self, declaration: P<Node>, function: P<Node>) -> Option<SymbolKey> {

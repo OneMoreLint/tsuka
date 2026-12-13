@@ -4,7 +4,7 @@ use tsrs_core::P;
 
 use super::refs::COLLECTIONS;
 use super::{Extractor, key_of_declaration, location, string_literal};
-use crate::facts::{Access, Body, Class, Interface, Member, MemberKind, SharedObject, SymbolKey, Variable};
+use crate::facts::{Class, Interface, Member, MemberKind, SharedObject, SymbolKey, Variable};
 
 impl Extractor<'_> {
     pub(super) fn class(&mut self, class: P<Node>) {
@@ -115,43 +115,24 @@ impl Extractor<'_> {
     fn member(&mut self, member: P<Node>, kind: MemberKind, supertypes: &[P<Type>]) -> Option<Member> {
         let name = member.name().filter(|name| name.kind() != Kind::ComputedPropertyName)?;
         let key = key_of_declaration(self.root, member)?;
-        let access =
-            if name.kind() == Kind::PrivateIdentifier || ast::has_syntactic_modifier(member, ModifierFlags::Private) {
-                Access::Private
-            } else if ast::has_syntactic_modifier(member, ModifierFlags::Protected) {
-                Access::Protected
-            } else {
-                Access::Public
-            };
+        let is_private =
+            name.kind() == Kind::PrivateIdentifier || ast::has_syntactic_modifier(member, ModifierFlags::Private);
         let text = ast::get_property_name_for_property_name_node(name);
         let inherited =
             supertypes.iter().any(|&supertype| self.checker.get_property_of_type_exported(supertype, &text).is_some());
-        let body = match kind {
-            MemberKind::Method | MemberKind::Accessor => self.body(member),
+        let returns_field = match kind {
+            MemberKind::Method | MemberKind::Accessor => returns_field(member),
             MemberKind::Field => None,
         };
         Some(Member {
             key,
             at: location(self.root, name),
             kind,
-            access,
-            is_static: ast::has_syntactic_modifier(member, ModifierFlags::Static),
+            is_private,
             decorated: ast::has_decorators(member),
             inherited,
-            body,
+            returns_field,
         })
-    }
-
-    fn body(&mut self, method: P<Node>) -> Option<Body> {
-        let [statement] = method.body()?.statements() else {
-            return None;
-        };
-        if statement.kind() == Kind::ReturnStatement
-            && let Some(field) = statement.expression().map(ast::skip_parentheses).and_then(this_member)
-        {
-            return Some(Body::Returns(field));
-        }
-        None
     }
 
     fn extends_error(&mut self, class: P<Type>, depth: u32) -> bool {
@@ -217,6 +198,16 @@ impl Extractor<'_> {
             self.facts.shared_objects.push(SharedObject { key, at, properties });
         }
     }
+}
+
+/// If `method` is a single `return this.field;` statement, returns `field`.
+fn returns_field(method: P<Node>) -> Option<String> {
+    let [statement] = method.body()?.statements() else {
+        return None;
+    };
+    (statement.kind() == Kind::ReturnStatement)
+        .then(|| statement.expression().map(ast::skip_parentheses).and_then(this_member))
+        .flatten()
 }
 
 /// The name of the member that `this.name` reads.

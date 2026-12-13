@@ -1,4 +1,4 @@
-use tsuka_semantic::facts::{Access, Location, MemberKind, RefKind, SymbolKey};
+use tsuka_semantic::facts::{Location, MemberKind, RefKind, SymbolKey};
 
 use super::list_locations;
 use crate::Finding;
@@ -14,7 +14,7 @@ pub fn check(index: &Index) -> Vec<Finding> {
         }
         for field in &class.members {
             if field.kind != MemberKind::Field
-                || field.access == Access::Private
+                || field.is_private
                 || field.decorated
                 || field.inherited
                 || index.read_structurally(&field.key.name)

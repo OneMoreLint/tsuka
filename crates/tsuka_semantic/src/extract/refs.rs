@@ -42,7 +42,7 @@ impl Extractor<'_> {
         } else {
             self.checker.get_symbol_at_location_exported(identifier)
         };
-        let import = self.import_kind(identifier, parent, member, raw_symbol);
+        let import = self.import_kind(parent, member, raw_symbol);
         if import == Import::Type && kinds.iter().any(|kind| kind.by_value()) {
             kinds = &[RefKind::Type];
         }
@@ -64,6 +64,10 @@ impl Extractor<'_> {
         let Some(symbol) = symbol else {
             return;
         };
+        let keys = self.keys(symbol);
+        if keys.is_empty() {
+            return;
+        }
         if matches!(kinds, [RefKind::Type | RefKind::Keys | RefKind::Implements | RefKind::Extends]) {
             self.type_instantiation(identifier, symbol);
         }
@@ -79,19 +83,13 @@ impl Extractor<'_> {
         let receiver = object.and_then(|object| self.receiver(object));
         let fresh = object.is_some_and(|object| self.fresh(object));
         let mapped_receiver = object.is_some_and(|object| self.is_mapped_receiver(object));
-        self.add_refs(symbol, kinds, import, identifier, from_class, receiver, fresh, mapped_receiver);
+        self.push_refs(keys, kinds, import, identifier, from_class, receiver, fresh, mapped_receiver);
     }
 
-    /// Whether `identifier` reaches its target through a static `import` in this file, and whether that import is
+    /// Whether the reference reaches its target through a static `import` in this file, and whether that import is
     /// type-only. Instance property/method accesses (`obj.prop`) return `Import::None` unless `obj` is a static
     /// namespace import (`import * as ns from "..."`).
-    fn import_kind(
-        &mut self,
-        _identifier: P<Node>,
-        parent: P<Node>,
-        member: bool,
-        raw_symbol: Option<P<Symbol>>,
-    ) -> Import {
+    fn import_kind(&mut self, parent: P<Node>, member: bool, raw_symbol: Option<P<Symbol>>) -> Import {
         let binding = if member {
             let Some(object) = parent.expression().map(ast::skip_parentheses) else {
                 return Import::None;
@@ -130,8 +128,27 @@ impl Extractor<'_> {
         fresh: bool,
         mapped_receiver: bool,
     ) {
+        let keys = self.keys(symbol);
+        if keys.is_empty() {
+            return;
+        }
+        self.push_refs(keys, kinds, import, node, from_class, receiver, fresh, mapped_receiver);
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "internal helper packing all fields of a Ref")]
+    fn push_refs(
+        &mut self,
+        keys: Vec<SymbolKey>,
+        kinds: &[RefKind],
+        import: Import,
+        node: P<Node>,
+        from_class: Option<SymbolKey>,
+        receiver: Option<SymbolKey>,
+        fresh: bool,
+        mapped_receiver: bool,
+    ) {
         let at = location(self.root, node);
-        for to in self.keys(symbol) {
+        for to in keys {
             for &kind in kinds {
                 self.facts.refs.push(Ref {
                     to: to.clone(),
