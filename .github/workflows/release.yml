@@ -28,7 +28,6 @@ jobs:
     name: Cut changelog & verify
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.meta.outputs.version }}
       base_sha: ${{ steps.meta.outputs.base_sha }}
       dist_tag: ${{ steps.meta.outputs.dist_tag }}
     steps:
@@ -42,7 +41,6 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
         run: |
-          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
           echo "base_sha=$(git rev-parse HEAD)" >> "${GITHUB_OUTPUT}"
           case "${VERSION}" in
             *-*) echo "dist_tag=next" >> "${GITHUB_OUTPUT}" ;;
@@ -52,8 +50,6 @@ jobs:
       # First, because it validates the version format and refuses to release when
       # [Unreleased] in CHANGELOG.md says nothing.
       - name: Cut the changelog
-        env:
-          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
         run: .github/scripts/cut-changelog.sh "${{ inputs.version }}" "$(date -u +%Y-%m-%d)"
 
       - name: Check the version is free
@@ -179,7 +175,7 @@ jobs:
         shell: bash
         run: |
           ACTUAL=$("target/${{ matrix.target }}/release/${{ matrix.binary }}" --version | tr -d '\r')
-          EXPECTED="tsuka ${{ needs.prepare.outputs.version }}"
+          EXPECTED="tsuka ${{ inputs.version }}"
           echo "Binary reported: ${ACTUAL}"
           test "${ACTUAL}" = "${EXPECTED}"
 
@@ -245,7 +241,7 @@ jobs:
       # above were built from base_sha, not from a later commit.
       - name: Commit the changelog, manifests, and tag
         env:
-          VERSION: ${{ needs.prepare.outputs.version }}
+          VERSION: ${{ inputs.version }}
           BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
         run: |
           if [ "$(git rev-parse HEAD)" != "${BASE_SHA}" ]; then
@@ -280,7 +276,7 @@ jobs:
       - name: Publish the GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.prepare.outputs.version }}
+          VERSION: ${{ inputs.version }}
         run: |
           EXTRA_FLAGS=()
           case "${VERSION}" in
@@ -303,7 +299,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: v${{ needs.prepare.outputs.version }}
+          ref: v${{ inputs.version }}
 
       # Deliberately no registry-url here. It makes setup-node write an .npmrc
       # that conflicts with OIDC authentication once Trusted Publishing is enabled.
@@ -323,13 +319,13 @@ jobs:
       - name: Prepare npm packages
         run: |
           node scripts/prepare-npm.mjs \
-            --version "${{ needs.prepare.outputs.version }}" \
+            --version "${{ inputs.version }}" \
             --artifacts artifacts \
             --out dist-npm
 
       - name: Publish npm packages
         env:
-          VERSION: ${{ needs.prepare.outputs.version }}
+          VERSION: ${{ inputs.version }}
           NPM_DIST_TAG: ${{ needs.prepare.outputs.dist_tag }}
         run: |
           set -euo pipefail

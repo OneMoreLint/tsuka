@@ -2,11 +2,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const REPO_URL = "git+https://github.com/OneMoreLint/tsuka.git";
-const HOMEPAGE = "https://github.com/OneMoreLint/tsuka#readme";
-const BUGS_URL = "https://github.com/OneMoreLint/tsuka/issues";
 
 const TARGETS = [
   {
@@ -48,22 +46,20 @@ const TARGETS = [
   },
 ];
 
-function parseArgs(argv) {
-  const args = {};
-  for (let i = 0; i < argv.length; i += 2) {
-    const key = argv[i];
-    const value = argv[i + 1];
-    if (!key?.startsWith("--") || !value) {
-      throw new Error(`Invalid argument near ${key ?? "(end)"}`);
-    }
-    args[key.slice(2)] = value;
-  }
-  if (!args.version || !args.artifacts || !args.out) {
+function readArgs() {
+  const { values } = parseArgs({
+    options: {
+      version: { type: "string" },
+      artifacts: { type: "string" },
+      out: { type: "string" },
+    },
+  });
+  if (!values.version || !values.artifacts || !values.out) {
     throw new Error(
       "Usage: node scripts/prepare-npm.mjs --version <X.Y.Z> --artifacts <dir> --out <dir>"
     );
   }
-  return args;
+  return values;
 }
 
 function writeJson(filePath, data) {
@@ -71,7 +67,7 @@ function writeJson(filePath, data) {
 }
 
 function main() {
-  const { version, artifacts, out } = parseArgs(process.argv.slice(2));
+  const { version, artifacts, out } = readArgs();
   const artifactsDir = path.resolve(artifacts);
   const outDir = path.resolve(out);
 
@@ -79,6 +75,14 @@ function main() {
   fs.mkdirSync(outDir, { recursive: true });
 
   const licensePath = path.join(REPO_ROOT, "LICENSE");
+  const mainSrcDir = path.join(REPO_ROOT, "npm", "tsuka");
+  const mainPkg = JSON.parse(
+    fs.readFileSync(path.join(mainSrcDir, "package.json"), "utf8")
+  );
+  const sharedRepository = {
+    type: mainPkg.repository.type,
+    url: mainPkg.repository.url,
+  };
 
   for (const target of TARGETS) {
     const srcBinary = path.join(artifactsDir, `bin-${target.pkg}`, target.binary);
@@ -102,36 +106,25 @@ function main() {
       name: `@onemorelint/tsuka-${target.pkg}`,
       version,
       description: target.description,
-      license: "MIT",
-      repository: {
-        type: "git",
-        url: REPO_URL,
-      },
-      homepage: HOMEPAGE,
-      bugs: {
-        url: BUGS_URL,
-      },
+      license: mainPkg.license,
+      repository: sharedRepository,
+      homepage: mainPkg.homepage,
+      bugs: mainPkg.bugs,
       os: target.os,
       cpu: target.cpu,
       ...(target.libc ? { libc: target.libc } : {}),
       preferUnplugged: true,
       files: ["bin/", "LICENSE"],
-      publishConfig: {
-        access: "public",
-      },
+      publishConfig: mainPkg.publishConfig,
     };
     writeJson(path.join(pkgDir, "package.json"), pkgJson);
   }
 
   // Prepare the main @onemorelint/tsuka wrapper package.
-  const mainSrcDir = path.join(REPO_ROOT, "npm", "tsuka");
   const mainOutDir = path.join(outDir, "tsuka");
   const mainBinDir = path.join(mainOutDir, "bin");
   fs.mkdirSync(mainBinDir, { recursive: true });
 
-  const mainPkg = JSON.parse(
-    fs.readFileSync(path.join(mainSrcDir, "package.json"), "utf8")
-  );
   mainPkg.version = version;
   mainPkg.optionalDependencies = Object.fromEntries(
     TARGETS.map((t) => [`@onemorelint/tsuka-${t.pkg}`, version])
