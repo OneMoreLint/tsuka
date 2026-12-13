@@ -39,8 +39,7 @@ pub(crate) fn file_facts(root: &str, checker: &mut Checker, file: P<SourceFile>)
 }
 
 fn is_generated(file: P<SourceFile>) -> bool {
-    // korsai-ignore[panic-reachable-from-pub]: `skip_trivia` stops inside the text, after whole trivia characters
-    let header = &file.text()[..tsrs_scanner::skip_trivia(file.text(), 0) as usize];
+    let header = file.text().get(..tsrs_scanner::skip_trivia(file.text(), 0) as usize).unwrap_or("");
     header.contains("@generated") || header.contains("@ts-nocheck")
 }
 

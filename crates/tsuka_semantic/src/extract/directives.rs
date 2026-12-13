@@ -23,8 +23,7 @@ pub(super) fn directives(root: &str, file: P<SourceFile>) -> Vec<Directive> {
     comments
         .into_iter()
         .filter_map(|(pos, end)| {
-            // korsai-ignore[panic-reachable-from-pub]: the scanner's comment ranges are char boundaries of `text`
-            let comment = &text[pos as usize..end as usize];
+            let comment = text.get(pos as usize..end as usize)?;
             let body = match comment.strip_prefix("//") {
                 Some(body) => body,
                 None => comment.trim_start_matches("/*").trim_end_matches("*/").trim_start_matches('*'),
@@ -35,7 +34,8 @@ pub(super) fn directives(root: &str, file: P<SourceFile>) -> Vec<Directive> {
             let lines = match scope {
                 Scope::File => (1, u32::MAX),
                 Scope::Lines => {
-                    let code_before = !text[..pos as usize].rsplit('\n').next().unwrap_or_default().trim().is_empty();
+                    let code_before =
+                        !text.get(..pos as usize)?.rsplit('\n').next().unwrap_or_default().trim().is_empty();
                     covered_lines(&lines, code_before, line, end_line)
                 }
             };

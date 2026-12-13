@@ -4,7 +4,7 @@ pub mod facts;
 
 use std::fmt;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use tsrs_ast::SourceFile;
 use tsrs_compiler::{Program, ProgramOptions, new_compiler_host, new_program};
@@ -88,13 +88,12 @@ fn analyze_here(root: &Path, options: &Options) -> Result<ProgramFacts, Error> {
     let collected = Mutex::new(Vec::with_capacity(files.len()));
     let pooled = program.for_each_checker_group(&ctx, &files, |checker, _, file| {
         let facts = extract::file_facts(&root, checker, file);
-        // korsai-ignore[panic-reachable-from-pub]: the lock only guards a push, which cannot panic
-        collected.lock().unwrap().push(facts);
+        collected.lock().unwrap_or_else(PoisonError::into_inner).push(facts);
     });
     if !pooled {
         return Err(Error::Compiler("tsrs created the program without a checker pool".into()));
     }
-    let mut files_facts = collected.into_inner().unwrap();
+    let mut files_facts = collected.into_inner().unwrap_or_else(PoisonError::into_inner);
     files_facts.sort_by(|a, b| a.path.cmp(&b.path));
 
     let public = entry::public_declarations(&root, program, &ctx, &files)?;

@@ -216,8 +216,7 @@ pub fn sarif(outcome: &Outcome) -> String {
             "columnKind": "utf16CodeUnits",
         }],
     });
-    // korsai-ignore[panic-reachable-from-pub]: serde_json fails only on non-string map keys, and the report has none
-    serde_json::to_string_pretty(&report).expect("reports serialize") + "\n"
+    format!("{report:#}\n")
 }
 
 struct Palette {
