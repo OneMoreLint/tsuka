@@ -57,6 +57,8 @@ impl Extractor<'_> {
         node.kind().hash(&mut shape.hasher);
         match node.kind() {
             Kind::Identifier | Kind::PrivateIdentifier => self.hash_name(shape, node),
+            Kind::PrefixUnaryExpression => node.as_prefix_unary_expression().operator.hash(&mut shape.hasher),
+            Kind::PostfixUnaryExpression => node.as_postfix_unary_expression().operator.hash(&mut shape.hasher),
             Kind::StringLiteral
             | Kind::NoSubstitutionTemplateLiteral
             | Kind::NumericLiteral
@@ -71,6 +73,8 @@ impl Extractor<'_> {
             self.hash(shape, child);
             false
         });
+        // Delimit child lists so `f(g(a), b)` and `f(g(a, b))` do not produce the same stream.
+        0u8.hash(&mut shape.hasher);
     }
 
     /// A local is hashed by the order it first appears in, a project declaration outside the function by its

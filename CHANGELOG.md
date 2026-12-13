@@ -6,6 +6,18 @@ All notable changes to `tsuka` are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Windows path matching: normalize `canonicalize()` paths (stripping `\\?\` / `\\?\UNC\` verbatim prefixes and backslashes) and handle `/` roots so `tsuka` finds project sources on Windows.
+- Prevent potential stack overflow in nullish-expression tracing (`hidden_nullish`) on self- or mutually-referential local initializers.
+- Prevent panics on non-identifier `new` targets (e.g. `export const x = new ns.Client()`), computed `Error` properties (`[Symbol.toStringTag]`), error-recovered zero-length AST spans in `source_text`, and empty `CaseClause` expressions.
+- `overwide-contract`: `left ?? right` and `left || right` no longer treat a nullish `left` as making the whole expression nullish when `right` is non-nullish.
+- `semantic-clone`: hash prefix/postfix unary operators (`!x` vs `-x`) and delimit child lists (`f(g(a), b)` vs `f(g(a, b))`) so distinct expressions do not collide.
+- `pass-through`: stop forwarding chains at public exports and value-used `new` factories rather than suggesting their removal, and ignore mutual forwarding cycles.
+- `unused-contract-member`: inspect single-implementation dependency-inversion ports (which `single-impl-abstraction` intentionally keeps) and avoid double-counting getter/setter pairs or method overloads on a single class.
+- `speculative-generic`: match generic arrow/function-expression declarations (`const id = <T>(x: T) => x`) and namespace-qualified generic references (`ns.Box<T>`, `extends ns.Base<T>`).
+- Resolve overloaded function calls to the implementation declaration rather than the first overload signature.
+
 ## [0.1.1] - 2026-12-12
 
 ### Fixed

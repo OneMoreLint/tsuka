@@ -18,7 +18,7 @@ enum Passed<'a> {
 enum Invariant<'a> {
     NeverPassed,
     AlwaysSame(&'a str),
-    DefaultOverridden,
+    DefaultOverridden(&'a str),
 }
 
 pub fn check(index: &Index) -> Vec<Finding> {
@@ -35,7 +35,9 @@ pub fn check(index: &Index) -> Vec<Finding> {
             findings.push(match kind {
                 Invariant::NeverPassed => never_passed(function, param, &label, &production),
                 Invariant::AlwaysSame(value) => always_same(function, param, &label, value, &production),
-                Invariant::DefaultOverridden => default_overridden(function, param, &label, &production),
+                Invariant::DefaultOverridden(default) => {
+                    default_overridden(function, param, &label, default, &production)
+                }
             });
         }
     }
@@ -68,14 +70,22 @@ fn split_calls<'a>(index: &'a Index<'a>, function: &Function) -> Option<(Vec<&'a
 
 fn classify_param<'a>(
     position: usize,
-    param: &Param,
+    param: &'a Param,
     production: &[&'a Call],
     in_tests: &[&'a Call],
 ) -> Option<Invariant<'a>> {
-    let passed: Vec<Passed> = production.iter().map(|call| passed_at(call, position)).collect::<Option<_>>()?;
-    let test_passed: Vec<Passed> = in_tests.iter().map(|call| passed_at(call, position)).collect::<Option<_>>()?;
-    let first = &passed[0];
-    let uniform = passed.iter().chain(&test_passed).all(|value| value == first);
+    let first = passed_at(production.first()?, position)?;
+    let mut uniform = true;
+    let mut any_absent = first == Passed::Absent;
+    for &call in production[1..].iter().chain(in_tests) {
+        let value = passed_at(call, position)?;
+        if value != first {
+            uniform = false;
+        }
+        if value == Passed::Absent {
+            any_absent = true;
+        }
+    }
     let any_maybe_undefined =
         production.iter().chain(in_tests).any(|call| call.maybe_undefined.get(position).copied().unwrap_or(false));
     let empty_container_default = param.default.as_deref().is_some_and(|text| matches!(text.trim(), "{}" | "[]"));
@@ -92,15 +102,11 @@ fn classify_param<'a>(
         Passed::Value(Arg::Literal(value) | Arg::Constant { written: value, .. }) if uniform => {
             Some(Invariant::AlwaysSame(value))
         }
-        _ if param.default.is_some()
-            && !param.ambient_default
-            && !empty_container_default
-            && !any_maybe_undefined
-            && passed.iter().chain(&test_passed).all(|value| *value != Passed::Absent) =>
-        {
-            Some(Invariant::DefaultOverridden)
-        }
-        _ => None,
+        _ => param
+            .default
+            .as_deref()
+            .filter(|_| !param.ambient_default && !empty_container_default && !any_maybe_undefined && !any_absent)
+            .map(Invariant::DefaultOverridden),
     }
 }
 
@@ -143,9 +149,9 @@ fn never_passed(function: &Function, param: &Param, label: &str, production: &[&
     finding(param, format!("no call of `{name}` passes {label}"), production, fix, name)
 }
 
-fn default_overridden(function: &Function, param: &Param, label: &str, production: &[&Call]) -> Finding {
+fn default_overridden(function: &Function, param: &Param, label: &str, default: &str, production: &[&Call]) -> Finding {
     let name = &function.key.name;
-    let default = snippet(param.default.as_deref().unwrap_or_default(), 40);
+    let default = snippet(default, 40);
     finding(
         param,
         format!("every call of `{name}` passes {label}, so its default `{default}` is never used"),

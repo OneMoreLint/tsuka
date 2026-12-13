@@ -149,24 +149,27 @@ fn extract_snippet(source: &str, line: u32, column: u32, length: u32) -> Option<
     let span_chars = length.max(1) as usize;
 
     let mut expanded = String::with_capacity(raw.len());
+    let mut vis_len = 0usize;
     let mut vis_start = None;
     let mut vis_end = None;
     for (idx, ch) in raw.chars().enumerate() {
         if idx == start_char {
-            vis_start = Some(expanded.chars().count());
+            vis_start = Some(vis_len);
         }
         if ch == '\t' {
             for _ in 0..TAB_WIDTH {
                 expanded.push(' ');
             }
+            vis_len += TAB_WIDTH;
         } else if ch != '\r' {
             expanded.push(ch);
+            vis_len += 1;
         }
         if idx + 1 == start_char + span_chars {
-            vis_end = Some(expanded.chars().count());
+            vis_end = Some(vis_len);
         }
     }
-    let total = expanded.chars().count();
+    let total = vis_len;
     let vis_start = vis_start.unwrap_or(total);
     let vis_end = vis_end.unwrap_or_else(|| total.max(vis_start + 1));
     let vis_width = vis_end.saturating_sub(vis_start).max(1);
@@ -176,7 +179,6 @@ fn extract_snippet(source: &str, line: u32, column: u32, length: u32) -> Option<
         return Some(Snippet { line: expanded, offset: vis_start, width: clamped_width });
     }
 
-    let chars: Vec<char> = expanded.chars().collect();
     let win_start = vis_start.saturating_sub(30);
     let has_left = win_start > 0;
     let budget = MAX_SNIPPET_WIDTH - usize::from(has_left);
@@ -189,7 +191,7 @@ fn extract_snippet(source: &str, line: u32, column: u32, length: u32) -> Option<
     if has_left {
         line.push('…');
     }
-    line.extend(&chars[win_start..win_end]);
+    line.extend(expanded.chars().skip(win_start).take(win_end - win_start));
     if has_right {
         line.push('…');
     }
@@ -211,7 +213,7 @@ fn utf16_offset_to_char_index(line: &str, utf16_col: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use tsuka_semantic::facts::Location;
+    use crate::Location;
 
     use super::*;
 

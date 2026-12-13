@@ -11,7 +11,6 @@ use crate::index::Index;
 pub(super) const RULE: &str = "module-cycle";
 
 /// The values one module or directory uses from another.
-#[derive(Clone)]
 struct Edge<'a> {
     symbols: BTreeSet<&'a str>,
     first_use: &'a Location,
@@ -35,8 +34,14 @@ pub fn check(index: &Index) -> Vec<Finding> {
             let Some(&to) = position.get(reference.to.file.as_str()).filter(|&&to| to != from) else {
                 continue;
             };
-            let edge = Edge { symbols: BTreeSet::from([reference.to.name.as_str()]), first_use: &reference.at };
-            merge(&mut edges, (from, to), &edge);
+            let name = reference.to.name.as_str();
+            edges
+                .entry((from, to))
+                .and_modify(|edge| {
+                    edge.symbols.insert(name);
+                    edge.first_use = edge.first_use.min(&reference.at);
+                })
+                .or_insert_with(|| Edge { symbols: BTreeSet::from([name]), first_use: &reference.at });
         }
     }
 
@@ -57,23 +62,17 @@ pub fn check(index: &Index) -> Vec<Finding> {
 
 /// Cycles between sibling directories, built from the uses between files in different subdirectories.
 fn directory_cycles(files: &[&str], file_edges: &Edges) -> Vec<Finding> {
-    let mut by_parent: BTreeMap<String, BTreeMap<(String, String), Edge>> = BTreeMap::new();
+    let mut by_parent: BTreeMap<&str, BTreeMap<(&str, &str), Edge>> = BTreeMap::new();
     for (&(from, to), edge) in file_edges {
-        let from_dirs = directories(files[from]);
-        let to_dirs = directories(files[to]);
-        let common = from_dirs.iter().zip(&to_dirs).take_while(|(a, b)| a == b).count();
-        if common == from_dirs.len() || common == to_dirs.len() {
+        let Some((parent, from_dir, to_dir)) = sibling_dirs(files[from], files[to]) else {
             continue;
-        }
-        let key = (from_dirs[..=common].join("/"), to_dirs[..=common].join("/"));
-        merge(by_parent.entry(from_dirs[..common].join("/")).or_default(), key, edge);
+        };
+        merge(by_parent.entry(parent).or_default(), (from_dir, to_dir), edge);
     }
 
     let mut findings = Vec::new();
-    for edges in by_parent.values() {
-        let graph::Numbered { names, edges: indexed, adjacency } = graph::numbered(
-            edges.iter().map(|((from, to), edge)| ((from.as_str(), to.as_str()), edge.clone())).collect(),
-        );
+    for edges in by_parent.into_values() {
+        let graph::Numbered { names, edges: indexed, adjacency } = graph::numbered(edges);
         for component in graph::cycles(&adjacency) {
             findings.push(report("directories", &names, &indexed, &adjacency, &component));
         }
@@ -84,7 +83,7 @@ fn directory_cycles(files: &[&str], file_edges: &Edges) -> Vec<Finding> {
 fn merge<'a, K: Ord>(edges: &mut BTreeMap<K, Edge<'a>>, key: K, edge: &Edge<'a>) {
     match edges.entry(key) {
         Entry::Vacant(slot) => {
-            slot.insert(edge.clone());
+            slot.insert(Edge { symbols: edge.symbols.clone(), first_use: edge.first_use });
         }
         Entry::Occupied(mut slot) => {
             let merged = slot.get_mut();
@@ -94,10 +93,28 @@ fn merge<'a, K: Ord>(edges: &mut BTreeMap<K, Edge<'a>>, key: K, edge: &Edge<'a>)
     }
 }
 
-fn directories(path: &str) -> Vec<&str> {
-    let mut parts: Vec<&str> = path.split('/').collect();
-    parts.pop();
-    parts
+/// For two file paths in different sibling subdirectories under a shared parent directory, returns
+/// `(parent_dir, from_subdir, to_subdir)` as slices of `from` and `to`.
+fn sibling_dirs<'a>(from: &'a str, to: &'a str) -> Option<(&'a str, &'a str, &'a str)> {
+    let from_dir = from.rsplit_once('/')?.0;
+    let to_dir = to.rsplit_once('/')?.0;
+    let mut from_parts = from_dir.split('/');
+    let mut to_parts = to_dir.split('/');
+    let mut shared_len = 0usize;
+    loop {
+        match (from_parts.next(), to_parts.next()) {
+            (Some(a), Some(b)) if a == b => {
+                shared_len = if shared_len == 0 { a.len() } else { shared_len + 1 + a.len() };
+            }
+            (Some(a), Some(b)) => {
+                let parent = &from_dir[..shared_len];
+                let from_end = if shared_len == 0 { a.len() } else { shared_len + 1 + a.len() };
+                let to_end = if shared_len == 0 { b.len() } else { shared_len + 1 + b.len() };
+                return Some((parent, &from_dir[..from_end], &to_dir[..to_end]));
+            }
+            _ => return None,
+        }
+    }
 }
 
 /// Reports a strongly connected `component` through the shortest cycle that contains its weakest edge.

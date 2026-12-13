@@ -1,4 +1,4 @@
-use tsuka_semantic::facts::{Function, Location, Param, RefKind, Returns};
+use tsuka_semantic::facts::{Call, Function, Location, Param, RefKind, Returns};
 
 use super::invariant_argument::{self, label};
 use super::{list_locations, snippet};
@@ -39,15 +39,14 @@ pub fn check(index: &Index) -> Vec<Finding> {
         let invariant = invariant_argument::invariant_positions(index, function);
         for (position, param) in candidates {
             if !invariant.contains(&position) {
-                let sites = calls.iter().map(|call| &call.at).collect();
-                findings.push(param_finding(index, function, param, position, sites));
+                findings.push(param_finding(index, function, param, position, calls));
             }
         }
     }
     findings
 }
 
-fn param_finding(index: &Index, function: &Function, param: &Param, position: usize, calls: Vec<&Location>) -> Finding {
+fn param_finding(index: &Index, function: &Function, param: &Param, position: usize, calls: &[&Call]) -> Finding {
     let name = &function.key.name;
     let label = label(param, position);
     let checks: Vec<&Location> = param
@@ -65,12 +64,13 @@ fn param_finding(index: &Index, function: &Function, param: &Param, position: us
             format!("remove `null` and `undefined` from the type of {label}"),
         )
     };
+    let summary = if calls.len() == 1 {
+        "1 call, tests included, passes a value whose type rules out `null` and `undefined`".to_string()
+    } else {
+        format!("{} calls, tests included, pass a value whose type rules out `null` and `undefined`", calls.len())
+    };
     let mut evidence = vec![
-        format!(
-            "{} calls, tests included, pass a value whose type rules out `null` and `undefined`: {}",
-            calls.len(),
-            list_locations(calls.into_iter())
-        ),
+        format!("{summary}: {}", list_locations(calls.iter().map(|call| &call.at))),
         format!("`{name}` is not passed around as a value and is not reachable from an entry point"),
     ];
     if !checks.is_empty() {

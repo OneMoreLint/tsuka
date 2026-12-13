@@ -154,7 +154,7 @@ impl Extractor<'_> {
     fn function(&mut self, declaration: P<Node>, function: P<Node>) -> Option<SymbolKey> {
         let key = key_of_declaration(self.root, declaration)?;
         let mut params = Vec::new();
-        for param in own_params(function) {
+        for &param in own_params(function) {
             let data = param.as_parameter_declaration();
             let named = param.name().is_some_and(|name| name.kind() == Kind::Identifier);
             let initializer = data.initializer();
@@ -303,9 +303,15 @@ impl Extractor<'_> {
             self.pass_out(call);
             return;
         };
-        let declaration = symbol.and_then(|symbol| symbol.declarations().first().copied());
-        let params: Vec<P<Node>> =
-            declaration.and_then(callee_function).map(own_params).into_iter().flatten().collect();
+        let declaration = symbol.and_then(|symbol| {
+            symbol
+                .declarations()
+                .iter()
+                .copied()
+                .find(|d| d.kind() != Kind::FunctionDeclaration || d.body().is_some())
+                .or_else(|| symbol.declarations().first().copied())
+        });
+        let params = declaration.and_then(callee_function).map_or(&[][..], own_params);
         let mut args = Vec::new();
         let mut maybe_nullish = Vec::new();
         let mut maybe_undefined = Vec::new();
@@ -331,29 +337,31 @@ impl Extractor<'_> {
             maybe_undefined,
             spread,
         });
-        if let Some(generic) = declaration.and_then(|declaration| self.generic_declaration(declaration)) {
-            self.instantiate(call, generic);
+        if let Some(declaration) = declaration
+            && let Some(generic) = self.generic_declaration(declaration)
+        {
+            self.instantiate(call, declaration, generic);
         }
     }
 
     fn new_expression(&mut self, new: P<Node>) {
         self.pass_out(new);
-        let generic = new
+        let target = new
             .expression()
             .and_then(|class| self.resolve(class))
             .and_then(|symbol| symbol.declarations().first().copied())
             .filter(|declaration| declaration.kind() == Kind::ClassDeclaration)
-            .and_then(|declaration| self.generic_declaration(declaration));
-        if let Some(generic) = generic {
-            self.instantiate(new, generic);
+            .and_then(|declaration| self.generic_declaration(declaration).map(|generic| (declaration, generic)));
+        if let Some((declaration, generic)) = target {
+            self.instantiate(new, declaration, generic);
         }
     }
 
     /// Records the type arguments a call or `new` resolves to, inferred ones included.
-    fn instantiate(&mut self, call: P<Node>, generic: P<Node>) {
+    fn instantiate(&mut self, call: P<Node>, declaration: P<Node>, generic: P<Node>) {
         let signature = self.checker.get_resolved_signature_exported(call);
         let arguments = self.checker.get_type_arguments_for_resolved_signature(signature);
-        self.instantiation(call, generic, arguments);
+        self.instantiation(call, declaration, generic, arguments);
     }
 
     fn classify(&mut self, arg: P<Node>) -> Arg {
@@ -440,18 +448,19 @@ impl Extractor<'_> {
     }
 }
 
-/// The parameters a call passes arguments to: all but a `this` parameter.
-fn own_params(function: P<Node>) -> impl Iterator<Item = P<Node>> {
-    function
-        .parameters()
-        .iter()
-        .copied()
-        .filter(|param| param.name().is_none_or(|name| name.kind() != Kind::Identifier || name.text() != "this"))
+/// The parameters a call passes arguments to: all but a leading `this` parameter.
+fn own_params(function: P<Node>) -> &'static [P<Node>] {
+    let params = function.parameters();
+    let has_this = params
+        .first()
+        .and_then(|param| param.name())
+        .is_some_and(|name| name.kind() == Kind::Identifier && name.text() == "this");
+    if has_this { &params[1..] } else { params }
 }
 
 /// The function a call of the declared name runs: a function declaration, or a variable that holds an arrow
 /// function or a function expression.
-pub(super) fn callee_function(declaration: P<Node>) -> Option<P<Node>> {
+fn callee_function(declaration: P<Node>) -> Option<P<Node>> {
     match declaration.kind() {
         Kind::FunctionDeclaration => Some(declaration),
         Kind::VariableDeclaration => declaration
@@ -507,25 +516,25 @@ pub(crate) fn key_of_declaration(root: &str, declaration: P<Node>) -> Option<Sym
     let name = declaration.name();
     Some(SymbolKey {
         file: relative(root, file.file_name()),
-        pos: token_pos(name.unwrap_or(declaration)),
+        pos: token_pos_in(file, name.unwrap_or(declaration)),
         name: name.map_or("default", source_text).to_string(),
     })
 }
 
-fn token_pos(node: P<Node>) -> u32 {
-    let file = ast::get_source_file_of_node(node).expect("nodes of a program belong to a source file");
+fn token_pos_in(file: P<SourceFile>, node: P<Node>) -> u32 {
     tsrs_scanner::skip_trivia(file.text(), node.pos().expect_source("parsed nodes have source positions"))
 }
 
 fn source_text(node: P<Node>) -> &'static str {
     let file = ast::get_source_file_of_node(node).expect("nodes of a program belong to a source file");
-    let end = node.end().expect_source("parsed nodes have source positions") as usize;
-    &file.text()[token_pos(node) as usize..end]
+    let start = token_pos_in(file, node) as usize;
+    let end = (node.end().expect_source("parsed nodes have source positions") as usize).min(file.text().len());
+    file.text().get(start..end).unwrap_or("")
 }
 
 fn location(root: &str, node: P<Node>) -> Location {
     let file = ast::get_source_file_of_node(node).expect("nodes of a program belong to a source file");
-    let start = token_pos(node);
+    let start = token_pos_in(file, node);
     let end = (node.end().expect_source("parsed nodes have source positions") as usize).min(file.text().len());
     let first_line = file.text().get(start as usize..end).and_then(|slice| slice.split('\n').next()).unwrap_or("");
     let length = first_line.trim_end_matches('\r').chars().count().max(1) as u32;

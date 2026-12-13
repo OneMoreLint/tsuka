@@ -1,0 +1,10 @@
+A mutual forwarding cycle (`loadUser -> getUser -> loadUser`) has no outside target to call directly.
+
+--- src/service.ts
+export function getUser(id: string): User {
+  return findUser(id);
+}
++++
+export function getUser(id: string): User {
+  return loadUser(id);
+}

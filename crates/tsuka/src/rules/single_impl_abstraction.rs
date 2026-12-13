@@ -11,6 +11,16 @@ pub(super) const RULE: &str = "single-impl-abstraction";
 
 pub fn check(index: &Index) -> Vec<Finding> {
     let modules = Modules::new(index);
+    let extended: BTreeSet<&SymbolKey> = index.interfaces.values().flat_map(|interface| &interface.extends).collect();
+    let mut implementers: BTreeMap<&SymbolKey, Vec<&Class>> = BTreeMap::new();
+    for &class in index.classes.values() {
+        if let Some(base) = &class.extends {
+            implementers.entry(base).or_default().push(class);
+        }
+        for iface in &class.implements {
+            implementers.entry(iface).or_default().push(class);
+        }
+    }
     let interfaces = index
         .interfaces
         .values()
@@ -24,36 +34,34 @@ pub fn check(index: &Index) -> Vec<Finding> {
     interfaces
         .chain(abstract_classes)
         .filter_map(|(key, at)| {
-            let implementation = sole_implementation(index, key)?;
-            if modules.is_port(index, key, &implementation.key.file) {
+            let [only] = implementers.get(key).map_or(&[][..], Vec::as_slice) else {
+                return None;
+            };
+            if !is_sole_implementation(index, key, only, &extended) || modules.is_port(index, key, &only.key.file) {
                 return None;
             }
-            Some(report(index, key, at, implementation))
+            Some(report(index, key, at, only))
         })
         .collect()
 }
 
-/// The only thing that implements a closed abstraction, if that is a production class.
-pub(super) fn sole_implementation<'a>(index: &Index<'a>, abstraction: &SymbolKey) -> Option<&'a Class> {
-    if index.is_public(abstraction)
-        || index.interfaces.values().any(|interface| interface.extends.contains(abstraction))
-    {
-        return None;
+/// Whether `only` is the sole implementation of a closed abstraction: a module-level production class, with no
+/// sub-interfaces extending `abstraction` and no other `implements`/`extends` references (such as test doubles).
+pub(super) fn is_sole_implementation(
+    index: &Index,
+    abstraction: &SymbolKey,
+    only: &Class,
+    extended: &BTreeSet<&SymbolKey>,
+) -> bool {
+    if !only.module_level || index.in_test(&only.at) || index.is_public(abstraction) || extended.contains(abstraction) {
+        return false;
     }
-    let implementations = index
+    index
         .refs_of(abstraction)
         .iter()
-        .filter(|reference| matches!(reference.kind, RefKind::Implements | RefKind::Extends));
-    if implementations.count() != 1 {
-        return None;
-    }
-    // A class that names the abstraction makes one of those references, so it is the only one.
-    index
-        .classes
-        .values()
-        .copied()
-        .find(|class| class.extends.as_ref() == Some(abstraction) || class.implements.contains(abstraction))
-        .filter(|class| class.module_level && !index.in_test(&class.at))
+        .filter(|reference| matches!(reference.kind, RefKind::Implements | RefKind::Extends))
+        .count()
+        == 1
 }
 
 fn report(index: &Index, abstraction: &SymbolKey, at: &Location, class: &Class) -> Finding {
@@ -102,13 +110,13 @@ fn report(index: &Index, abstraction: &SymbolKey, at: &Location, class: &Class) 
 }
 
 /// Production modules and the declarations each one uses from the others, types included.
-struct Modules<'a> {
+pub(super) struct Modules<'a> {
     position: BTreeMap<&'a str, usize>,
     edges: BTreeMap<(usize, usize), BTreeSet<&'a SymbolKey>>,
 }
 
 impl<'a> Modules<'a> {
-    fn new(index: &Index<'a>) -> Self {
+    pub(super) fn new(index: &Index<'a>) -> Self {
         let production: Vec<_> =
             index.facts.files.iter().filter(|file| !file.test && !file.support && !file.generated).collect();
         let position: BTreeMap<&str, usize> =
@@ -126,7 +134,7 @@ impl<'a> Modules<'a> {
 
     /// Whether the abstraction inverts a dependency: its module does not depend on the implementation's, and
     /// naming the implementation where the abstraction is named would make a module cycle.
-    fn is_port(&self, index: &Index, abstraction: &SymbolKey, implementation_file: &str) -> bool {
+    pub(super) fn is_port(&self, index: &Index, abstraction: &SymbolKey, implementation_file: &str) -> bool {
         let (Some(&declared), Some(&implemented)) =
             (self.position.get(abstraction.file.as_str()), self.position.get(implementation_file))
         else {
@@ -138,19 +146,19 @@ impl<'a> Modules<'a> {
         // Without the abstraction, which goes away with the change.
         let mut adjacency = vec![Vec::new(); self.position.len()];
         for (&(from, to), used) in &self.edges {
-            if used.iter().any(|&key| key != abstraction) {
+            if used.len() > 1 || !used.contains(abstraction) {
                 adjacency[from].push(to);
             }
         }
-        let reaches = |from: usize, to: usize| graph::shortest_path(&adjacency, from, to, |_| true).is_some();
-        if reaches(declared, implemented) {
+        if graph::shortest_path(&adjacency, declared, implemented, |_| true).is_some() {
             return false;
         }
+        let from_implemented = graph::reachable_from(&adjacency, implemented);
         index
             .refs_of(abstraction)
             .iter()
             .filter(|reference| reference.kind != RefKind::Implements)
             .filter_map(|reference| self.position.get(reference.at.file.as_str()))
-            .any(|&user| user != implemented && reaches(implemented, user))
+            .any(|&user| user != implemented && from_implemented[user])
     }
 }

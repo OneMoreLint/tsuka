@@ -102,9 +102,11 @@ impl Extractor<'_> {
         };
         let mut keys = Vec::new();
         for &named in clause.as_heritage_clause().types().nodes() {
-            let name = match named.kind() {
-                Kind::TypeReference => named.as_type_reference_node().type_name,
-                _ => named.expression().unwrap(),
+            let Some(name) = (match named.kind() {
+                Kind::TypeReference => Some(named.as_type_reference_node().type_name),
+                _ => named.expression(),
+            }) else {
+                continue;
             };
             let declared = self.resolve(name).and_then(|symbol| symbol.declarations().first().copied());
             keys.extend(declared.and_then(|declared| key_of_declaration(self.root, declared)));
@@ -143,9 +145,10 @@ impl Extractor<'_> {
             let Some(symbol) = base.symbol() else {
                 continue;
             };
-            let from_lib = symbol.declarations().iter().all(|&declaration| {
-                ast::get_source_file_of_node(declaration).is_some_and(|file| file.is_declaration_file())
-            });
+            let from_lib = !symbol.declarations().is_empty()
+                && symbol.declarations().iter().all(|&declaration| {
+                    ast::get_source_file_of_node(declaration).is_some_and(|file| file.is_declaration_file())
+                });
             if symbol.name() == "Error" && from_lib {
                 return true;
             }
@@ -190,7 +193,11 @@ impl Extractor<'_> {
                     .filter_map(|&property| key_of_declaration(self.root, property))
                     .collect(),
                 Kind::ArrayLiteralExpression => Vec::new(),
-                Kind::NewExpression if value.expression().is_some_and(|class| COLLECTIONS.contains(&class.text())) => {
+                Kind::NewExpression
+                    if value.expression().map(ast::skip_parentheses).is_some_and(|class| {
+                        class.kind() == Kind::Identifier && COLLECTIONS.contains(&class.text())
+                    }) =>
+                {
                     Vec::new()
                 }
                 _ => continue,
@@ -223,7 +230,11 @@ fn assigned_names(class: P<Node>) -> Vec<String> {
     let mut names = Vec::new();
     for &member in class.members() {
         match member.kind() {
-            Kind::PropertyDeclaration if member.name().is_some_and(|name| name.text() == "name") => {
+            Kind::PropertyDeclaration
+                if member.name().is_some_and(|name| {
+                    matches!(name.kind(), Kind::Identifier | Kind::StringLiteral) && name.text() == "name"
+                }) =>
+            {
                 names.extend(member.initializer().and_then(string_literal));
             }
             Kind::Constructor => {
@@ -234,7 +245,9 @@ fn assigned_names(class: P<Node>) -> Vec<String> {
                     if statement.kind() != Kind::ExpressionStatement {
                         continue;
                     }
-                    let assignment = statement.expression().unwrap();
+                    let Some(assignment) = statement.expression() else {
+                        continue;
+                    };
                     if assignment.kind() != Kind::BinaryExpression {
                         continue;
                     }

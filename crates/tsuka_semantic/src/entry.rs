@@ -10,9 +10,9 @@ use tsrs_core::context::Context;
 use tsrs_core::tspath;
 use tsrs_tsoptions::outputpaths::{ForceEmitPaths, get_output_paths_for};
 
-use crate::Error;
 use crate::extract::{key_of_declaration, resolve_alias};
 use crate::facts::SymbolKey;
+use crate::{Error, normalize_fs_path};
 
 const ASSET_EXTENSIONS: &[&str] = &[
     ".json", ".css", ".scss", ".less", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".wasm", ".md", ".txt",
@@ -40,7 +40,7 @@ pub(crate) fn public_declarations(
     let by_output = files_by_output_path(program, files);
     let mut entries = Vec::new();
     for (pkg_dir, pkg_files) in &packages {
-        let manifest_path = format!("{pkg_dir}/package.json");
+        let manifest_path = tspath::combine_paths(pkg_dir, &["package.json"]);
         let text = match std::fs::read_to_string(&manifest_path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -84,7 +84,7 @@ fn group_by_package(root: &str, files: &[P<SourceFile>]) -> BTreeMap<String, Vec
                     break;
                 }
                 if dir.join("package.json").is_file() {
-                    found = Some(dir.to_string_lossy().into_owned());
+                    found = Some(normalize_fs_path(dir));
                     break;
                 }
                 if dir == root_path {

@@ -21,15 +21,25 @@ pub fn check(index: &Index) -> Vec<Finding> {
             {
                 continue;
             }
-            let owner = format!("`{}.{}`", class.key.name, field.key.name);
-            findings.extend(write_only(index, &field.key, &field.at, &owner, &class.key.name));
+            findings.extend(write_only(
+                index,
+                &field.key,
+                &field.at,
+                || format!("`{}.{}`", class.key.name, field.key.name),
+                &class.key.name,
+            ));
         }
     }
     for file in &index.facts.files {
         for variable in &file.mutable_exports {
             if !index.is_public(&variable.key) {
-                let name = format!("`{}`", variable.key.name);
-                findings.extend(write_only(index, &variable.key, &variable.at, &name, &variable.key.name));
+                findings.extend(write_only(
+                    index,
+                    &variable.key,
+                    &variable.at,
+                    || format!("`{}`", variable.key.name),
+                    &variable.key.name,
+                ));
             }
         }
     }
@@ -37,21 +47,29 @@ pub fn check(index: &Index) -> Vec<Finding> {
 }
 
 /// `exported` is what an entry point would have to export for the state to be read outside the project.
-fn write_only(index: &Index, key: &SymbolKey, at: &Location, name: &str, exported: &str) -> Option<Finding> {
-    let refs: Vec<_> = index
-        .refs_of(key)
-        .iter()
-        .filter(|reference| !(reference.mapped_receiver && reference.kind == RefKind::Write))
-        .collect();
-    if refs.is_empty() || refs.iter().any(|reference| reference.kind != RefKind::Write) {
+fn write_only(
+    index: &Index,
+    key: &SymbolKey,
+    at: &Location,
+    format_name: impl FnOnce() -> String,
+    exported: &str,
+) -> Option<Finding> {
+    let raw = index.refs_of(key);
+    if raw.is_empty() || raw.iter().any(|reference| reference.kind != RefKind::Write) {
         return None;
     }
+    let writes: Vec<&Location> =
+        raw.iter().filter(|reference| !reference.mapped_receiver).map(|reference| &reference.at).collect();
+    if writes.is_empty() {
+        return None;
+    }
+    let name = format_name();
     Some(Finding {
         rule: RULE,
         at: at.clone(),
         message: format!("{name} is written but never read"),
         evidence: vec![
-            format!("written at {}", list_locations(refs.iter().map(|reference| &reference.at))),
+            format!("written at {}", list_locations(writes.into_iter())),
             format!(
                 "no code, tests included, reads it by name or reads the whole object; `{exported}` is not reachable \
                  from an entry point"

@@ -1,0 +1,14 @@
+An internal wrapper calling a public factory stops at the public boundary instead of folding it into the chain.
+
+--- package.json
+{ "name": "app", "private": true }
++++
+{ "name": "app", "main": "./src/public.ts" }
+--- src/public.ts
++++
+export { createCache } from "./service.js";
+--- src/service.ts
+export const loadUser = (id: string): User => getUser(id);
++++
+export const loadUser = (id: string): User => getUser(id);
+export const makeCache = (size: number): Cache => createCache(size);

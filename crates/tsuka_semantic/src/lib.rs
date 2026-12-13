@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use tsrs_ast::SourceFile;
 use tsrs_compiler::{Program, ProgramOptions, new_compiler_host, new_program};
 use tsrs_core::context::Context;
-use tsrs_core::{CompilerOptions, P};
+use tsrs_core::{CompilerOptions, P, tspath};
 use tsrs_tsoptions::{ParseConfigHost, get_parsed_command_line_of_config_file};
 use tsrs_vfs::{FS, bundled, osvfs};
 
@@ -56,16 +56,15 @@ pub struct Options {
 
 /// Reads the project whose `tsconfig.json` is in `root` and describes it as facts.
 pub fn analyze(root: &Path, options: &Options) -> Result<ProgramFacts, Error> {
-    let root = std::fs::canonicalize(root)
-        .map_err(|source| Error::Io { path: root.display().to_string(), source })?
-        .to_string_lossy()
-        .into_owned();
+    let canonical =
+        std::fs::canonicalize(root).map_err(|source| Error::Io { path: root.display().to_string(), source })?;
+    let root = normalize_fs_path(&canonical);
     let program = load(&root, options)?;
     let ctx = Context::default();
     let files: Vec<P<SourceFile>> =
         program.source_files().iter().copied().filter(|file| is_own_source(&root, *file)).collect();
     if files.is_empty() {
-        return Err(Error::NoSourceFiles { path: format!("{root}/tsconfig.json") });
+        return Err(Error::NoSourceFiles { path: tspath::combine_paths(&root, &["tsconfig.json"]) });
     }
 
     let collected = Mutex::new(Vec::with_capacity(files.len()));
@@ -115,7 +114,7 @@ impl ParseConfigHost for ConfigHost {
 fn load(root: &str, options: &Options) -> Result<&'static Program, Error> {
     let fs: Arc<dyn FS> = Arc::new(bundled::wrap_fs(osvfs::fs()));
     let host = ConfigHost { cwd: root.to_string(), fs: Arc::clone(&fs) };
-    let tsconfig = format!("{root}/tsconfig.json");
+    let tsconfig = tspath::combine_paths(root, &["tsconfig.json"]);
     let overrides = CompilerOptions {
         checkers: options.checkers.map(|checkers| i64::try_from(checkers).unwrap_or(i64::MAX)),
         ..CompilerOptions::default()
@@ -131,13 +130,48 @@ fn load(root: &str, options: &Options) -> Result<&'static Program, Error> {
     new_program(&Context::default(), program_options).map_err(|error| Error::Compiler(error.to_string()))
 }
 
+/// Normalizes an OS path (including Windows `\\?\` verbatim prefixes and backslashes) into `tsrs`'s forward-slash
+/// representation without a trailing slash (except for `/`).
+pub(crate) fn normalize_fs_path(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    };
+    let normalized = tspath::normalize_path(&stripped);
+    if normalized.len() > 1 { normalized.trim_end_matches('/').to_owned() } else { normalized }
+}
+
 fn is_own_source(root: &str, file: P<SourceFile>) -> bool {
     let name = file.file_name();
-    !file.is_declaration_file()
-        && name.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'))
-        && !name.contains("/node_modules/")
+    let under_root =
+        if root == "/" { name.starts_with('/') } else { name.strip_prefix(root).is_some_and(|r| r.starts_with('/')) };
+    !file.is_declaration_file() && under_root && !name.contains("/node_modules/")
 }
 
 fn relative(root: &str, file_name: &str) -> String {
-    file_name.strip_prefix(root).and_then(|rest| rest.strip_prefix('/')).unwrap_or(file_name).to_string()
+    let rel = if root == "/" {
+        file_name.strip_prefix('/')
+    } else {
+        file_name.strip_prefix(root).and_then(|rest| rest.strip_prefix('/'))
+    };
+    rel.unwrap_or(file_name).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_fs_path_handles_windows_verbatim_and_unix_root() {
+        assert_eq!(normalize_fs_path(Path::new(r"\\?\C:\Users\dev\app\")), "C:/Users/dev/app");
+        assert_eq!(normalize_fs_path(Path::new(r"\\?\UNC\server\share\app\")), "//server/share/app");
+        assert_eq!(normalize_fs_path(Path::new("/tmp/project/")), "/tmp/project");
+        assert_eq!(normalize_fs_path(Path::new("/")), "/");
+        assert_eq!(relative("/", "/src/index.ts"), "src/index.ts");
+        assert_eq!(relative("C:/Users/dev/app", "C:/Users/dev/app/src/index.ts"), "src/index.ts");
+    }
 }

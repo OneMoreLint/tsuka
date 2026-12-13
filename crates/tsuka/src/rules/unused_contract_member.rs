@@ -1,8 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use tsuka_semantic::facts::{Class, Interface, Location, Member, RefKind};
+use tsuka_semantic::facts::{Class, Interface, Location, Member, RefKind, SymbolKey};
 
-use super::{list_locations, list_names, single_impl_abstraction};
+use super::single_impl_abstraction::{self, Modules};
+use super::{list_locations, list_names};
 use crate::Finding;
 use crate::index::Index;
 
@@ -11,6 +12,14 @@ pub(super) const RULE: &str = "unused-contract-member";
 /// Interfaces that classes implement. An interface no class implements describes data, and its unused members
 /// are a matter for other linters.
 pub fn check(index: &Index) -> Vec<Finding> {
+    let extended: BTreeSet<&SymbolKey> = index.interfaces.values().flat_map(|interface| &interface.extends).collect();
+    let mut implementers: BTreeMap<&SymbolKey, Vec<&Class>> = BTreeMap::new();
+    for &class in index.classes.values() {
+        for iface in &class.implements {
+            implementers.entry(iface).or_default().push(class);
+        }
+    }
+    let mut modules: Option<Modules<'_>> = None;
     let mut findings = Vec::new();
     for interface in index.interfaces.values() {
         let key = &interface.key;
@@ -21,11 +30,14 @@ pub fn check(index: &Index) -> Vec<Finding> {
         {
             continue;
         }
-        let classes: Vec<&Class> =
-            index.classes.values().copied().filter(|class| class.implements.contains(key)).collect();
-        // The whole interface goes; its members need no finding of their own.
-        if classes.is_empty()
-            || (classes.len() == 1 && single_impl_abstraction::sole_implementation(index, key).is_some())
+        let Some(classes) = implementers.get(key) else {
+            continue;
+        };
+        // If `single-impl-abstraction` reports the whole interface (i.e. it is not a dependency-inversion port),
+        // its members need no finding of their own.
+        if let [only] = classes.as_slice()
+            && single_impl_abstraction::is_sole_implementation(index, key, only, &extended)
+            && !modules.get_or_insert_with(|| Modules::new(index)).is_port(index, key, &only.key.file)
         {
             continue;
         }
@@ -36,13 +48,13 @@ pub fn check(index: &Index) -> Vec<Finding> {
                 !member.inherited
                     && index.refs_of(&member.key).is_empty()
                     && !index.read_structurally(&member.key.name)
-                    && !used_on_union(index, &classes, &member.key.name)
+                    && !used_on_union(index, classes, &member.key.name)
             })
             .collect();
         if !unused.is_empty() && unused.len() == interface.members.len() {
-            findings.push(unused_interface(interface, &classes));
+            findings.push(unused_interface(interface, classes));
         } else {
-            findings.extend(unused.into_iter().map(|member| unused_member(index, interface, member, &classes)));
+            findings.extend(unused.into_iter().map(|member| unused_member(index, interface, member, classes)));
         }
     }
     findings
@@ -73,7 +85,7 @@ fn unused_member(index: &Index, interface: &Interface, member: &Member, classes:
     let contract = &interface.key.name;
     let name = &member.key.name;
     let implementers = list_names(classes.iter().map(|class| class.key.name.as_str()));
-    let direct: Vec<&Location> = classes
+    let direct: BTreeSet<&Location> = classes
         .iter()
         .flat_map(|class| &class.members)
         .filter(|implemented| &implemented.key.name == name)
@@ -111,15 +123,14 @@ fn unused_member(index: &Index, interface: &Interface, member: &Member, classes:
 }
 
 /// When TypeScript infers a value as a union of implementing classes (`A | B`), accessing `x.member` resolves to
-/// both `A.member` and `B.member` at the same location rather than `Interface.member`.
+/// both `A.member` and `B.member` at the same location rather than `Interface.member`. Tracking the first owning
+/// class prevents a single class with get/set accessors or method overloads from counting twice.
 fn used_on_union(index: &Index, classes: &[&Class], name: &str) -> bool {
-    let mut sites: BTreeMap<&Location, usize> = BTreeMap::new();
+    let mut first_owner: BTreeMap<&Location, &SymbolKey> = BTreeMap::new();
     for class in classes {
         for member in class.members.iter().filter(|member| member.key.name == name) {
             for reference in index.refs_of(&member.key) {
-                let count = sites.entry(&reference.at).or_default();
-                *count += 1;
-                if *count >= 2 {
+                if *first_owner.entry(&reference.at).or_insert(&class.key) != &class.key {
                     return true;
                 }
             }

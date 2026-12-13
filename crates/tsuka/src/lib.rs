@@ -8,7 +8,7 @@ use std::path::Path;
 
 use serde::Serialize;
 pub use tsuka_semantic::Error;
-use tsuka_semantic::facts::Location;
+pub use tsuka_semantic::facts::Location;
 
 use crate::index::Index;
 

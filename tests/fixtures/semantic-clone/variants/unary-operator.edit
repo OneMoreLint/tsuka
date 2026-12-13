@@ -1,0 +1,10 @@
+Two functions that differ only in a prefix unary operator (`+amount` vs `-value`) are not clones.
+
+--- src/billing/price.ts
+  const rounded = Math.round(amount * 100) / 100;
++++
+  const rounded = Math.round(+amount * 100) / 100;
+--- src/cart/total.ts
+  const rounded = Math.round(value * 100) / 100;
++++
+  const rounded = Math.round(-value * 100) / 100;

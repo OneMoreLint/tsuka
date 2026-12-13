@@ -21,9 +21,9 @@ fn fixtures() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     let bless = std::env::var_os("TSUKA_BLESS").is_some();
     let mut failed = Vec::new();
-    for rule in sorted(&root) {
+    for rule in sorted(&root).into_iter().filter(|path| path.is_dir()) {
         let mut base = None;
-        for case in sorted(&rule).into_iter().filter(|case| !case.ends_with("variants")) {
+        for case in sorted(&rule).into_iter().filter(|case| case.is_dir() && !case.ends_with("variants")) {
             let report = run(&case, None);
             assert_eq!(report, run(&case, Some(1)), "{}: output depends on the checker count", case.display());
             compare(&case.join("expected.txt"), &report, bless, &mut failed);
@@ -74,7 +74,7 @@ fn render_text(findings: &[Finding]) -> String {
 fn compare(expected: &Path, actual: &str, bless: bool, failed: &mut Vec<String>) {
     if bless {
         std::fs::write(expected, actual).unwrap();
-    } else if std::fs::read_to_string(expected).unwrap_or_default() != actual {
+    } else if std::fs::read_to_string(expected).ok().as_deref() != Some(actual) {
         failed.push(format!("{}:\n{actual}", expected.display()));
     }
 }

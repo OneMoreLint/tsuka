@@ -98,8 +98,9 @@ pub struct Ref {
     pub mapped_receiver: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Import {
+    #[default]
     None,
     Type,
     Value,

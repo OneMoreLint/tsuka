@@ -23,6 +23,15 @@ const MUTATORS: &[&str] = &[
 ];
 pub(super) const COLLECTIONS: &[&str] = &["Array", "Map", "Set", "WeakMap", "WeakSet"];
 
+#[derive(Default)]
+struct RefMeta {
+    import: Import,
+    from_class: Option<SymbolKey>,
+    receiver: Option<SymbolKey>,
+    fresh: bool,
+    mapped_receiver: bool,
+}
+
 impl Extractor<'_> {
     pub(super) fn reference(&mut self, identifier: P<Node>) {
         let Some(parent) = identifier.parent() else {
@@ -71,19 +80,18 @@ impl Extractor<'_> {
         if matches!(kinds, [RefKind::Type | RefKind::Keys | RefKind::Implements | RefKind::Extends]) {
             self.type_instantiation(identifier, symbol);
         }
-        let from_class = if member
-            && (kinds.contains(&RefKind::Write) || kinds.contains(&RefKind::Read) || kinds.contains(&RefKind::Call))
-        {
-            self.class_around(identifier)
+        let mut meta = if member && kinds.contains(&RefKind::Write) {
+            parent.expression().map(|object| self.member_write_meta(identifier, object)).unwrap_or_default()
         } else {
-            None
+            let from_class = if member && (kinds.contains(&RefKind::Read) || kinds.contains(&RefKind::Call)) {
+                self.class_around(identifier)
+            } else {
+                None
+            };
+            RefMeta { from_class, ..RefMeta::default() }
         };
-        let member_write = member && kinds.contains(&RefKind::Write);
-        let object = member_write.then(|| parent.expression()).flatten();
-        let receiver = object.and_then(|object| self.receiver(object));
-        let fresh = object.is_some_and(|object| self.fresh(object));
-        let mapped_receiver = object.is_some_and(|object| self.is_mapped_receiver(object));
-        self.push_refs(keys, kinds, import, identifier, from_class, receiver, fresh, mapped_receiver);
+        meta.import = import;
+        self.push_refs(keys, kinds, identifier, meta);
     }
 
     /// Whether the reference reaches its target through a static `import` in this file, and whether that import is
@@ -116,18 +124,17 @@ impl Extractor<'_> {
         }
     }
 
-    #[expect(clippy::too_many_arguments, reason = "internal helper packing all fields of a Ref")]
-    fn push_refs(
-        &mut self,
-        keys: Vec<SymbolKey>,
-        kinds: &[RefKind],
-        import: Import,
-        node: P<Node>,
-        from_class: Option<SymbolKey>,
-        receiver: Option<SymbolKey>,
-        fresh: bool,
-        mapped_receiver: bool,
-    ) {
+    fn member_write_meta(&mut self, site: P<Node>, object: P<Node>) -> RefMeta {
+        RefMeta {
+            import: Import::None,
+            from_class: self.class_around(site),
+            receiver: self.receiver(object),
+            fresh: self.fresh(object),
+            mapped_receiver: self.is_mapped_receiver(object),
+        }
+    }
+
+    fn push_refs(&mut self, keys: Vec<SymbolKey>, kinds: &[RefKind], node: P<Node>, meta: RefMeta) {
         if keys.is_empty() {
             return;
         }
@@ -137,37 +144,50 @@ impl Extractor<'_> {
                 self.facts.refs.push(Ref {
                     to: to.clone(),
                     kind,
-                    import,
+                    import: meta.import,
                     at: at.clone(),
-                    from_class: from_class.clone(),
-                    receiver: receiver.clone(),
-                    fresh,
-                    mapped_receiver,
+                    from_class: meta.from_class.clone(),
+                    receiver: meta.receiver.clone(),
+                    fresh: meta.fresh,
+                    mapped_receiver: meta.mapped_receiver,
                 });
             }
         }
     }
 
-    /// `Box<string>` in a type, or `Base<string>` after `extends`, instantiates a project generic.
+    /// `Box<string>`, `ns.Box<string>` in a type, or `Base<string>` / `ns.Base<string>` after `extends`, instantiates
+    /// a project generic.
     fn type_instantiation(&mut self, identifier: P<Node>, symbol: P<Symbol>) {
-        let Some(reference) = identifier.parent().filter(|parent| match parent.kind() {
-            Kind::TypeReference => parent.as_type_reference_node().type_name == identifier,
-            Kind::ExpressionWithTypeArguments => parent.expression() == Some(identifier),
+        let mut named = identifier;
+        while let Some(parent) = named.parent() {
+            let qualified = (parent.kind() == Kind::QualifiedName && parent.as_qualified_name().right == named)
+                || (parent.kind() == Kind::PropertyAccessExpression && parent.name() == Some(named));
+            if qualified {
+                named = parent;
+            } else {
+                break;
+            }
+        }
+        let Some(reference) = named.parent().filter(|parent| match parent.kind() {
+            Kind::TypeReference => parent.as_type_reference_node().type_name == named,
+            Kind::ExpressionWithTypeArguments => parent.expression() == Some(named),
             _ => false,
         }) else {
             return;
         };
-        let Some(generic) = symbol
+        let Some(&declaration) = symbol
             .declarations()
             .first()
             .filter(|declaration| matches!(declaration.kind(), Kind::ClassDeclaration | Kind::InterfaceDeclaration))
-            .and_then(|&declaration| self.generic_declaration(declaration))
         else {
+            return;
+        };
+        let Some(generic) = self.generic_declaration(declaration) else {
             return;
         };
         let instance = self.checker.get_type_from_type_node_exported(reference);
         let arguments = self.checker.get_type_arguments_exported(instance).to_vec();
-        self.instantiation(reference, generic, arguments);
+        self.instantiation(reference, declaration, generic, arguments);
     }
 
     /// `x == null`, `x === undefined`, `typeof x === "undefined"`, `x ?? y`, `x?.y`, `x?.[y]` or `x?.()` on a
@@ -350,27 +370,27 @@ impl Extractor<'_> {
             return;
         };
         let keys = self.keys(symbol);
-        self.push_refs(keys, &[RefKind::Implements], Import::None, literal, None, None, false, false);
+        self.push_refs(keys, &[RefKind::Implements], literal, RefMeta::default());
     }
 
     /// A call of a collection method that changes the collection: `a.items.push(x)` changes `items`,
     /// `a.list().push(x)` changes what `list` returns, and `cache.set(k, v)` changes `cache`.
     pub(super) fn mutation(&mut self, callee: P<Node>) {
-        if callee.kind() != Kind::PropertyAccessExpression
-            || callee.name().is_none_or(|name| !MUTATORS.contains(&name.text()))
-        {
+        if callee.kind() != Kind::PropertyAccessExpression {
             return;
         }
-        let collection_method =
-            self.checker.get_symbol_at_location_exported(callee.name().unwrap()).is_some_and(|symbol| {
-                symbol.declarations().iter().any(|&declaration| {
-                    declaration.parent().is_some_and(|owner| {
-                        owner.kind() == Kind::InterfaceDeclaration
-                            && owner.name().is_some_and(|name| COLLECTIONS.contains(&name.text()))
-                            && ast::get_source_file_of_node(owner).is_some_and(|file| file.is_declaration_file())
-                    })
+        let Some(callee_name) = callee.name().filter(|name| MUTATORS.contains(&name.text())) else {
+            return;
+        };
+        let collection_method = self.checker.get_symbol_at_location_exported(callee_name).is_some_and(|symbol| {
+            symbol.declarations().iter().any(|&declaration| {
+                declaration.parent().is_some_and(|owner| {
+                    owner.kind() == Kind::InterfaceDeclaration
+                        && owner.name().is_some_and(|name| COLLECTIONS.contains(&name.text()))
+                        && ast::get_source_file_of_node(owner).is_some_and(|file| file.is_declaration_file())
                 })
-            });
+            })
+        });
         let Some(receiver) = callee.expression().map(ast::skip_parentheses).filter(|_| collection_method) else {
             return;
         };
@@ -383,7 +403,7 @@ impl Extractor<'_> {
             Kind::Identifier => {
                 if let Some(symbol) = self.resolve(receiver) {
                     let keys = self.keys(symbol);
-                    self.push_refs(keys, &[RefKind::Mutate], Import::None, receiver, None, None, false, false);
+                    self.push_refs(keys, &[RefKind::Mutate], receiver, RefMeta::default());
                 }
                 return;
             }
@@ -399,11 +419,8 @@ impl Extractor<'_> {
         if keys.is_empty() {
             return;
         }
-        let from_class = self.class_around(access);
-        let receiver_key = self.receiver(object);
-        let fresh = self.fresh(object);
-        let mapped_receiver = self.is_mapped_receiver(object);
-        self.push_refs(keys, &[RefKind::Mutate], Import::None, name, from_class, receiver_key, fresh, mapped_receiver);
+        let meta = self.member_write_meta(access, object);
+        self.push_refs(keys, &[RefKind::Mutate], name, meta);
     }
 
     pub(super) fn destructured(&mut self, element: P<Node>) {
@@ -518,7 +535,8 @@ impl Extractor<'_> {
             switch
                 .and_then(|switch| switch.expression())
                 .filter(|&value| is_name(value))
-                .and(string_literal(node.expression().unwrap()))
+                .and_then(|_| node.expression())
+                .and_then(string_literal)
         } else {
             let data = node.as_binary_expression();
             if !matches!(

@@ -60,6 +60,22 @@ pub fn cycles(adjacency: &[Vec<usize>]) -> Vec<Vec<usize>> {
     components
 }
 
+/// All nodes reachable from `start` via directed edges in `adjacency`.
+pub fn reachable_from(adjacency: &[Vec<usize>], start: usize) -> Vec<bool> {
+    let mut seen = vec![false; adjacency.len()];
+    seen[start] = true;
+    let mut queue = std::collections::VecDeque::from([start]);
+    while let Some(node) = queue.pop_front() {
+        for &target in &adjacency[node] {
+            if !seen[target] {
+                seen[target] = true;
+                queue.push_back(target);
+            }
+        }
+    }
+    seen
+}
+
 /// The shortest path from `from` to `to` through nodes allowed by `inside`, both ends included.
 pub fn shortest_path(
     adjacency: &[Vec<usize>],
@@ -125,10 +141,16 @@ pub fn lightest_cycle<'e, E, W: Ord>(
     weight: impl Fn(&E) -> W,
 ) -> ((usize, usize), &'e E, Vec<usize>) {
     let inside = |node: usize| component.binary_search(&node).is_ok();
-    let (&(from, to), edge) = edges
+    let ((from, to), edge) = component
         .iter()
-        .filter(|((from, to), _)| inside(*from) && inside(*to))
-        .min_by_key(|&(&(from, to), edge)| (weight(edge), from, to))
+        .flat_map(|&from| {
+            adjacency[from]
+                .iter()
+                .copied()
+                .filter(move |&to| inside(to))
+                .map(move |to| ((from, to), &edges[&(from, to)]))
+        })
+        .min_by_key(|&((from, to), edge)| (weight(edge), from, to))
         .expect("a cycle has edges");
     let mut cycle = vec![from];
     cycle.extend(shortest_path(adjacency, to, from, inside).expect("a cycle leads back"));

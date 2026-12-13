@@ -1,0 +1,2 @@
+- error[pass-through]: `createCache` only passes its arguments to `new Cache`
++ error[pass-through]: `makeCache` only passes its arguments to `createCache`

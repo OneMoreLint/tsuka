@@ -12,9 +12,11 @@ pub fn check(index: &Index) -> Vec<Finding> {
     let wrapped: BTreeSet<&SymbolKey> = index
         .functions
         .values()
-        .filter_map(|function| match &forward_target(function)? {
-            Target::Workspace(key) => Some(key),
-            Target::External(_) => None,
+        .filter_map(|function| match forward_target(function)? {
+            Target::Workspace(key) if index.functions.get(key).is_some_and(|next| can_collapse(index, next)) => {
+                Some(key)
+            }
+            _ => None,
         })
         .collect();
     index
@@ -30,17 +32,31 @@ fn forward_target(function: &Function) -> Option<&Target> {
     function.forward.as_ref().filter(|_| !function.deprecated).map(|forward| &forward.target)
 }
 
+/// Whether `function` can be folded into a caller's forwarding chain. Public exports and `new Class` factories
+/// passed around as values are independent boundaries and stay evaluated on their own.
+fn can_collapse(index: &Index, function: &Function) -> bool {
+    let Some(forward) = function.forward.as_ref().filter(|_| !function.deprecated) else {
+        return false;
+    };
+    !index.is_public(&function.key) && !(forward.construct && index.used_as_value(&function.key))
+}
+
 /// Reports the chain of wrappers that starts at `head`, which no other wrapper calls.
 fn report(index: &Index, head: &Function) -> Option<Finding> {
     let mut chain = vec![head];
     let mut target = forward_target(head)?;
     while let Target::Workspace(key) = target
         && let Some(&next) = index.functions.get(key)
+        && can_collapse(index, next)
         && let Some(next_target) = forward_target(next)
         && !chain.iter().any(|seen| seen.key == next.key)
     {
         chain.push(next);
         target = next_target;
+    }
+    // A mutual forwarding cycle (`a -> b -> c -> b`) has no outside target to call directly.
+    if matches!(target, Target::Workspace(key) if chain.iter().any(|seen| seen.key == *key)) {
+        return None;
     }
     let last = chain.last().and_then(|function| function.forward.as_ref())?;
     let target_name = match target {

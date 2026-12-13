@@ -25,17 +25,17 @@ impl Extractor<'_> {
     /// access or a read through an index signature (including through a local variable), an optional chain, or an
     /// `as` assertion that drops `null`.
     pub(super) fn may_be_nullish(&mut self, expression: P<Node>) -> bool {
-        self.expr_may_be_nullish(expression, true)
+        self.expr_may_be_nullish(expression, true, 0)
     }
 
     /// Whether an expression may give `undefined` at run time (triggering a parameter default).
     pub(super) fn may_be_undefined(&mut self, expression: P<Node>) -> bool {
-        self.expr_may_be_nullish(expression, false)
+        self.expr_may_be_nullish(expression, false, 0)
     }
 
-    fn expr_may_be_nullish(&mut self, expression: P<Node>, include_null: bool) -> bool {
+    fn expr_may_be_nullish(&mut self, expression: P<Node>, include_null: bool, depth: u32) -> bool {
         let value = self.checker.get_type_at_location(expression);
-        type_may_be_nullish(value, include_null) || self.hidden_nullish(expression, include_null, 0)
+        type_may_be_nullish(value, include_null) || self.hidden_nullish(expression, include_null, depth)
     }
 
     /// Nullishness hidden from the static type (e.g. unchecked index access without `noUncheckedIndexedAccess`,
@@ -86,24 +86,25 @@ impl Extractor<'_> {
             Kind::BinaryExpression => {
                 let data = expression.as_binary_expression();
                 match data.operator_token.kind() {
+                    // Both `null` and `undefined` are nullish and falsy, so `left ?? right` and `left || right`
+                    // never evaluate to a nullish value from `left` — only `right` can produce one.
                     Kind::QuestionQuestionToken | Kind::BarBarToken => {
-                        (include_null && self.expr_may_be_nullish(data.left, true))
-                            || self.expr_may_be_nullish(data.right.get(), include_null)
+                        self.expr_may_be_nullish(data.right.get(), include_null, depth)
                     }
                     Kind::AmpersandAmpersandToken => {
-                        self.expr_may_be_nullish(data.left, include_null)
-                            || self.expr_may_be_nullish(data.right.get(), include_null)
+                        self.expr_may_be_nullish(data.left, include_null, depth)
+                            || self.expr_may_be_nullish(data.right.get(), include_null, depth)
                     }
                     _ => false,
                 }
             }
             Kind::ConditionalExpression => {
                 let data = expression.as_conditional_expression();
-                self.expr_may_be_nullish(data.when_true, include_null)
-                    || self.expr_may_be_nullish(data.when_false, include_null)
+                self.expr_may_be_nullish(data.when_true, include_null, depth)
+                    || self.expr_may_be_nullish(data.when_false, include_null, depth)
             }
             Kind::AsExpression | Kind::TypeAssertionExpression => {
-                expression.expression().is_some_and(|operand| self.expr_may_be_nullish(operand, include_null))
+                expression.expression().is_some_and(|operand| self.expr_may_be_nullish(operand, include_null, depth))
             }
             _ => false,
         }
@@ -136,13 +137,20 @@ impl Extractor<'_> {
     }
 
     /// Records the type arguments of a call, a `new` or a type reference to a project generic, unless the use is
-    /// inside the generic itself, where it passes its own type parameters on.
-    pub(super) fn instantiation(&mut self, used: P<Node>, generic: P<Node>, arguments: Vec<P<Type>>) {
+    /// inside the generic itself, where it passes its own type parameters on. `declaration` is the named declaration
+    /// (e.g. a `VariableDeclaration` for `const id = <T>(x: T) => x`), while `generic` holds the `type_parameters`.
+    pub(super) fn instantiation(
+        &mut self,
+        used: P<Node>,
+        declaration: P<Node>,
+        generic: P<Node>,
+        arguments: Vec<P<Type>>,
+    ) {
         let count = generic.type_parameters().len();
         if ast::is_node_descendant_of(used, generic) {
             return;
         }
-        let Some(target) = key_of_declaration(self.root, generic) else {
+        let Some(target) = key_of_declaration(self.root, declaration) else {
             return;
         };
         let explicit = !used.type_arguments().is_empty();
