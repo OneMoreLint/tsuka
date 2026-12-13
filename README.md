@@ -305,7 +305,7 @@ agy plugin install https://github.com/OneMoreLint/agent-plugins
 - `/onemorelint:setup` adds tsuka to the project as a dev dependency, with the package manager that your lockfile names, and runs it once. Run it again later to update.
 - After the agent changes TypeScript code, the plugin's `lint` skill runs tsuka, makes the change that each finding's `fix` names, and suppresses a finding only when its `legit_if` holds, with a reason. When it cannot tell, it asks you. When a finding is wrong, it says why in the suppression and offers to report the false positive. It never moves findings into a baseline or turns rules off in `tsuka.toml` unless you ask.
 
-In Codex, call them as `$onemorelint:setup` and `$onemorelint:lint`. In Antigravity, ask in plain words: "set up tsuka", "lint this for slop".
+Antigravity uses the same `/onemorelint:setup` and `/onemorelint:lint`. In Codex, type `$` instead of `/`: `$onemorelint:setup`, `$onemorelint:lint`.
 
 ### Without the plugin
 
