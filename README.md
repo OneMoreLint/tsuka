@@ -209,10 +209,9 @@ Two crates:
 Every rule has a fixture project under `tests/fixtures/<rule>/reported/` plus `variants/*.edit` files proving each guard silences its target finding:
 
 ```bash
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-korsai check .   # optional: Rust sibling linter (brew install onemorelint/tap/korsai)
+just check   # cargo fmt --check, cargo clippy --all-targets --locked -- -D warnings, cargo test --locked, korsai check .
 ```
 
-Run `TSUKA_BLESS=1 cargo test` to update fixture snapshots after intentional output changes.
+CI runs the same steps. `korsai` is the sibling Rust linter: `brew install onemorelint/tap/korsai`.
+
+Run `just bless` to update fixture snapshots after intentional output changes.
