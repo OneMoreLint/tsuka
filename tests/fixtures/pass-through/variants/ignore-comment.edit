@@ -1,0 +1,9 @@
+A `tsuka-ignore` comment with a reason silences the finding on the next line of code, past blank and comment lines.
+
+--- src/service.ts
+export const loadUser =
++++
+// tsuka-ignore[pass-through]: the public alias stays until the next major release
+
+// The old name.
+export const loadUser =

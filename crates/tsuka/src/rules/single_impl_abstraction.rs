@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tsuka_semantic::facts::{Class, Import, Location, RefKind, SymbolKey};
 
-use super::list_locations;
+use super::{key, list_locations};
 use crate::Finding;
 use crate::graph;
 use crate::index::Index;
@@ -98,6 +98,7 @@ fn report(index: &Index, abstraction: &SymbolKey, at: &Location, class: &Class) 
     };
     Finding {
         rule: RULE,
+        key: key(&abstraction.file, name),
         at: at.clone(),
         message,
         evidence,

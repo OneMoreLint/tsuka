@@ -55,6 +55,7 @@ fn report(key: &SymbolKey, at: &Location, param: &str, argument: &str, uses: &[&
     let shown = snippet(argument, 60);
     Finding {
         rule: RULE,
+        key: super::key(&key.file, &format!("{name}<{param}>")),
         at: at.clone(),
         message: format!("type parameter `{param}` of `{name}` is `{shown}` in every use"),
         evidence: vec![

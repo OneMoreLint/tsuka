@@ -1,0 +1,7 @@
+A `tsuka-ignore` comment over code the rule does not report gets a note asking to remove it.
+
+--- src/service.ts
+export async function fetchUser(
++++
+// tsuka-ignore[pass-through]: kept for the old client
+export async function fetchUser(

@@ -128,8 +128,11 @@ fn report(what: &str, names: &[&str], edges: &Edges, adjacency: &[Vec<usize>], c
     }
     let path: Vec<&str> = cycle.iter().map(|&node| names[node]).collect();
     let needs = if weakest.symbols.len() == 1 { "it" } else { "them" };
+    let mut members: Vec<&str> = component.iter().map(|&node| names[node]).collect();
+    members.sort_unstable();
     Finding {
         rule: RULE,
+        key: format!("{what}:{}", members.join(",")),
         at: weakest.first_use.clone(),
         message: format!("{what} depend on each other in a cycle: {}", path.join(" → ")),
         evidence,

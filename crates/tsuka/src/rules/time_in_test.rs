@@ -22,6 +22,7 @@ pub fn check(index: &Index) -> Vec<Finding> {
             let calls: BTreeSet<&str> = reads.iter().map(|read| read.call).collect();
             Some(Finding {
                 rule: RULE,
+                key: file.path.clone(),
                 at: first.at.clone(),
                 message: format!("{} uses the real clock: {}", file.path, list_names(calls)),
                 evidence: vec![

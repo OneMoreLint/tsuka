@@ -84,11 +84,20 @@ npx @onemorelint/tsuka check
 # Lint a specific repo or monorepo package
 tsuka check path/to/project
 
+# Run one profile, or exactly the rules you name
+tsuka check . --profile slop
+tsuka check . --only pass-through,semantic-clone
+
 # Skip specific rules
 tsuka check . --ignore time-in-test,module-cycle
 
-# Machine-readable JSON output
+# Machine-readable JSON output, or SARIF for GitHub code scanning
 tsuka check . --format json
+tsuka check . --format sarif > tsuka.sarif
+
+# Accept today's findings and report only new ones
+tsuka check . --write-baseline tsuka-baseline.json
+tsuka check . --baseline tsuka-baseline.json
 
 # Keep ANSI colors when piping to a pager
 tsuka check . --color always | less -R
@@ -133,20 +142,22 @@ If a check can be written per-file without cross-file types or a closed world, `
 
 All 12 rules were tuned and validated across **41 real-world TypeScript repositories** (well-known open-source libraries alongside large agent-written codebases). Rules that produced noise on real TypeScript were retired rather than shipped.
 
-| Category | Rule | What it catches |
-|---|---|---|
-| **Hollow layers** | `pass-through` | Module-level functions that forward all parameters unchanged to another function with identical types (`A → B → C` reported once). |
-| | `single-impl-abstraction` | Internal interfaces or abstract classes with one implementation, no test doubles/mocks, and no dependency-inversion cycle. |
-| **Overwide interfaces** | `invariant-argument` | Parameters given the same constant in every call (`>= 2`), optional/defaulted parameters never passed (`>= 2`), or defaults overridden by every call. |
-| | `overwide-contract` | Explicit `?` / `\| null` / `\| undefined` parameters never passed nullish (with dead checks listed), or nullable return types that never return nullish. |
-| | `speculative-generic` | Constrained, defaulted, or explicitly instantiated type parameters resolved to the same type everywhere (`>= 3` uses). |
-| | `unused-contract-member` | Interface members never accessed through the interface (or a union of its implementers). |
-| | `undistinguished-error` | Internal `Error` subclasses never distinguished via `instanceof`, `name`, type references, or read fields (own or inherited). |
-| **Duplication** | `semantic-clone` | Functions or methods with identical normalized bodies after alpha-renaming locals and resolving free names to their real declarations. |
-| **State & layers** | `field-leak` | Class fields mutated from another module (directly or via an exposed collection getter), or exported mutable objects changed across modules. Reading is never a leak. |
-| | `write-only-state` | Class fields or exported module variables written but never read. |
-| | `module-cycle` | Static runtime import cycles between files or sibling directories (seeing through barrels; ignoring `import type`, dynamic `import()`, and instance accesses). |
-| **Tests** | `time-in-test` | Unit tests using real sleeps (`setTimeout` / `setInterval` with delay > 0) or wall-clock checks (`Date.now()`, `process.hrtime()`) without fake timers. |
+Every rule belongs to a profile, and all of them run by default. `--profile slop` runs only the four rules with the highest precision on agent-written code. `architecture` covers module and state structure, which is sometimes disputable on idiomatic code, and `experimental` holds the rules still being tuned. Each rule has a page under [`docs/rules/`](docs/rules/) with an example and the cases it leaves alone.
+
+| Category | Rule | Profile | What it catches |
+|---|---|---|---|
+| **Hollow layers** | [`pass-through`](docs/rules/pass-through.md) | slop | Module-level functions that forward all parameters unchanged to another function with identical types (`A → B → C` reported once). |
+| | [`single-impl-abstraction`](docs/rules/single-impl-abstraction.md) | architecture | Internal interfaces or abstract classes with one implementation, no test doubles/mocks, and no dependency-inversion cycle. |
+| **Overwide interfaces** | [`invariant-argument`](docs/rules/invariant-argument.md) | experimental | Parameters given the same constant in every call (`>= 2`), optional/defaulted parameters never passed (`>= 2`), or defaults overridden by every call. |
+| | [`overwide-contract`](docs/rules/overwide-contract.md) | slop | Explicit `?` / `\| null` / `\| undefined` parameters never passed nullish (with dead checks listed), or nullable return types that never return nullish. |
+| | [`speculative-generic`](docs/rules/speculative-generic.md) | experimental | Constrained, defaulted, or explicitly instantiated type parameters resolved to the same type everywhere (`>= 3` uses). |
+| | [`unused-contract-member`](docs/rules/unused-contract-member.md) | experimental | Interface members never accessed through the interface (or a union of its implementers). |
+| | [`undistinguished-error`](docs/rules/undistinguished-error.md) | slop | Internal `Error` subclasses never distinguished via `instanceof`, `name`, type references, or read fields (own or inherited). |
+| **Duplication** | [`semantic-clone`](docs/rules/semantic-clone.md) | slop | Functions or methods with identical normalized bodies after alpha-renaming locals and resolving free names to their real declarations. |
+| **State & layers** | [`field-leak`](docs/rules/field-leak.md) | architecture | Class fields mutated from another module (directly or via an exposed collection getter), or exported mutable objects changed across modules. Reading is never a leak. |
+| | [`write-only-state`](docs/rules/write-only-state.md) | experimental | Class fields or exported module variables written but never read. |
+| | [`module-cycle`](docs/rules/module-cycle.md) | architecture | Static runtime import cycles between files or sibling directories (seeing through barrels; ignoring `import type`, dynamic `import()`, and instance accesses). |
+| **Tests** | [`time-in-test`](docs/rules/time-in-test.md) | experimental | Unit tests using real sleeps (`setTimeout` / `setInterval` with delay > 0) or wall-clock checks (`Date.now()`, `process.hrtime()`) without fake timers. |
 
 <details>
 <summary><strong>When rules stay silent (built-in noise guards)</strong></summary>
@@ -168,24 +179,107 @@ All 12 rules were tuned and validated across **41 real-world TypeScript reposito
 ## CLI Reference
 
 ```text
-usage: tsuka check [<project>] [--format text|json] [--color auto|always|never] [--ignore <rule>[,<rule>...]]
+usage: tsuka check [<project>] [--format text|json|sarif] [--color auto|always|never]
+                   [--profile <profile>] [--only <rule>,...] [--ignore <rule>,...]
+                   [--baseline <file>] [--write-baseline <file>]
        tsuka --help | --version
 ```
 
 | Flag | Values | Default | Notes |
 |---|---|---|---|
-| `--format` | `text`, `json` | `text` | `text` renders source snippets and carets; `json` outputs structured findings |
+| `--format` | `text`, `json`, `sarif` | `text` | `text` renders source snippets and carets; `json` is the contract below; `sarif` is SARIF 2.1.0 for code scanning |
 | `--color` | `auto`, `always`, `never` | `auto` | `auto` enables ANSI color only in a TTY and respects [`NO_COLOR`](https://no-color.org/) |
-| `--ignore` | comma-separated rules | none | Skip one or more rules by name |
+| `--profile` | `slop`, `architecture`, `experimental`, `all` | `all` | Runs the rules of one profile |
+| `--only` | comma-separated rules | none | Runs exactly these rules, whatever the profile |
+| `--ignore` | comma-separated rules | none | Skips these rules |
+| `--baseline` | file | none | Hides the findings recorded in the file |
+| `--write-baseline` | file | none | Records the current findings in the file and exits with `0` |
+
+`--only` and `--ignore` can be repeated. `tsuka --help` lists every rule with its profile.
+
+### Configuration
+
+`tsuka.toml` in the project directory sets the same choices for everyone who runs `tsuka` there. Flags win over the file: `--profile` sets its `only` aside, and `--only` its `ignore`. An unknown key, profile or rule is an error.
+
+```toml
+profile = "slop"                  # slop, architecture, experimental or all (the default)
+# only = ["pass-through"]         # run exactly these rules
+ignore = ["time-in-test"]
+exclude_paths = ["src/legacy/**"] # leave findings in these files out; `*` and `?` stay in one directory, `**` spans many
+
+[rules.module-cycle]
+enabled = true                    # add a rule to the profile, or drop one with `false`
+```
+
+### Suppressing a finding
+
+When the `legit if:` line of a finding applies, keep the code and say why in a comment:
+
+```ts
+// tsuka-ignore[pass-through]: the hook pins the store type for every component
+export const useAppDispatch = () => useDispatch<AppDispatch>();
+
+const cache = createCache(64); // tsuka-ignore[pass-through]: tests swap the factory
+```
+
+The comment covers the next line of code (past blank lines, other comments and decorator lines), or its own line when it follows code. `// tsuka-ignore-file[<rule>]: <reason>` covers the whole file, and one comment can name several rules: `tsuka-ignore[pass-through, semantic-clone]`. The reason is required. `tsuka` ignores a comment without one, or with an unknown rule, and prints a note. It also notes a comment that silences nothing while its rule runs, so stale suppressions do not pile up. Notes never change the exit code.
+
+### Baseline
+
+`--write-baseline tsuka-baseline.json` records the current findings, and `--baseline tsuka-baseline.json` hides them on later runs, so a legacy project can adopt `tsuka` and fail only on new findings. A finding is recorded by its fingerprint, a hash of the rule and the declaration it is about (`src/api.ts#fetchUser(retries)`). Line numbers are not part of it, so edits elsewhere in the file keep the finding baselined. Suppressed findings are not written to the baseline.
+
+### JSON output
+
+`--format json` prints one object. `schema_version` changes only when a field changes meaning or goes away.
+
+```json
+{
+  "schema_version": 1,
+  "tool": { "name": "tsuka", "version": "0.1.2" },
+  "count": 1,
+  "suppressed": 0,
+  "baselined": 0,
+  "findings": [
+    {
+      "rule": "pass-through",
+      "severity": "error",
+      "profile": "slop",
+      "category": "Hollow layers",
+      "fingerprint": "57f923f466ff7de1",
+      "message": "`loadUser` only passes its arguments on: loadUser → getUser → findUser",
+      "location": { "file": "src/service.ts", "line": 7, "column": 14, "end_line": 7, "end_column": 22 },
+      "evidence": ["parameter and return types are identical to those of `findUser`", "callers: src/main.ts:3:1"],
+      "fix": "call `findUser` directly and remove `loadUser`, `getUser`",
+      "legit_if": "callers must not depend on `findUser` directly, for example because it belongs to another layer",
+      "docs_url": "https://github.com/OneMoreLint/tsuka/blob/main/docs/rules/pass-through.md"
+    }
+  ],
+  "notes": []
+}
+```
+
+Lines and columns are 1-based, columns count UTF-16 code units, and `end_column` is the column after the node. A note has a `message` and, when it is about a place in the code, a `location`.
+
+### GitHub code scanning
+
+```yaml
+- run: npx @onemorelint/tsuka check --format sarif > tsuka.sarif || true
+- uses: github/codeql-action/upload-sarif@v3
+  with:
+    sarif_file: tsuka.sarif
+```
+
+Each result carries the finding's fingerprint as `partialFingerprints["tsuka/v1"]`, so code scanning keeps tracking an alert when the lines around it move.
 
 ### Using with coding agents
 
-`tsuka` is designed to sit inside an agent's verification loop right next to `tsc` and tests. When piped (non-TTY), it automatically strips ANSI escapes while keeping compact source snippets — or emits structured JSON with `--format json`. Because every finding carries `= evidence:`, `= fix:`, and `= legit if:`, agents fix the structural issue instead of adding suppressions.
+`tsuka` is designed to sit inside an agent's verification loop right next to `tsc` and tests. When piped (non-TTY), it strips ANSI escapes and keeps compact source snippets. Agents that parse output should use `--format json`: every finding carries `evidence`, `fix`, `legit_if` and a `docs_url`, so the agent can fix the structure instead of guessing.
 
-Drop this line into your `AGENTS.md` or `CLAUDE.md`:
+Drop this into your `AGENTS.md` or `CLAUDE.md`:
 
 ```markdown
-After TypeScript changes, run `npx @onemorelint/tsuka check` and resolve structural findings (or verify `= legit if:` applies).
+After TypeScript changes, run `npx @onemorelint/tsuka check --format json` and fix every finding as its `fix` says.
+If its `legit_if` holds, keep the code and add `// tsuka-ignore[<rule>]: <reason>` above it; never suppress without a reason.
 ```
 
 ---

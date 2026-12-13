@@ -18,24 +18,180 @@ use crate::index::Index;
 
 type Check = fn(&Index) -> Vec<Finding>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Profile {
+    Slop,
+    Architecture,
+    Experimental,
+}
+
+impl Profile {
+    pub const ALL: [Profile; 3] = [Profile::Slop, Profile::Architecture, Profile::Experimental];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Profile::Slop => "slop",
+            Profile::Architecture => "architecture",
+            Profile::Experimental => "experimental",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Profile::Slop => "the rules with the highest precision on code that coding agents write",
+            Profile::Architecture => "module and state structure; disputable on idiomatic code",
+            Profile::Experimental => "rules still being tuned on the corpus; expect more false positives",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+impl Severity {
+    pub fn name(self) -> &'static str {
+        match self {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+        }
+    }
+}
+
+pub struct Rule {
+    pub name: &'static str,
+    pub profile: Profile,
+    pub severity: Severity,
+    pub category: &'static str,
+    pub summary: &'static str,
+    pub(crate) check: Check,
+}
+
+impl Rule {
+    pub fn docs_url(&self) -> String {
+        format!("https://github.com/OneMoreLint/tsuka/blob/main/docs/rules/{}.md", self.name)
+    }
+}
+
+const HOLLOW: &str = "Hollow layers";
+const OVERWIDE: &str = "Overwide interfaces";
+const STATE: &str = "State & layers";
+
+/// Every rule, in the order they run.
+pub const RULES: &[Rule] = &[
+    Rule {
+        name: field_leak::RULE,
+        profile: Profile::Architecture,
+        severity: Severity::Warning,
+        category: STATE,
+        summary: "Class fields and exported objects that other modules change.",
+        check: field_leak::check,
+    },
+    Rule {
+        name: invariant_argument::RULE,
+        profile: Profile::Experimental,
+        severity: Severity::Warning,
+        category: OVERWIDE,
+        summary: "Parameters that get the same value in every call, are never passed, or always override their \
+                  default.",
+        check: invariant_argument::check,
+    },
+    Rule {
+        name: module_cycle::RULE,
+        profile: Profile::Architecture,
+        severity: Severity::Warning,
+        category: STATE,
+        summary: "Runtime import cycles between files or sibling directories.",
+        check: module_cycle::check,
+    },
+    Rule {
+        name: overwide_contract::RULE,
+        profile: Profile::Slop,
+        severity: Severity::Error,
+        category: OVERWIDE,
+        summary: "Parameters that admit `null` or `undefined` no call passes, and nullable returns that never \
+                  return either.",
+        check: overwide_contract::check,
+    },
+    Rule {
+        name: pass_through::RULE,
+        profile: Profile::Slop,
+        severity: Severity::Error,
+        category: HOLLOW,
+        summary: "Functions that forward their parameters unchanged to another function.",
+        check: pass_through::check,
+    },
+    Rule {
+        name: semantic_clone::RULE,
+        profile: Profile::Slop,
+        severity: Severity::Error,
+        category: "Duplication",
+        summary: "Functions and methods whose bodies match once locals are renamed.",
+        check: semantic_clone::check,
+    },
+    Rule {
+        name: single_impl_abstraction::RULE,
+        profile: Profile::Architecture,
+        severity: Severity::Warning,
+        category: HOLLOW,
+        summary: "Internal interfaces and abstract classes with one implementation and no test double.",
+        check: single_impl_abstraction::check,
+    },
+    Rule {
+        name: speculative_generic::RULE,
+        profile: Profile::Experimental,
+        severity: Severity::Warning,
+        category: OVERWIDE,
+        summary: "Type parameters that every use sets to the same type.",
+        check: speculative_generic::check,
+    },
+    Rule {
+        name: time_in_test::RULE,
+        profile: Profile::Experimental,
+        severity: Severity::Warning,
+        category: "Tests",
+        summary: "Unit tests that read the real clock or wait for real time without fake timers.",
+        check: time_in_test::check,
+    },
+    Rule {
+        name: undistinguished_error::RULE,
+        profile: Profile::Slop,
+        severity: Severity::Error,
+        category: OVERWIDE,
+        summary: "Internal `Error` subclasses that no code tells apart from other errors.",
+        check: undistinguished_error::check,
+    },
+    Rule {
+        name: unused_contract_member::RULE,
+        profile: Profile::Experimental,
+        severity: Severity::Warning,
+        category: OVERWIDE,
+        summary: "Interface members that no code uses through the interface.",
+        check: unused_contract_member::check,
+    },
+    Rule {
+        name: write_only_state::RULE,
+        profile: Profile::Experimental,
+        severity: Severity::Warning,
+        category: STATE,
+        summary: "Class fields and exported variables that code writes and nothing reads.",
+        check: write_only_state::check,
+    },
+];
+
+pub fn rule(name: &str) -> Option<&'static Rule> {
+    RULES.iter().find(|rule| rule.name == name)
+}
+
 /// The rules that check test files. The others only learn from them.
 pub const TEST_RULES: &[&str] = &[time_in_test::RULE];
 
-/// Every rule by name, in the order they run.
-pub const RULES: &[(&str, Check)] = &[
-    (field_leak::RULE, field_leak::check),
-    (invariant_argument::RULE, invariant_argument::check),
-    (module_cycle::RULE, module_cycle::check),
-    (overwide_contract::RULE, overwide_contract::check),
-    (pass_through::RULE, pass_through::check),
-    (semantic_clone::RULE, semantic_clone::check),
-    (single_impl_abstraction::RULE, single_impl_abstraction::check),
-    (speculative_generic::RULE, speculative_generic::check),
-    (time_in_test::RULE, time_in_test::check),
-    (undistinguished_error::RULE, undistinguished_error::check),
-    (unused_contract_member::RULE, unused_contract_member::check),
-    (write_only_state::RULE, write_only_state::check),
-];
+/// A finding's key: the file and name of the declaration it is about.
+fn key(file: &str, name: &str) -> String {
+    format!("{file}#{name}")
+}
 
 /// Source text on one line, cut to `max_len` characters so it fits in a message.
 fn snippet(text: &str, max_len: usize) -> String {
@@ -63,4 +219,17 @@ fn list_locations<'a>(locations: impl IntoIterator<Item = &'a Location, IntoIter
 
 fn list_names<'a>(names: impl IntoIterator<Item = &'a str, IntoIter: ExactSizeIterator>) -> String {
     list(names.into_iter().map(|name| format!("`{name}`")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_rule_has_a_docs_page() {
+        let docs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/rules");
+        for rule in RULES {
+            assert!(docs.join(format!("{}.md", rule.name)).is_file(), "docs/rules/{}.md is missing", rule.name);
+        }
+    }
 }

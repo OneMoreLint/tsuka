@@ -1,6 +1,6 @@
 use tsuka_semantic::facts::{Class, Location, MemberKind, RefKind, SharedObject, SymbolKey};
 
-use super::{list_locations, list_names};
+use super::{key, list_locations, list_names};
 use crate::Finding;
 use crate::index::Index;
 
@@ -46,6 +46,7 @@ fn shared_object_leak(index: &Index, shared: &SharedObject) -> Option<Finding> {
     let name = &shared.key.name;
     Some(Finding {
         rule: RULE,
+        key: key(&shared.key.file, name),
         at: shared.at.clone(),
         message: format!("`{name}` is changed from other modules"),
         evidence: vec![
@@ -139,6 +140,7 @@ fn class_leaks(index: &Index, class: &Class) -> Vec<Finding> {
         evidence.push(format!("`{owner}` has methods that may rely on it: {}", list_names(methods.iter().copied())));
         findings.push(Finding {
             rule: RULE,
+            key: key(&field.key.file, &format!("{owner}.{name}")),
             at: field.at.clone(),
             message: format!("`{owner}.{name}` is changed from outside `{owner}`"),
             evidence,

@@ -2,19 +2,23 @@ mod graph;
 mod index;
 pub mod report;
 mod rules;
+mod suppress;
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use serde::Serialize;
+pub use rules::{Profile, RULES, Rule, Severity, rule};
 pub use tsuka_semantic::Error;
 pub use tsuka_semantic::facts::Location;
 
 use crate::index::Index;
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct Finding {
     pub rule: &'static str,
+    /// What the finding is about, such as `src/api.ts#fetchUser(retries)`: no line number, so the fingerprint
+    /// survives edits elsewhere in the file.
+    pub key: String,
     pub at: Location,
     pub message: String,
     pub evidence: Vec<String>,
@@ -22,35 +26,119 @@ pub struct Finding {
     pub legit_if: String,
 }
 
+impl Finding {
+    pub fn meta(&self) -> &'static Rule {
+        rule(self.rule).expect("findings come from known rules")
+    }
+
+    /// A stable hash of the rule and the key, for baselines and code scanning.
+    pub fn fingerprint(&self) -> String {
+        // FNV-1a: the standard library's hasher may change between Rust releases.
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &byte in self.rule.as_bytes().iter().chain(b"\0").chain(self.key.as_bytes()) {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+        format!("{hash:016x}")
+    }
+}
+
+/// Something tsuka tells the user that is not a finding and never changes the exit code.
+#[derive(Debug)]
+pub struct Note {
+    pub at: Option<Location>,
+    pub message: String,
+}
+
 #[derive(Debug, Default)]
+pub struct Outcome {
+    pub findings: Vec<Finding>,
+    pub suppressed: usize,
+    pub baselined: usize,
+    pub notes: Vec<Note>,
+}
+
+#[derive(Debug)]
 pub struct Options {
     /// The number of checkers; `None` lets tsrs choose.
     pub checkers: Option<usize>,
-    /// Rules not to run, by name.
-    pub ignore: BTreeSet<String>,
+    /// The rules to run.
+    pub rules: BTreeSet<&'static str>,
+    /// Globs of project-relative paths whose findings and suppressions are left out.
+    pub exclude_paths: Vec<String>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options { checkers: None, rules: rule_names().collect(), exclude_paths: Vec::new() }
+    }
 }
 
 /// The names of all rules, in the order they run.
 pub fn rule_names() -> impl Iterator<Item = &'static str> {
-    rules::RULES.iter().map(|&(name, _)| name)
+    RULES.iter().map(|rule| rule.name)
 }
 
-pub fn check(root: &Path, options: &Options) -> Result<Vec<Finding>, Error> {
+pub fn check(root: &Path, options: &Options) -> Result<Outcome, Error> {
     let facts = tsuka_semantic::analyze(root, &tsuka_semantic::Options { checkers: options.checkers })?;
     let index = Index::new(&facts);
+    let excluded_path = |path: &str| options.exclude_paths.iter().any(|glob| glob_match(glob, path));
     // Facts from tests, support files and generated code inform the rules, but only the test rules check tests,
     // and nothing checks generated or support code (stories, fixtures, mocks, benchmarks, examples).
-    let excluded: BTreeSet<&str> =
-        facts.files.iter().filter(|file| file.generated || file.support).map(|file| file.path.as_str()).collect();
-    let mut findings: Vec<Finding> = rules::RULES
+    let excluded: BTreeSet<&str> = facts
+        .files
         .iter()
-        .filter(|(name, _)| !options.ignore.contains(*name))
-        .flat_map(|(_, check)| check(&index))
+        .filter(|file| file.generated || file.support || excluded_path(&file.path))
+        .map(|file| file.path.as_str())
+        .collect();
+    let mut findings: Vec<Finding> = RULES
+        .iter()
+        .filter(|rule| options.rules.contains(rule.name))
+        .flat_map(|rule| (rule.check)(&index))
         .filter(|finding| {
             !excluded.contains(finding.at.file.as_str())
                 && (!index.in_test(&finding.at) || rules::TEST_RULES.contains(&finding.rule))
         })
         .collect();
     findings.sort_by(|a, b| (&a.at, a.rule, &a.message).cmp(&(&b.at, b.rule, &b.message)));
-    Ok(findings)
+    let directives =
+        facts.files.iter().filter(|file| !excluded.contains(file.path.as_str())).flat_map(|file| &file.directives);
+    Ok(suppress::apply(findings, directives, &options.rules))
+}
+
+/// Matches a `/`-separated path against a glob: `*` and `?` stay within one segment, `**` spans any number of them.
+fn glob_match(glob: &str, path: &str) -> bool {
+    fn segments(glob: &[&str], path: &[&str]) -> bool {
+        match glob.split_first() {
+            None => path.is_empty(),
+            Some((&"**", rest)) => (0..=path.len()).any(|skip| segments(rest, &path[skip..])),
+            Some((first, rest)) => path
+                .split_first()
+                .is_some_and(|(segment, tail)| chars(first.as_bytes(), segment.as_bytes()) && segments(rest, tail)),
+        }
+    }
+    fn chars(glob: &[u8], text: &[u8]) -> bool {
+        match glob.split_first() {
+            None => text.is_empty(),
+            Some((b'*', rest)) => (0..=text.len()).any(|skip| chars(rest, &text[skip..])),
+            Some((b'?', rest)) => !text.is_empty() && chars(rest, &text[1..]),
+            Some((byte, rest)) => text.first() == Some(byte) && chars(rest, &text[1..]),
+        }
+    }
+    let glob: Vec<&str> = glob.trim_start_matches("./").split('/').collect();
+    let path: Vec<&str> = path.split('/').collect();
+    segments(&glob, &path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn globs_match_segments() {
+        assert!(glob_match("src/legacy/**", "src/legacy/a/b.ts"));
+        assert!(glob_match("**/*.gen.ts", "src/api/client.gen.ts"));
+        assert!(glob_match("**/*.gen.ts", "client.gen.ts"));
+        assert!(!glob_match("src/*.ts", "src/a/b.ts"));
+        assert!(glob_match("src/?.ts", "src/a.ts"));
+    }
 }

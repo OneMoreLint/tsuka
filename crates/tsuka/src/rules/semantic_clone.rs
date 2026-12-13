@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use tsuka_semantic::facts::BodyShape;
 
-use super::list_locations;
+use super::{key, list_locations};
 use crate::Finding;
 use crate::index::Index;
 
@@ -43,6 +43,7 @@ pub fn check(index: &Index) -> Vec<Finding> {
             }
             findings.push(Finding {
                 rule: RULE,
+                key: key(&copy.key.file, &copy.key.name),
                 at: copy.at.clone(),
                 message: format!("`{}` repeats the logic of `{kept}` in {}", copy.key.name, at.file),
                 evidence,

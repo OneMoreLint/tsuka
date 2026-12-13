@@ -1,0 +1,6 @@
+A `tsuka-ignore` comment after code silences the finding on its own line.
+
+--- src/service.ts
+export function createCache(size: number): Cache {
++++
+export function createCache(size: number): Cache { // tsuka-ignore[pass-through]: tests swap the factory

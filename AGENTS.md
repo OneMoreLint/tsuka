@@ -7,6 +7,9 @@ Agent instructions for `tsuka`. See `README.md` for project overview, rule catal
 - **Whole-program only.** Only add or extend checks that require cross-file types or a closed world; per-file syntax/style and unused-file checks are out of scope.
 - **Precision over recall.** Treat every false positive on idiomatic TypeScript as a bug. Prefer silencing noisy patterns over shipping weak rules.
 - **Actionable diagnostics.** Every finding must carry concrete `= evidence:`, a specific `= fix:`, and a `= legit if:` escape hatch.
+- **Stable keys.** Every finding sets a `key` that names what it is about (`file#name`) without line numbers; baselines and SARIF fingerprints hash it.
+- **New rules** get an entry in `RULES` (`crates/tsuka/src/rules/mod.rs`) with profile, severity, category and summary, and a page in `docs/rules/<rule>.md`. New rules start in the `experimental` profile.
+- **JSON contract:** bump `SCHEMA_VERSION` in `crates/tsuka/src/report.rs` when a JSON field changes meaning or goes away; new fields keep it.
 
 ## Repo Invariants
 

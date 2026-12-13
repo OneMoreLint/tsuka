@@ -1,6 +1,6 @@
 use tsuka_semantic::facts::{Location, MemberKind, RefKind, SymbolKey};
 
-use super::list_locations;
+use super::{key, list_locations};
 use crate::Finding;
 use crate::index::Index;
 
@@ -22,8 +22,8 @@ pub fn check(index: &Index) -> Vec<Finding> {
                 continue;
             }
             if let Some(writes) = only_writes(index, &field.key) {
-                let name = format!("`{}.{}`", class.key.name, field.key.name);
-                findings.push(report(&name, &field.at, writes, &class.key.name));
+                let name = format!("{}.{}", class.key.name, field.key.name);
+                findings.push(report(key(&field.key.file, &name), &name, &field.at, writes, &class.key.name));
             }
         }
     }
@@ -32,8 +32,8 @@ pub fn check(index: &Index) -> Vec<Finding> {
             if !index.is_public(&variable.key)
                 && let Some(writes) = only_writes(index, &variable.key)
             {
-                let name = format!("`{}`", variable.key.name);
-                findings.push(report(&name, &variable.at, writes, &variable.key.name));
+                let name = &variable.key.name;
+                findings.push(report(key(&variable.key.file, name), name, &variable.at, writes, name));
             }
         }
     }
@@ -53,11 +53,12 @@ fn only_writes<'a>(index: &Index<'a>, key: &SymbolKey) -> Option<Vec<&'a Locatio
 }
 
 /// `exported` is what an entry point would have to export for the state to be read outside the project.
-fn report(name: &str, at: &Location, writes: Vec<&Location>, exported: &str) -> Finding {
+fn report(key: String, name: &str, at: &Location, writes: Vec<&Location>, exported: &str) -> Finding {
     Finding {
         rule: RULE,
+        key,
         at: at.clone(),
-        message: format!("{name} is written but never read"),
+        message: format!("`{name}` is written but never read"),
         evidence: vec![
             format!("written at {}", list_locations(writes)),
             format!(
@@ -65,7 +66,7 @@ fn report(name: &str, at: &Location, writes: Vec<&Location>, exported: &str) -> 
                  from an entry point"
             ),
         ],
-        fix: format!("remove {name} and the assignments to it"),
+        fix: format!("remove `{name}` and the assignments to it"),
         legit_if: format!(
             "code outside the project reads it, then export `{exported}` from an entry point; or a serializer or \
              framework reads it without naming it"

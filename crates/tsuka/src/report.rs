@@ -1,35 +1,38 @@
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::path::Path;
 
-use crate::Finding;
+use serde::Serialize;
+use serde_json::json;
+
+use crate::{Location, Outcome, RULES, Severity};
 
 const MAX_SNIPPET_WIDTH: usize = 120;
 const TAB_WIDTH: usize = 4;
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Human-readable report with single-line source snippets, caret underlines, optional ANSI colors and a summary.
-pub fn pretty(root: &Path, findings: &[Finding], color: bool) -> String {
-    if findings.is_empty() {
-        return String::new();
-    }
-    let Palette { bold, bold_red, bold_cyan, bold_green, yellow, reset } = Palette::new(color);
-    let mut sources: BTreeMap<&str, Option<String>> = BTreeMap::new();
+pub fn pretty(root: &Path, outcome: &Outcome, color: bool) -> String {
+    let Palette { bold, bold_red, bold_yellow, bold_cyan, bold_green, yellow, reset } = Palette::new(color);
+    let mut sources = std::collections::BTreeMap::new();
     let mut out = String::new();
 
-    for finding in findings {
+    for finding in &outcome.findings {
         let at = &finding.at;
+        let severity = finding.meta().severity;
+        let paint = if severity == Severity::Error { bold_red } else { bold_yellow };
         let gutter = at.line.to_string().len().max(2);
         let pad = " ".repeat(gutter);
-        writeln!(out, "{bold_red}error[{}]{reset}{bold}: {}{reset}", finding.rule, finding.message).unwrap();
+        writeln!(out, "{paint}{}[{}]{reset}{bold}: {}{reset}", severity.name(), finding.rule, finding.message).unwrap();
         writeln!(out, "{pad}{bold_cyan}-->{reset} {}:{}:{}", at.file, at.line, at.column).unwrap();
 
         let source =
             sources.entry(&at.file).or_insert_with(|| std::fs::read_to_string(root.join(&at.file)).ok()).as_deref();
-        if let Some(snippet) = source.and_then(|text| extract_snippet(text, at.line, at.column, at.length)) {
+        if let Some(snippet) = source.and_then(|text| extract_snippet(text, at)) {
             let (indent, carets) = (" ".repeat(snippet.offset), "^".repeat(snippet.width));
             writeln!(out, "{pad} {bold_cyan}|{reset}").unwrap();
             writeln!(out, "{bold_cyan}{:>gutter$} |{reset} {}", at.line, snippet.line).unwrap();
-            writeln!(out, "{pad} {bold_cyan}|{reset} {indent}{bold_red}{carets}{reset}").unwrap();
+            writeln!(out, "{pad} {bold_cyan}|{reset} {indent}{paint}{carets}{reset}").unwrap();
         }
 
         for evidence in &finding.evidence {
@@ -40,20 +43,185 @@ pub fn pretty(root: &Path, findings: &[Finding], color: bool) -> String {
         out.push('\n');
     }
 
-    let finding_word = if findings.len() == 1 { "finding" } else { "findings" };
-    let file_word = if sources.len() == 1 { "file" } else { "files" };
-    writeln!(out, "{bold_red}{} {finding_word}{reset}{bold} in {} {file_word}{reset}", findings.len(), sources.len())
-        .unwrap();
+    for note in &outcome.notes {
+        writeln!(out, "{bold_cyan}note{reset}: {}", note.message).unwrap();
+        if let Some(at) = &note.at {
+            writeln!(out, "  {bold_cyan}-->{reset} {}:{}:{}", at.file, at.line, at.column).unwrap();
+        }
+    }
+    if !outcome.notes.is_empty() {
+        out.push('\n');
+    }
+
+    let mut extras = Vec::new();
+    if outcome.suppressed > 0 {
+        extras.push(format!("{} suppressed", outcome.suppressed));
+    }
+    if outcome.baselined > 0 {
+        extras.push(format!("{} baselined", outcome.baselined));
+    }
+    let extras = if extras.is_empty() { String::new() } else { format!(" ({})", extras.join(", ")) };
+    let count = outcome.findings.len();
+    if count == 0 {
+        writeln!(out, "{bold}tsuka: no findings{extras}{reset}").unwrap();
+    } else {
+        let files = outcome.findings.iter().map(|finding| &finding.at.file).collect::<BTreeSet<_>>().len();
+        let finding_word = if count == 1 { "finding" } else { "findings" };
+        let file_word = if files == 1 { "file" } else { "files" };
+        writeln!(out, "{bold_red}{count} {finding_word}{reset}{bold} in {files} {file_word}{extras}{reset}").unwrap();
+    }
     out
 }
 
-pub fn json(findings: &[Finding]) -> String {
-    serde_json::to_string_pretty(findings).expect("findings serialize")
+/// Bump `SCHEMA_VERSION` when a field changes meaning or goes away; new fields keep it.
+const SCHEMA_VERSION: u32 = 1;
+
+#[derive(Serialize)]
+struct Json<'a> {
+    schema_version: u32,
+    tool: Tool,
+    count: usize,
+    suppressed: usize,
+    baselined: usize,
+    findings: Vec<JsonFinding<'a>>,
+    notes: Vec<JsonNote<'a>>,
+}
+
+#[derive(Serialize)]
+struct Tool {
+    name: &'static str,
+    version: &'static str,
+}
+
+#[derive(Serialize)]
+struct JsonFinding<'a> {
+    rule: &'static str,
+    severity: &'static str,
+    profile: &'static str,
+    category: &'static str,
+    fingerprint: String,
+    message: &'a str,
+    location: &'a Location,
+    evidence: &'a [String],
+    fix: &'a str,
+    legit_if: &'a str,
+    docs_url: String,
+}
+
+#[derive(Serialize)]
+struct JsonNote<'a> {
+    message: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    location: Option<&'a Location>,
+}
+
+pub fn json(outcome: &Outcome) -> String {
+    let findings = outcome
+        .findings
+        .iter()
+        .map(|finding| {
+            let rule = finding.meta();
+            JsonFinding {
+                rule: rule.name,
+                severity: rule.severity.name(),
+                profile: rule.profile.name(),
+                category: rule.category,
+                fingerprint: finding.fingerprint(),
+                message: &finding.message,
+                location: &finding.at,
+                evidence: &finding.evidence,
+                fix: &finding.fix,
+                legit_if: &finding.legit_if,
+                docs_url: rule.docs_url(),
+            }
+        })
+        .collect();
+    let notes =
+        outcome.notes.iter().map(|note| JsonNote { message: &note.message, location: note.at.as_ref() }).collect();
+    let report = Json {
+        schema_version: SCHEMA_VERSION,
+        tool: Tool { name: "tsuka", version: VERSION },
+        count: outcome.findings.len(),
+        suppressed: outcome.suppressed,
+        baselined: outcome.baselined,
+        findings,
+        notes,
+    };
+    serde_json::to_string_pretty(&report).expect("reports serialize") + "\n"
+}
+
+/// SARIF 2.1.0, in the shape GitHub code scanning accepts.
+pub fn sarif(outcome: &Outcome) -> String {
+    let level = |severity: Severity| severity.name();
+    let rules: Vec<_> = RULES
+        .iter()
+        .map(|rule| {
+            let name: String = rule.name.split('-').map(|word| word[..1].to_uppercase() + &word[1..]).collect();
+            json!({
+                "id": rule.name,
+                "name": name,
+                "shortDescription": { "text": rule.summary },
+                "fullDescription": { "text": rule.summary },
+                "helpUri": rule.docs_url(),
+                "help": { "text": format!("{} See {}", rule.summary, rule.docs_url()) },
+                "defaultConfiguration": { "level": level(rule.severity) },
+                "properties": { "tags": [rule.category, rule.profile.name()] },
+            })
+        })
+        .collect();
+    let results: Vec<_> = outcome
+        .findings
+        .iter()
+        .map(|finding| {
+            let rule = finding.meta();
+            let evidence: String = finding.evidence.iter().map(|line| format!("\nevidence: {line}")).collect();
+            let at = &finding.at;
+            json!({
+                "ruleId": rule.name,
+                "ruleIndex": RULES.iter().position(|other| other.name == rule.name),
+                "level": level(rule.severity),
+                "message": {
+                    "text": format!("{}{evidence}\nfix: {}\nlegit if: {}", finding.message, finding.fix, finding.legit_if),
+                },
+                "locations": [{
+                    "physicalLocation": {
+                        "artifactLocation": { "uri": at.file, "uriBaseId": "%SRCROOT%" },
+                        "region": {
+                            "startLine": at.line,
+                            "startColumn": at.column,
+                            "endLine": at.end_line,
+                            "endColumn": at.end_column,
+                        },
+                    },
+                }],
+                "partialFingerprints": { "tsuka/v1": finding.fingerprint() },
+            })
+        })
+        .collect();
+    let report = json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "tsuka",
+                    "version": VERSION,
+                    "semanticVersion": VERSION,
+                    "informationUri": "https://github.com/OneMoreLint/tsuka",
+                    "rules": rules,
+                },
+            },
+            "results": results,
+            "columnKind": "utf16CodeUnits",
+        }],
+    });
+    serde_json::to_string_pretty(&report).expect("reports serialize") + "\n"
 }
 
 struct Palette {
     bold: &'static str,
     bold_red: &'static str,
+    bold_yellow: &'static str,
     bold_cyan: &'static str,
     bold_green: &'static str,
     yellow: &'static str,
@@ -66,13 +234,14 @@ impl Palette {
             Self {
                 bold: "\x1b[1m",
                 bold_red: "\x1b[1;31m",
+                bold_yellow: "\x1b[1;33m",
                 bold_cyan: "\x1b[1;36m",
                 bold_green: "\x1b[1;32m",
                 yellow: "\x1b[33m",
                 reset: "\x1b[0m",
             }
         } else {
-            Self { bold: "", bold_red: "", bold_cyan: "", bold_green: "", yellow: "", reset: "" }
+            Self { bold: "", bold_red: "", bold_yellow: "", bold_cyan: "", bold_green: "", yellow: "", reset: "" }
         }
     }
 }
@@ -83,10 +252,16 @@ struct Snippet {
     width: usize,
 }
 
-fn extract_snippet(source: &str, line: u32, column: u32, length: u32) -> Option<Snippet> {
-    let raw = source.lines().nth(line.checked_sub(1)? as usize)?;
-    let start_char = utf16_offset_to_char_index(raw, column.saturating_sub(1) as usize);
-    let span_chars = length.max(1) as usize;
+fn extract_snippet(source: &str, at: &Location) -> Option<Snippet> {
+    let raw = source.lines().nth(at.line.checked_sub(1)? as usize)?;
+    let start_char = utf16_offset_to_char_index(raw, at.column.saturating_sub(1) as usize);
+    // A node that spans lines is underlined to the end of its first line.
+    let end_char = if at.end_line == at.line {
+        utf16_offset_to_char_index(raw, at.end_column.saturating_sub(1) as usize)
+    } else {
+        raw.chars().count()
+    };
+    let span_chars = end_char.saturating_sub(start_char).max(1);
 
     let mut expanded = String::with_capacity(raw.len());
     let mut vis_len = 0usize;
@@ -151,23 +326,29 @@ fn utf16_offset_to_char_index(line: &str, utf16_col: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use crate::Location;
-
     use super::*;
+    use crate::{Finding, Note};
 
-    fn sample_finding(file: &str, line: u32, column: u32, length: u32) -> Finding {
-        Finding {
+    fn at(line: u32, column: u32, end_column: u32) -> Location {
+        Location { file: "src/api.ts".into(), line, column, end_line: line, end_column }
+    }
+
+    fn sample() -> Outcome {
+        let finding = Finding {
             rule: "invariant-argument",
-            at: Location { file: file.into(), line, column, length },
+            key: "src/api.ts#fetchUser(retries)".into(),
+            at: at(1, 39, 54),
             message: "every call of `fetchUser` passes `3` as `retries`".into(),
             evidence: vec!["production calls: src/page.ts:4:3".into()],
             fix: "remove `retries` and use `3` inside `fetchUser`".into(),
             legit_if: "callers outside this project need other values".into(),
-        }
+        };
+        let note = Note { at: Some(at(3, 1, 30)), message: "unused tsuka-ignore[pass-through]".into() };
+        Outcome { findings: vec![finding], suppressed: 2, baselined: 0, notes: vec![note] }
     }
 
     #[test]
-    fn pretty_renders_snippet_and_summary() {
+    fn pretty_renders_snippet_notes_and_summary() {
         let dir = std::env::temp_dir().join(format!("tsuka-report-test-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(
@@ -176,28 +357,51 @@ mod tests {
         )
         .unwrap();
 
-        let findings = [sample_finding("src/api.ts", 1, 39, 15)];
-        let plain = pretty(&dir, &findings, false);
+        let outcome = sample();
+        let plain = pretty(&dir, &outcome, false);
+        assert!(plain.starts_with("warning[invariant-argument]: "));
         assert!(plain.contains(" 1 | export function fetchUser(id: string, retries: number): string {\n"));
         assert!(plain.contains("   |                                       ^^^^^^^^^^^^^^^\n"));
-        assert!(plain.ends_with("1 finding in 1 file\n"));
+        assert!(plain.contains("note: unused tsuka-ignore[pass-through]\n  --> src/api.ts:3:1\n"));
+        assert!(plain.ends_with("1 finding in 1 file (2 suppressed)\n"));
         assert!(!plain.contains('\x1b'));
 
-        let colored = pretty(&dir, &findings, true);
+        let colored = pretty(&dir, &outcome, true);
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(colored.contains("\x1b[1;31merror[invariant-argument]\x1b[0m"));
-        assert!(colored.contains("\x1b[1;31m^^^^^^^^^^^^^^^\x1b[0m"));
+        assert!(colored.contains("\x1b[1;33mwarning[invariant-argument]\x1b[0m"));
+        assert!(colored.contains("\x1b[1;33m^^^^^^^^^^^^^^^\x1b[0m"));
+
+        let clean = Outcome { baselined: 1, ..Outcome::default() };
+        assert_eq!(pretty(&dir, &clean, false), "tsuka: no findings (1 baselined)\n");
+    }
+
+    #[test]
+    fn json_carries_the_contract() {
+        let report: serde_json::Value = serde_json::from_str(&json(&sample())).unwrap();
+        assert_eq!(report["schema_version"], 1);
+        assert_eq!(report["count"], 1);
+        assert_eq!(report["suppressed"], 2);
+        let finding = &report["findings"][0];
+        assert_eq!(finding["severity"], "warning");
+        assert_eq!(finding["profile"], "experimental");
+        assert_eq!(finding["fingerprint"], sample().findings[0].fingerprint());
+        assert_eq!(finding["location"]["end_column"], 54);
+        assert_eq!(
+            finding["docs_url"],
+            "https://github.com/OneMoreLint/tsuka/blob/main/docs/rules/invariant-argument.md"
+        );
+        assert_eq!(report["notes"][0]["location"]["line"], 3);
     }
 
     #[test]
     fn snippet_expands_tabs_and_windows_long_lines() {
-        let tabbed = extract_snippet("\t\tconst value = 42;", 1, 9, 5).unwrap();
+        let tabbed = extract_snippet("\t\tconst value = 42;", &at(1, 9, 14)).unwrap();
         assert_eq!(tabbed.line, "        const value = 42;");
         assert_eq!(tabbed.offset, 14);
         assert_eq!(tabbed.width, 5);
 
         let long = format!("{}target{}", "a".repeat(80), "b".repeat(120));
-        let windowed = extract_snippet(&long, 1, 81, 6).unwrap();
+        let windowed = extract_snippet(&long, &at(1, 81, 87)).unwrap();
         assert!(windowed.line.starts_with('…'));
         assert!(windowed.line.ends_with('…'));
         assert!(windowed.line.chars().count() <= MAX_SNIPPET_WIDTH);

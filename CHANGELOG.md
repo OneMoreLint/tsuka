@@ -6,6 +6,21 @@ All notable changes to `tsuka` are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Inline suppressions with a required reason: `// tsuka-ignore[<rule>]: <reason>` silences the finding on the next line of code (or on its own line after code), and `// tsuka-ignore-file[<rule>]: <reason>` silences the rule in the whole file. A comment without a reason or with an unknown rule is ignored with a note, and so is one that no longer silences anything.
+- `--baseline <file>` hides the findings recorded by `--write-baseline <file>`. Findings are matched by a fingerprint of the rule and the declaration, not by line, so edits elsewhere in a file keep them baselined.
+- Rule profiles: `--profile slop|architecture|experimental|all` and `--only <rule>,...`. Every rule still runs by default.
+- `tsuka.toml` in the project directory sets `profile`, `only`, `ignore`, `exclude_paths` and `[rules.<rule>] enabled`. Unknown keys, profiles and rules are errors.
+- `--format sarif` writes SARIF 2.1.0 for GitHub code scanning, with stable fingerprints.
+- A documentation page for every rule under `docs/rules/`, linked from JSON and SARIF output.
+
+### Changed
+
+- `--format json` prints a versioned object instead of a bare array: `schema_version`, `tool`, `count`, `suppressed`, `baselined`, `findings` and `notes`. Each finding adds `severity`, `profile`, `category`, `fingerprint` and `docs_url`, and its position moves from `at` to `location`, which now includes `end_line` and `end_column`.
+- Rules outside the `slop` profile report as `warning[<rule>]` in the text output. Any finding still exits with `1`.
+- The text output ends with a summary line when there are no findings too, with the suppressed and baselined counts.
+
 ## [0.1.2] - 2026-12-13
 
 ### Fixed

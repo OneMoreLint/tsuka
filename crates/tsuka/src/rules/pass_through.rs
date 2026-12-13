@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use tsuka_semantic::facts::{Forward, Function, SymbolKey, Target};
 
-use super::list_locations;
+use super::{key, list_locations};
 use crate::Finding;
 use crate::index::Index;
 
@@ -126,7 +126,8 @@ fn report(index: &Index, head: &Function) -> Option<Finding> {
             "callers must not depend on the library behind `{target_name}`; then give `{head_name}` types of its own"
         ),
     };
-    Some(Finding { rule: RULE, at: head.at.clone(), message, evidence, fix, legit_if })
+    let key = key(&head.key.file, head_name);
+    Some(Finding { rule: RULE, key, at: head.at.clone(), message, evidence, fix, legit_if })
 }
 
 fn is_test_seam_name(name: &str) -> bool {

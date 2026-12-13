@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use tsuka_semantic::facts::{Class, Interface, Location, Member, RefKind, SymbolKey};
 
 use super::single_impl_abstraction::{self, Modules};
-use super::{list_locations, list_names};
+use super::{key, list_locations, list_names};
 use crate::Finding;
 use crate::index::Index;
 
@@ -65,6 +65,7 @@ fn unused_interface(interface: &Interface, classes: &[&Class]) -> Finding {
     let implementers = list_names(classes.iter().map(|class| class.key.name.as_str()));
     Finding {
         rule: RULE,
+        key: key(&interface.key.file, name),
         at: interface.at.clone(),
         message: format!("no member of `{name}` is used through `{name}`"),
         evidence: vec![
@@ -105,6 +106,7 @@ fn unused_member(index: &Index, interface: &Interface, member: &Member, classes:
     };
     Finding {
         rule: RULE,
+        key: key(&interface.key.file, &format!("{contract}.{name}")),
         at: member.at.clone(),
         message: format!("`{contract}.{name}` is never used through `{contract}`"),
         evidence: vec![

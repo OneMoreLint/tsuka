@@ -1,6 +1,7 @@
 mod classes;
 mod clock;
 mod clones;
+mod directives;
 mod refs;
 mod types;
 
@@ -24,6 +25,7 @@ pub(crate) fn file_facts(root: &str, checker: &mut Checker, file: P<SourceFile>)
             test: !generated && !support && (test_file || is_test_dir(&path)),
             support,
             generated,
+            directives: directives::directives(root, file),
             path,
             ..FileFacts::default()
         },
@@ -568,8 +570,14 @@ fn text_in(file: P<SourceFile>, node: P<Node>) -> &'static str {
 fn location(root: &str, node: P<Node>) -> Location {
     let file = source_file_of(node);
     let start = token_pos_in(file, node);
-    let first_line = text_in(file, node).split('\n').next().unwrap_or("");
-    let length = first_line.trim_end_matches('\r').chars().count().max(1) as u32;
-    let (line, column) = tsrs_scanner::get_ecma_line_and_utf16_character_of_position(&*file, start);
-    Location { file: relative(root, file.file_name()), line: line as u32 + 1, column: column + 1, length }
+    let end = node.end().expect_source("parsed nodes have source positions").max(start);
+    let (line, column) = line_and_column(file, start);
+    let (end_line, end_column) = line_and_column(file, end);
+    Location { file: relative(root, file.file_name()), line, column, end_line, end_column }
+}
+
+/// The 1-based line and UTF-16 column of `pos`.
+fn line_and_column(file: P<SourceFile>, pos: u32) -> (u32, u32) {
+    let (line, column) = tsrs_scanner::get_ecma_line_and_utf16_character_of_position(&*file, pos);
+    (line as u32 + 1, column + 1)
 }

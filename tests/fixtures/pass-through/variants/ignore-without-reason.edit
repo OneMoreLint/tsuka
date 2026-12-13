@@ -1,0 +1,7 @@
+A `tsuka-ignore` comment without a reason silences nothing and gets a note.
+
+--- src/service.ts
+export function createCache(size: number): Cache {
++++
+// tsuka-ignore[pass-through]
+export function createCache(size: number): Cache {

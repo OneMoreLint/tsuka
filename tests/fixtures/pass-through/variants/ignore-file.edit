@@ -1,0 +1,7 @@
+`tsuka-ignore-file` silences the rule in the whole file.
+
+--- src/service.ts
+import { findUser
++++
+// tsuka-ignore-file[pass-through]: these wrappers are the module's public names
+import { findUser

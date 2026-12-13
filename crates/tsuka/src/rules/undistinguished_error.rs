@@ -1,6 +1,6 @@
 use tsuka_semantic::facts::{Class, RefKind};
 
-use super::list_locations;
+use super::{key, list_locations};
 use crate::Finding;
 use crate::index::Index;
 
@@ -23,6 +23,7 @@ pub fn check(index: &Index) -> Vec<Finding> {
         let name = &class.key.name;
         findings.push(Finding {
             rule: RULE,
+            key: key(&class.key.file, name),
             at: class.at.clone(),
             message: format!("nothing tells `{name}` apart from other errors"),
             evidence: vec![

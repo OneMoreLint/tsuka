@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use tsuka_semantic::facts::{ArgValue, Call, Function, Param};
 
-use super::{list_locations, snippet};
+use super::{key, list_locations, snippet};
 use crate::Finding;
 use crate::index::Index;
 
@@ -136,7 +136,8 @@ fn always_same(function: &Function, param: &Param, label: &str, value: &str, pro
         format!("every call of `{name}` passes `{value}` as {label}"),
         production,
         format!("remove {label} and use `{value}` inside `{name}`"),
-        name,
+        function,
+        label,
     )
 }
 
@@ -146,7 +147,7 @@ fn never_passed(function: &Function, param: &Param, label: &str, production: &[&
         Some(default) => format!("remove {label} and use its default `{}` inside `{name}`", snippet(default, 40)),
         None => format!("remove {label} and the code that handles it being `undefined`"),
     };
-    finding(param, format!("no call of `{name}` passes {label}"), production, fix, name)
+    finding(param, format!("no call of `{name}` passes {label}"), production, fix, function, label)
 }
 
 fn default_overridden(function: &Function, param: &Param, label: &str, default: &str, production: &[&Call]) -> Finding {
@@ -157,13 +158,23 @@ fn default_overridden(function: &Function, param: &Param, label: &str, default: 
         format!("every call of `{name}` passes {label}, so its default `{default}` is never used"),
         production,
         format!("remove the default and make {label} required"),
-        name,
+        function,
+        label,
     )
 }
 
-fn finding(param: &Param, message: String, production: &[&Call], fix: String, function: &str) -> Finding {
+fn finding(
+    param: &Param,
+    message: String,
+    production: &[&Call],
+    fix: String,
+    function: &Function,
+    label: &str,
+) -> Finding {
+    let (file, function) = (&function.key.file, &function.key.name);
     Finding {
         rule: RULE,
+        key: key(file, &format!("{function}({})", label.trim_matches('`'))),
         at: param.at.clone(),
         message,
         evidence: vec![

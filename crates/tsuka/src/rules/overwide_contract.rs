@@ -1,7 +1,7 @@
 use tsuka_semantic::facts::{Call, Function, Location, Param, RefKind, Returns};
 
 use super::invariant_argument::{self, label};
-use super::{list_locations, snippet};
+use super::{key, list_locations, snippet};
 use crate::Finding;
 use crate::index::Index;
 
@@ -79,6 +79,7 @@ fn param_finding(index: &Index, function: &Function, param: &Param, position: us
     }
     Finding {
         rule: RULE,
+        key: key(&function.key.file, &format!("{name}({})", label.trim_matches('`'))),
         at: param.at.clone(),
         message,
         evidence,
@@ -91,6 +92,7 @@ fn return_finding(function: &Function, returns: &Returns) -> Finding {
     let name = &function.key.name;
     Finding {
         rule: RULE,
+        key: key(&function.key.file, &format!("{name}:return")),
         at: returns.at.clone(),
         message: format!(
             "`{name}` declares `{}`, but never returns `null` or `undefined`",

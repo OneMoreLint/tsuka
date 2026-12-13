@@ -10,15 +10,14 @@ pub struct SymbolKey {
     pub name: String,
 }
 
-/// 1-based line and column.
+/// A node's span: 1-based lines, and 1-based columns in UTF-16 code units. The end column is the one after the node.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct Location {
     pub file: String,
     pub line: u32,
     pub column: u32,
-    /// Character length of the highlighted node on `line` (clamped to the first line for multi-line nodes).
-    #[serde(skip)]
-    pub length: u32,
+    pub end_line: u32,
+    pub end_column: u32,
 }
 
 #[derive(Debug)]
@@ -67,6 +66,20 @@ pub struct FileFacts {
     pub date_mocked: bool,
     /// In a test file: a call of `it` or `test`, so the file holds test cases rather than only setup.
     pub test_cases: bool,
+    pub directives: Vec<Directive>,
+}
+
+/// A `// tsuka-ignore[<rule>,...]: <reason>` comment, or `tsuka-ignore-file` for the whole file.
+#[derive(Debug)]
+pub struct Directive {
+    pub at: Location,
+    pub file_wide: bool,
+    /// Sorted; empty when the brackets are missing or empty.
+    pub rules: Vec<String>,
+    pub reason: Option<String>,
+    /// The lines a line directive covers: its own line when code comes before it, otherwise the next line of code
+    /// and, below decorator lines, the declaration they decorate.
+    pub lines: (u32, u32),
 }
 
 /// `Date.now()`, `process.hrtime()`, or `setTimeout` and `setInterval` with a delay, resolved to the lib or Node

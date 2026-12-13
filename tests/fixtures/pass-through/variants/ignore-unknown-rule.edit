@@ -1,0 +1,7 @@
+A `tsuka-ignore` comment naming a rule that does not exist silences nothing and gets a note.
+
+--- src/service.ts
+export function createCache(size: number): Cache {
++++
+// tsuka-ignore[pass-thru, pass-through]: tests swap the factory
+export function createCache(size: number): Cache {

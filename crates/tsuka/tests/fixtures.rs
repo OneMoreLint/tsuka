@@ -8,13 +8,15 @@
 //! An edit file opens with a description, then has blocks of `--- <path>`, the old text, `+++` and the new
 //! text. The old text must occur exactly once in the file; an empty old text creates the file.
 //!
+//! Notes, such as one for a `tsuka-ignore` comment that silences nothing, are compared like findings.
+//!
 //! `TSUKA_BLESS=1` rewrites `expected.txt` and `.expected` files.
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
-use tsuka::{Finding, Options};
+use tsuka::{Options, Outcome};
 
 #[test]
 fn fixtures() {
@@ -51,13 +53,13 @@ fn fixtures() {
 
 fn run(case: &Path, checkers: Option<usize>) -> String {
     let options = Options { checkers, ..Options::default() };
-    let findings = tsuka::check(case, &options).unwrap_or_else(|error| panic!("{}: {error}", case.display()));
-    render_text(&findings)
+    let outcome = tsuka::check(case, &options).unwrap_or_else(|error| panic!("{}: {error}", case.display()));
+    render_text(&outcome)
 }
 
-fn render_text(findings: &[Finding]) -> String {
+fn render_text(outcome: &Outcome) -> String {
     let mut out = String::new();
-    for finding in findings {
+    for finding in &outcome.findings {
         let at = &finding.at;
         writeln!(out, "error[{}]: {}", finding.rule, finding.message).unwrap();
         writeln!(out, "  --> {}:{}:{}", at.file, at.line, at.column).unwrap();
@@ -67,6 +69,12 @@ fn render_text(findings: &[Finding]) -> String {
         writeln!(out, "   = fix: {}", finding.fix).unwrap();
         writeln!(out, "   = legit if: {}", finding.legit_if).unwrap();
         out.push('\n');
+    }
+    for note in &outcome.notes {
+        writeln!(out, "note: {}", note.message).unwrap();
+        if let Some(at) = &note.at {
+            writeln!(out, "  --> {}:{}:{}", at.file, at.line, at.column).unwrap();
+        }
     }
     out
 }
@@ -85,11 +93,11 @@ fn sorted(dir: &Path) -> Vec<PathBuf> {
     paths
 }
 
-/// The findings, by headline, that one report has and the other lacks. Locations are left out because an edit
+/// The findings and notes, by headline, that one report has and the other lacks. Locations are left out because an edit
 /// moves the lines below it.
 fn changes(base: &str, variant: &str) -> String {
     let mut count: BTreeMap<&str, i32> = BTreeMap::new();
-    let headlines = |report| str::lines(report).filter(|line| line.starts_with("error["));
+    let headlines = |report| str::lines(report).filter(|line| line.starts_with("error[") || line.starts_with("note: "));
     for line in headlines(base) {
         *count.entry(line).or_default() -= 1;
     }
