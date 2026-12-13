@@ -39,6 +39,7 @@ pub(crate) fn file_facts(root: &str, checker: &mut Checker, file: P<SourceFile>)
 }
 
 fn is_generated(file: P<SourceFile>) -> bool {
+    // korsai-ignore[panic-reachable-from-pub]: `skip_trivia` stops inside the text, after whole trivia characters
     let header = &file.text()[..tsrs_scanner::skip_trivia(file.text(), 0) as usize];
     header.contains("@generated") || header.contains("@ts-nocheck")
 }
@@ -553,6 +554,7 @@ fn token_pos_in(file: P<SourceFile>, node: P<Node>) -> u32 {
 }
 
 fn source_file_of(node: P<Node>) -> P<SourceFile> {
+    // korsai-ignore[panic-reachable-from-pub]: the extractor reaches nodes only through the source file it walks
     ast::get_source_file_of_node(node).expect("nodes of a program belong to a source file")
 }
 

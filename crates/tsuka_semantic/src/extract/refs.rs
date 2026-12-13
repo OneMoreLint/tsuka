@@ -33,6 +33,7 @@ struct RefMeta {
     mapped_receiver: bool,
 }
 
+// korsai-ignore[impl-away-from-type]: this module adds the extractor's methods for one topic
 impl Extractor<'_> {
     pub(super) fn reference(&mut self, identifier: P<Node>) {
         let Some(parent) = identifier.parent() else {

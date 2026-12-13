@@ -6,6 +6,7 @@ use crate::facts::ClockRead;
 
 const WIDE_MARGIN_MS: f64 = 10_000.0;
 
+// korsai-ignore[impl-away-from-type]: this module adds the extractor's methods for one topic
 impl Extractor<'_> {
     /// In a test file: a call that reads the clock or waits, a call of `useFakeTimers`, or a test case.
     pub(super) fn test_call(&mut self, call: P<Node>) {

@@ -1,7 +1,5 @@
 //! Directed graphs over node indices. Adjacency lists must be sorted for the output to be deterministic.
 
-use std::collections::{BTreeMap, BTreeSet};
-
 /// Strongly connected components with more than one node, each sorted, in order of their smallest node.
 pub fn cycles(adjacency: &[Vec<usize>]) -> Vec<Vec<usize>> {
     const UNSEEN: usize = usize::MAX;
@@ -105,54 +103,4 @@ pub fn shortest_path(
         }
     }
     None
-}
-
-/// A graph whose nodes are numbered in the sorted order of their names.
-pub struct Numbered<K, E> {
-    pub names: Vec<K>,
-    pub edges: BTreeMap<(usize, usize), E>,
-    pub adjacency: Vec<Vec<usize>>,
-}
-
-/// Numbers the ends of `edges` in sorted order.
-pub fn numbered<K: Ord + Copy, E>(edges: BTreeMap<(K, K), E>) -> Numbered<K, E> {
-    let names: Vec<K> = edges.keys().flat_map(|&(from, to)| [from, to]).collect::<BTreeSet<_>>().into_iter().collect();
-    let id = |key: K| names.binary_search(&key).expect("every end is named");
-    let edges: BTreeMap<(usize, usize), E> =
-        edges.into_iter().map(|((from, to), edge)| ((id(from), id(to)), edge)).collect();
-    let adjacency = adjacency(names.len(), &edges);
-    Numbered { names, edges, adjacency }
-}
-
-pub fn adjacency<E>(count: usize, edges: &BTreeMap<(usize, usize), E>) -> Vec<Vec<usize>> {
-    let mut adjacency = vec![Vec::new(); count];
-    for &(from, to) in edges.keys() {
-        adjacency[from].push(to);
-    }
-    adjacency
-}
-
-/// The lightest edge inside a strongly connected `component`, by `weight` and then by its ends, and the shortest
-/// cycle through it, which starts and ends at the edge's start.
-pub fn lightest_cycle<'e, E, W: Ord>(
-    edges: &'e BTreeMap<(usize, usize), E>,
-    adjacency: &[Vec<usize>],
-    component: &[usize],
-    weight: impl Fn(&E) -> W,
-) -> ((usize, usize), &'e E, Vec<usize>) {
-    let inside = |node: usize| component.binary_search(&node).is_ok();
-    let ((from, to), edge) = component
-        .iter()
-        .flat_map(|&from| {
-            adjacency[from]
-                .iter()
-                .copied()
-                .filter(move |&to| inside(to))
-                .map(move |to| ((from, to), &edges[&(from, to)]))
-        })
-        .min_by_key(|&((from, to), edge)| (weight(edge), from, to))
-        .expect("a cycle has edges");
-    let mut cycle = vec![from];
-    cycle.extend(shortest_path(adjacency, to, from, inside).expect("a cycle leads back"));
-    ((from, to), edge, cycle)
 }

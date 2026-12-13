@@ -9,6 +9,7 @@ use crate::facts::BodyShape;
 /// Symbols that a function body declares and that renaming leaves the same.
 const LOCALS: SymbolFlags = SymbolFlags::Variable.union(SymbolFlags::Function).union(SymbolFlags::Class);
 
+// korsai-ignore[impl-away-from-type]: this module adds the extractor's methods for one topic
 impl Extractor<'_> {
     /// Hashes a function's parameters and body. An expression body counts as a block that returns it, so an arrow
     /// function and a function declaration with the same logic match. Type guards (`x is Foo`) also hash their

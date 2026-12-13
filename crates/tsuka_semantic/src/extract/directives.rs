@@ -23,6 +23,7 @@ pub(super) fn directives(root: &str, file: P<SourceFile>) -> Vec<Directive> {
     comments
         .into_iter()
         .filter_map(|(pos, end)| {
+            // korsai-ignore[panic-reachable-from-pub]: the scanner's comment ranges are char boundaries of `text`
             let comment = &text[pos as usize..end as usize];
             let body = match comment.strip_prefix("//") {
                 Some(body) => body,
@@ -92,7 +93,7 @@ fn covered_lines(lines: &[&str], code_before: bool, line: u32, end_line: u32) ->
     let Some(first) = next_code.filter(|_| !code_before).map(|skipped| end_line as usize + skipped) else {
         return (line, line);
     };
-    let decorators = lines[first..].iter().take_while(|line| line.trim_start().starts_with('@')).count();
+    let decorators = lines.iter().skip(first).take_while(|line| line.trim_start().starts_with('@')).count();
     let last = (first + decorators).min(lines.len() - 1);
     (first as u32 + 1, last as u32 + 1)
 }

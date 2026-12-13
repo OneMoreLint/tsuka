@@ -9,7 +9,7 @@ use std::path::Path;
 
 pub use rules::{Profile, RULES, Rule, rule};
 pub use tsuka_semantic::Error;
-pub use tsuka_semantic::facts::Location;
+use tsuka_semantic::facts::Location;
 
 use crate::index::Index;
 

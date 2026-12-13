@@ -6,6 +6,7 @@ use tsrs_core::P;
 use super::{Extractor, callee_function, key_of_declaration, location, source_text};
 use crate::facts::{Instantiation, Returns, TypeName, TypeParam};
 
+// korsai-ignore[impl-away-from-type]: this module adds the extractor's methods for one topic
 impl Extractor<'_> {
     /// Whether a parameter is optional or explicitly annotated with a type that admits `null` or `undefined`.
     /// Named aliases such as `ReactNode` or `JsonValue` are left out: callers cannot strip `null` from them.

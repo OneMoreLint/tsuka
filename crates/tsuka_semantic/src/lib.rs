@@ -88,6 +88,7 @@ fn analyze_here(root: &Path, options: &Options) -> Result<ProgramFacts, Error> {
     let collected = Mutex::new(Vec::with_capacity(files.len()));
     let pooled = program.for_each_checker_group(&ctx, &files, |checker, _, file| {
         let facts = extract::file_facts(&root, checker, file);
+        // korsai-ignore[panic-reachable-from-pub]: the lock only guards a push, which cannot panic
         collected.lock().unwrap().push(facts);
     });
     if !pooled {

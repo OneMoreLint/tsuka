@@ -6,6 +6,7 @@ use super::refs::COLLECTIONS;
 use super::{Extractor, declared_in_libs, key_of_declaration, location, string_literal};
 use crate::facts::{Class, Interface, Member, MemberKind, SharedObject, SymbolKey, Variable};
 
+// korsai-ignore[impl-away-from-type]: this module adds the extractor's methods for one topic
 impl Extractor<'_> {
     pub(super) fn class(&mut self, class: P<Node>) {
         let (Some(key), Some(symbol)) = (key_of_declaration(self.root, class), class.symbol()) else {

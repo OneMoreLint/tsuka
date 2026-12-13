@@ -44,7 +44,7 @@ pub fn check(index: &Index) -> Vec<Finding> {
 
     let mut findings = Vec::new();
     let mut component_of = vec![None; files.len()];
-    let adjacency = graph::adjacency(files.len(), &edges);
+    let adjacency = adjacency(files.len(), &edges);
     for (id, component) in graph::cycles(&adjacency).into_iter().enumerate() {
         for &file in &component {
             component_of[file] = Some(id);
@@ -69,12 +69,24 @@ fn directory_cycles(files: &[&str], file_edges: &Edges) -> Vec<Finding> {
 
     let mut findings = Vec::new();
     for edges in by_parent.into_values() {
-        let graph::Numbered { names, edges: indexed, adjacency } = graph::numbered(edges);
+        let names: Vec<&str> =
+            edges.keys().flat_map(|&(from, to)| [from, to]).collect::<BTreeSet<_>>().into_iter().collect();
+        let id = |name: &str| names.binary_search(&name).expect("every end is named");
+        let indexed: Edges = edges.into_iter().map(|((from, to), edge)| ((id(from), id(to)), edge)).collect();
+        let adjacency = adjacency(names.len(), &indexed);
         for component in graph::cycles(&adjacency) {
             findings.push(report("directories", &names, &indexed, &adjacency, &component));
         }
     }
     findings
+}
+
+fn adjacency(count: usize, edges: &Edges) -> Vec<Vec<usize>> {
+    let mut adjacency = vec![Vec::new(); count];
+    for &(from, to) in edges.keys() {
+        adjacency[from].push(to);
+    }
+    adjacency
 }
 
 fn merge<'a>(edges: &mut BTreeMap<(&'a str, &'a str), Edge<'a>>, key: (&'a str, &'a str), edge: &Edge<'a>) {
@@ -107,9 +119,23 @@ fn sibling_dirs<'a>(from: &'a str, to: &'a str) -> Option<(&'a str, &'a str, &'a
     }
 }
 
-/// Reports a strongly connected `component` through the shortest cycle that contains its weakest edge.
+/// Reports a strongly connected `component` through the shortest cycle that contains its weakest edge: the one
+/// with the fewest symbols, then the first by its ends.
 fn report(what: &str, names: &[&str], edges: &Edges, adjacency: &[Vec<usize>], component: &[usize]) -> Finding {
-    let ((from, to), weakest, cycle) = graph::lightest_cycle(edges, adjacency, component, |edge| edge.symbols.len());
+    let inside = |node: usize| component.binary_search(&node).is_ok();
+    let ((from, to), weakest) = component
+        .iter()
+        .flat_map(|&from| {
+            adjacency[from]
+                .iter()
+                .copied()
+                .filter(move |&to| inside(to))
+                .map(move |to| ((from, to), &edges[&(from, to)]))
+        })
+        .min_by_key(|&((from, to), edge)| (edge.symbols.len(), from, to))
+        .expect("a cycle has edges");
+    let mut cycle = vec![from];
+    cycle.extend(graph::shortest_path(adjacency, to, from, inside).expect("a cycle leads back"));
 
     let mut evidence: Vec<String> = cycle
         .windows(2)

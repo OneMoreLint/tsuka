@@ -4,9 +4,10 @@ use std::path::Path;
 
 use serde::Serialize;
 use serde_json::json;
+use tsuka_semantic::facts::Location;
 
 use crate::rules::Severity;
-use crate::{Finding, Location, Outcome, RULES, Rule, rule};
+use crate::{Finding, Outcome, RULES, Rule, rule};
 
 const MAX_SNIPPET_WIDTH: usize = 120;
 const TAB_WIDTH: usize = 4;
@@ -147,6 +148,7 @@ pub fn json(outcome: &Outcome) -> String {
         findings,
         notes,
     };
+    // korsai-ignore[panic-reachable-from-pub]: serde_json fails only on non-string map keys, and the report has none
     serde_json::to_string_pretty(&report).expect("reports serialize") + "\n"
 }
 
@@ -155,7 +157,7 @@ pub fn sarif(outcome: &Outcome) -> String {
     let rules: Vec<_> = RULES
         .iter()
         .map(|rule| {
-            let name: String = rule.name.split('-').map(|word| word[..1].to_uppercase() + &word[1..]).collect();
+            let name: String = rule.name.split('-').flat_map(|word| word.split_at_checked(1)).map(|(head, tail)| head.to_uppercase() + tail).collect();
             json!({
                 "id": rule.name,
                 "name": name,
@@ -214,6 +216,7 @@ pub fn sarif(outcome: &Outcome) -> String {
             "columnKind": "utf16CodeUnits",
         }],
     });
+    // korsai-ignore[panic-reachable-from-pub]: serde_json fails only on non-string map keys, and the report has none
     serde_json::to_string_pretty(&report).expect("reports serialize") + "\n"
 }
 
@@ -252,6 +255,7 @@ struct Snippet {
 }
 
 fn rule_of(finding: &Finding) -> &'static Rule {
+    // korsai-ignore[panic-reachable-from-pub]: every rule takes the names of its findings from its entry in `RULES`
     rule(finding.rule).expect("findings come from known rules")
 }
 
