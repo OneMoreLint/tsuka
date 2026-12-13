@@ -11,9 +11,10 @@
 //! `TSUKA_BLESS=1` rewrites `expected.txt` and `.expected` files.
 
 use std::collections::BTreeMap;
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
-use tsuka::Options;
+use tsuka::{Finding, Options};
 
 #[test]
 fn fixtures() {
@@ -51,7 +52,23 @@ fn fixtures() {
 fn run(case: &Path, checkers: Option<usize>) -> String {
     let options = Options { checkers, ..Options::default() };
     let findings = tsuka::check(case, &options).unwrap_or_else(|error| panic!("{}: {error}", case.display()));
-    tsuka::report::text(&findings)
+    render_text(&findings)
+}
+
+fn render_text(findings: &[Finding]) -> String {
+    let mut out = String::new();
+    for finding in findings {
+        let at = &finding.at;
+        writeln!(out, "error[{}]: {}", finding.rule, finding.message).unwrap();
+        writeln!(out, "  --> {}:{}:{}", at.file, at.line, at.column).unwrap();
+        for evidence in &finding.evidence {
+            writeln!(out, "   = evidence: {evidence}").unwrap();
+        }
+        writeln!(out, "   = fix: {}", finding.fix).unwrap();
+        writeln!(out, "   = legit if: {}", finding.legit_if).unwrap();
+        out.push('\n');
+    }
+    out
 }
 
 fn compare(expected: &Path, actual: &str, bless: bool, failed: &mut Vec<String>) {

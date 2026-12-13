@@ -7,23 +7,6 @@ use crate::Finding;
 const MAX_SNIPPET_WIDTH: usize = 120;
 const TAB_WIDTH: usize = 4;
 
-/// Compact plain-text report without source snippets or ANSI codes, used by snapshot tests.
-pub fn text(findings: &[Finding]) -> String {
-    let mut out = String::new();
-    for finding in findings {
-        let at = &finding.at;
-        writeln!(out, "error[{}]: {}", finding.rule, finding.message).unwrap();
-        writeln!(out, "  --> {}:{}:{}", at.file, at.line, at.column).unwrap();
-        for evidence in &finding.evidence {
-            writeln!(out, "   = evidence: {evidence}").unwrap();
-        }
-        writeln!(out, "   = fix: {}", finding.fix).unwrap();
-        writeln!(out, "   = legit if: {}", finding.legit_if).unwrap();
-        out.push('\n');
-    }
-    out
-}
-
 /// Human-readable report with single-line source snippets, caret underlines, optional ANSI colors and a summary.
 pub fn pretty(root: &Path, findings: &[Finding], color: bool) -> String {
     if findings.is_empty() {

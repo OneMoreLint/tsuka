@@ -2,6 +2,7 @@ mod entry;
 mod extract;
 pub mod facts;
 
+use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -14,15 +15,49 @@ use tsrs_vfs::{FS, bundled, osvfs};
 
 use crate::facts::ProgramFacts;
 
+#[derive(Debug)]
+pub enum Error {
+    Io { path: String, source: std::io::Error },
+    Manifest { path: String, source: serde_json::Error },
+    TsConfig { path: String, message: String },
+    NoSourceFiles { path: String },
+    Compiler(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, source } => write!(f, "{path}: {source}"),
+            Self::Manifest { path, source } => write!(f, "{path}: {source}"),
+            Self::TsConfig { path, message } => write!(f, "{path}: {message}"),
+            Self::NoSourceFiles { path } => write!(
+                f,
+                "{path} includes no source files; if it only references other projects, run tsuka on each of them"
+            ),
+            Self::Compiler(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::Manifest { source, .. } => Some(source),
+            Self::TsConfig { .. } | Self::NoSourceFiles { .. } | Self::Compiler(_) => None,
+        }
+    }
+}
+
 pub struct Options {
     /// The number of checkers; `None` lets tsrs choose.
     pub checkers: Option<usize>,
 }
 
 /// Reads the project whose `tsconfig.json` is in `root` and describes it as facts.
-pub fn analyze(root: &Path, options: &Options) -> Result<ProgramFacts, String> {
+pub fn analyze(root: &Path, options: &Options) -> Result<ProgramFacts, Error> {
     let root = std::fs::canonicalize(root)
-        .map_err(|error| format!("{}: {error}", root.display()))?
+        .map_err(|source| Error::Io { path: root.display().to_string(), source })?
         .to_string_lossy()
         .into_owned();
     let program = load(&root, options)?;
@@ -30,10 +65,7 @@ pub fn analyze(root: &Path, options: &Options) -> Result<ProgramFacts, String> {
     let files: Vec<P<SourceFile>> =
         program.source_files().iter().copied().filter(|file| is_own_source(&root, *file)).collect();
     if files.is_empty() {
-        return Err(format!(
-            "{root}/tsconfig.json includes no source files; if it only references other projects, run tsuka on each \
-             of them"
-        ));
+        return Err(Error::NoSourceFiles { path: format!("{root}/tsconfig.json") });
     }
 
     let collected = Mutex::new(Vec::with_capacity(files.len()));
@@ -42,7 +74,7 @@ pub fn analyze(root: &Path, options: &Options) -> Result<ProgramFacts, String> {
         collected.lock().unwrap().push(facts);
     });
     if !pooled {
-        return Err("tsrs created the program without a checker pool".into());
+        return Err(Error::Compiler("tsrs created the program without a checker pool".into()));
     }
     let mut files_facts = collected.into_inner().unwrap();
     files_facts.sort_by(|a, b| a.path.cmp(&b.path));
@@ -53,9 +85,9 @@ pub fn analyze(root: &Path, options: &Options) -> Result<ProgramFacts, String> {
 
 /// Whether the Jest configuration, in `package.json` or a `jest.config` file, turns fake timers on for every test.
 fn fake_timers_everywhere(root: &str) -> bool {
-    let manifest = std::fs::read_to_string(format!("{root}/package.json")).unwrap_or_default();
-    let in_manifest = serde_json::from_str::<serde_json::Value>(&manifest)
+    let in_manifest = std::fs::read_to_string(format!("{root}/package.json"))
         .ok()
+        .and_then(|manifest| serde_json::from_str::<serde_json::Value>(&manifest).ok())
         .and_then(|manifest| manifest.get("jest").map(|jest| jest.to_string()));
     let configs = ["js", "ts", "mjs", "cjs", "json"]
         .into_iter()
@@ -80,7 +112,7 @@ impl ParseConfigHost for ConfigHost {
     }
 }
 
-fn load(root: &str, options: &Options) -> Result<&'static Program, String> {
+fn load(root: &str, options: &Options) -> Result<&'static Program, Error> {
     let fs: Arc<dyn FS> = Arc::new(bundled::wrap_fs(osvfs::fs()));
     let host = ConfigHost { cwd: root.to_string(), fs: Arc::clone(&fs) };
     let tsconfig = format!("{root}/tsconfig.json");
@@ -90,13 +122,13 @@ fn load(root: &str, options: &Options) -> Result<&'static Program, String> {
     };
     let (config, errors) = get_parsed_command_line_of_config_file(&tsconfig, Some(&overrides), None, &host, None);
     let Some(config) = config else {
-        let reason = errors.first().map_or("cannot be read", |error| error.message_text());
-        return Err(format!("{tsconfig}: {reason}"));
+        let message = errors.first().map_or("cannot be read", |error| error.message_text()).to_owned();
+        return Err(Error::TsConfig { path: tsconfig, message });
     };
     let compiler_host = new_compiler_host(root, fs, &bundled::default_lib_path(), None, None, None);
     let mut program_options = ProgramOptions::new(P::new(config), compiler_host);
     program_options.use_source_of_project_reference = true;
-    new_program(&Context::default(), program_options).map_err(|error| error.to_string())
+    new_program(&Context::default(), program_options).map_err(|error| Error::Compiler(error.to_string()))
 }
 
 fn is_own_source(root: &str, file: P<SourceFile>) -> bool {

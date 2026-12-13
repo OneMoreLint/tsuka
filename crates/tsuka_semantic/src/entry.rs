@@ -10,6 +10,7 @@ use tsrs_core::context::Context;
 use tsrs_core::tspath;
 use tsrs_tsoptions::outputpaths::{ForceEmitPaths, get_output_paths_for};
 
+use crate::Error;
 use crate::extract::{key_of_declaration, resolve_alias};
 use crate::facts::SymbolKey;
 
@@ -30,7 +31,7 @@ pub(crate) fn public_declarations(
     program: &'static Program,
     ctx: &Context,
     files: &[P<SourceFile>],
-) -> Result<BTreeSet<SymbolKey>, String> {
+) -> Result<BTreeSet<SymbolKey>, Error> {
     let packages = group_by_package(root, files);
     if packages.is_empty() {
         return Ok(BTreeSet::new());
@@ -43,9 +44,10 @@ pub(crate) fn public_declarations(
         let text = match std::fs::read_to_string(&manifest_path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(format!("{manifest_path}: {error}")),
+            Err(source) => return Err(Error::Io { path: manifest_path, source }),
         };
-        let manifest = serde_json::from_str::<Value>(&text).map_err(|error| format!("{manifest_path}: {error}"))?;
+        let manifest =
+            serde_json::from_str::<Value>(&text).map_err(|source| Error::Manifest { path: manifest_path, source })?;
         let private = manifest.get("private") == Some(&Value::Bool(true));
         if pkg_dir != root && private {
             continue;

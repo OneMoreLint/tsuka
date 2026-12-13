@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use serde::Serialize;
+pub use tsuka_semantic::Error;
 use tsuka_semantic::facts::Location;
 
 use crate::index::Index;
@@ -34,7 +35,7 @@ pub fn rule_names() -> impl Iterator<Item = &'static str> {
     rules::RULES.iter().map(|&(name, _)| name)
 }
 
-pub fn check(root: &Path, options: &Options) -> Result<Vec<Finding>, String> {
+pub fn check(root: &Path, options: &Options) -> Result<Vec<Finding>, Error> {
     let facts = tsuka_semantic::analyze(root, &tsuka_semantic::Options { checkers: options.checkers })?;
     let index = Index::new(&facts);
     // Facts from tests, support files and generated code inform the rules, but only the test rules check tests,
