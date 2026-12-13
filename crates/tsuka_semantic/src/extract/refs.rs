@@ -117,25 +117,6 @@ impl Extractor<'_> {
     }
 
     #[expect(clippy::too_many_arguments, reason = "internal helper packing all fields of a Ref")]
-    fn add_refs(
-        &mut self,
-        symbol: P<Symbol>,
-        kinds: &[RefKind],
-        import: Import,
-        node: P<Node>,
-        from_class: Option<SymbolKey>,
-        receiver: Option<SymbolKey>,
-        fresh: bool,
-        mapped_receiver: bool,
-    ) {
-        let keys = self.keys(symbol);
-        if keys.is_empty() {
-            return;
-        }
-        self.push_refs(keys, kinds, import, node, from_class, receiver, fresh, mapped_receiver);
-    }
-
-    #[expect(clippy::too_many_arguments, reason = "internal helper packing all fields of a Ref")]
     fn push_refs(
         &mut self,
         keys: Vec<SymbolKey>,
@@ -147,6 +128,9 @@ impl Extractor<'_> {
         fresh: bool,
         mapped_receiver: bool,
     ) {
+        if keys.is_empty() {
+            return;
+        }
         let at = location(self.root, node);
         for to in keys {
             for &kind in kinds {
@@ -365,7 +349,8 @@ impl Extractor<'_> {
         else {
             return;
         };
-        self.add_refs(symbol, &[RefKind::Implements], Import::None, literal, None, None, false, false);
+        let keys = self.keys(symbol);
+        self.push_refs(keys, &[RefKind::Implements], Import::None, literal, None, None, false, false);
     }
 
     /// A call of a collection method that changes the collection: `a.items.push(x)` changes `items`,
@@ -397,7 +382,8 @@ impl Extractor<'_> {
             },
             Kind::Identifier => {
                 if let Some(symbol) = self.resolve(receiver) {
-                    self.add_refs(symbol, &[RefKind::Mutate], Import::None, receiver, None, None, false, false);
+                    let keys = self.keys(symbol);
+                    self.push_refs(keys, &[RefKind::Mutate], Import::None, receiver, None, None, false, false);
                 }
                 return;
             }
@@ -409,11 +395,15 @@ impl Extractor<'_> {
         let Some(symbol) = self.resolve(name) else {
             return;
         };
+        let keys = self.keys(symbol);
+        if keys.is_empty() {
+            return;
+        }
         let from_class = self.class_around(access);
         let receiver_key = self.receiver(object);
         let fresh = self.fresh(object);
         let mapped_receiver = self.is_mapped_receiver(object);
-        self.add_refs(symbol, &[RefKind::Mutate], Import::None, name, from_class, receiver_key, fresh, mapped_receiver);
+        self.push_refs(keys, &[RefKind::Mutate], Import::None, name, from_class, receiver_key, fresh, mapped_receiver);
     }
 
     pub(super) fn destructured(&mut self, element: P<Node>) {
