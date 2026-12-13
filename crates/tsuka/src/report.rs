@@ -5,7 +5,8 @@ use std::path::Path;
 use serde::Serialize;
 use serde_json::json;
 
-use crate::{Location, Outcome, RULES, Severity};
+use crate::rules::Severity;
+use crate::{Finding, Location, Outcome, RULES, Rule, rule};
 
 const MAX_SNIPPET_WIDTH: usize = 120;
 const TAB_WIDTH: usize = 4;
@@ -19,7 +20,7 @@ pub fn pretty(root: &Path, outcome: &Outcome, color: bool) -> String {
 
     for finding in &outcome.findings {
         let at = &finding.at;
-        let severity = finding.meta().profile.severity();
+        let severity = rule_of(finding).profile.severity();
         let paint = if severity == Severity::Error { bold_red } else { bold_yellow };
         let gutter = at.line.to_string().len().max(2);
         let pad = " ".repeat(gutter);
@@ -119,7 +120,7 @@ pub fn json(outcome: &Outcome) -> String {
         .findings
         .iter()
         .map(|finding| {
-            let rule = finding.meta();
+            let rule = rule_of(finding);
             JsonFinding {
                 rule: rule.name,
                 severity: rule.profile.severity().name(),
@@ -171,7 +172,7 @@ pub fn sarif(outcome: &Outcome) -> String {
         .findings
         .iter()
         .map(|finding| {
-            let rule = finding.meta();
+            let rule = rule_of(finding);
             let evidence: String = finding.evidence.iter().map(|line| format!("\nevidence: {line}")).collect();
             let at = &finding.at;
             json!({
@@ -248,6 +249,10 @@ struct Snippet {
     line: String,
     offset: usize,
     width: usize,
+}
+
+fn rule_of(finding: &Finding) -> &'static Rule {
+    rule(finding.rule).expect("findings come from known rules")
 }
 
 fn extract_snippet(source: &str, at: &Location) -> Option<Snippet> {

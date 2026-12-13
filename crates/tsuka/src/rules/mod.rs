@@ -45,13 +45,13 @@ impl Profile {
     }
 
     /// Findings of the `slop` rules are errors; the others are warnings.
-    pub fn severity(self) -> Severity {
+    pub(crate) fn severity(self) -> Severity {
         if self == Profile::Slop { Severity::Error } else { Severity::Warning }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Severity {
+pub(crate) enum Severity {
     Error,
     Warning,
 }
@@ -75,11 +75,11 @@ pub struct Rule {
 
 impl Rule {
     /// The comment that silences one of its findings.
-    pub fn suppress(&self) -> String {
+    pub(crate) fn suppress(&self) -> String {
         format!("// tsuka-ignore[{}]: <reason>", self.name)
     }
 
-    pub fn docs_url(&self) -> String {
+    pub(crate) fn docs_url(&self) -> String {
         format!("https://github.com/OneMoreLint/tsuka/blob/main/docs/rules/{}.md", self.name)
     }
 }

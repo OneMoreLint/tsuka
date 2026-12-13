@@ -77,7 +77,7 @@ fn directory_cycles(files: &[&str], file_edges: &Edges) -> Vec<Finding> {
     findings
 }
 
-fn merge<'a, K: Ord>(edges: &mut BTreeMap<K, Edge<'a>>, key: K, edge: &Edge<'a>) {
+fn merge<'a>(edges: &mut BTreeMap<(&'a str, &'a str), Edge<'a>>, key: (&'a str, &'a str), edge: &Edge<'a>) {
     let merged = edges.entry(key).or_insert_with(|| Edge { symbols: BTreeSet::new(), first_use: edge.first_use });
     merged.symbols.extend(&edge.symbols);
     merged.first_use = merged.first_use.min(edge.first_use);

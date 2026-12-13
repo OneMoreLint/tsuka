@@ -24,23 +24,23 @@ impl Extractor<'_> {
     /// access or a read through an index signature (including through a local variable), an optional chain, or an
     /// `as` assertion that drops `null`.
     pub(super) fn may_be_nullish(&mut self, expression: P<Node>) -> bool {
-        self.expr_may_be_nullish(expression, true, 0)
+        self.expr_may_be_nullish(expression, TypeFlags::Nullable, 0)
     }
 
     /// Whether an expression may give `undefined` at run time (triggering a parameter default).
     pub(super) fn may_be_undefined(&mut self, expression: P<Node>) -> bool {
-        self.expr_may_be_nullish(expression, false, 0)
+        self.expr_may_be_nullish(expression, TypeFlags::Undefined, 0)
     }
 
-    fn expr_may_be_nullish(&mut self, expression: P<Node>, include_null: bool, depth: u32) -> bool {
+    fn expr_may_be_nullish(&mut self, expression: P<Node>, nullish: TypeFlags, depth: u32) -> bool {
         let value = self.checker.get_type_at_location(expression);
-        type_may_be_nullish(value, include_null) || self.hidden_nullish(expression, include_null, depth)
+        type_may_be_nullish(value, nullish) || self.hidden_nullish(expression, nullish, depth)
     }
 
     /// Nullishness hidden from the static type (e.g. unchecked index access without `noUncheckedIndexedAccess`,
     /// or `as` assertions), following local variable initializers up to 2 hops without overriding control-flow
     /// narrowing of types that already declared `null`/`undefined`.
-    fn hidden_nullish(&mut self, expression: P<Node>, include_null: bool, depth: u32) -> bool {
+    fn hidden_nullish(&mut self, expression: P<Node>, nullish: TypeFlags, depth: u32) -> bool {
         let expression = ast::skip_parentheses(expression);
         if ast::is_optional_chain(expression) {
             return true;
@@ -80,7 +80,7 @@ impl Extractor<'_> {
                 };
                 // Only inspect the initializer for hidden nullishness; if the initializer's own type was already
                 // nullable, TS control-flow narrowing proved it non-nullish at `expression`.
-                self.hidden_nullish(init, include_null, depth + 1)
+                self.hidden_nullish(init, nullish, depth + 1)
             }
             Kind::BinaryExpression => {
                 let data = expression.as_binary_expression();
@@ -88,22 +88,22 @@ impl Extractor<'_> {
                     // Both `null` and `undefined` are nullish and falsy, so `left ?? right` and `left || right`
                     // never evaluate to a nullish value from `left` — only `right` can produce one.
                     Kind::QuestionQuestionToken | Kind::BarBarToken => {
-                        self.expr_may_be_nullish(data.right.get(), include_null, depth)
+                        self.expr_may_be_nullish(data.right.get(), nullish, depth)
                     }
                     Kind::AmpersandAmpersandToken => {
-                        self.expr_may_be_nullish(data.left, include_null, depth)
-                            || self.expr_may_be_nullish(data.right.get(), include_null, depth)
+                        self.expr_may_be_nullish(data.left, nullish, depth)
+                            || self.expr_may_be_nullish(data.right.get(), nullish, depth)
                     }
                     _ => false,
                 }
             }
             Kind::ConditionalExpression => {
                 let data = expression.as_conditional_expression();
-                self.expr_may_be_nullish(data.when_true, include_null, depth)
-                    || self.expr_may_be_nullish(data.when_false, include_null, depth)
+                self.expr_may_be_nullish(data.when_true, nullish, depth)
+                    || self.expr_may_be_nullish(data.when_false, nullish, depth)
             }
             Kind::AsExpression | Kind::TypeAssertionExpression => {
-                expression.expression().is_some_and(|operand| self.expr_may_be_nullish(operand, include_null, depth))
+                expression.expression().is_some_and(|operand| self.expr_may_be_nullish(operand, nullish, depth))
             }
             _ => false,
         }
@@ -259,15 +259,14 @@ fn admits_nullish(t: P<Type>) -> bool {
             && t.types().iter().any(|part| part.flags().intersects(TypeFlags::Nullable)))
 }
 
-/// Whether a value of type `t` may be `null` or `undefined` (or `undefined` only when `include_null` is false),
-/// as far as the type tells: `any`, `unknown` and type parameters may be anything, and `never` means the checker
+/// Whether a value of type `t` may be `null` or `undefined` (`nullish` is `TypeFlags::Nullable`), or `undefined`
+/// (`TypeFlags::Undefined`), as far as the type tells: `any`, `unknown` and type parameters may be anything, and `never` means the checker
 /// believes the code unreachable when it is not.
-fn type_may_be_nullish(t: P<Type>, include_null: bool) -> bool {
+fn type_may_be_nullish(t: P<Type>, nullish: TypeFlags) -> bool {
     let flags = t.flags();
-    let nullish = if include_null { TypeFlags::Nullable } else { TypeFlags::Undefined };
     flags.intersects(TypeFlags::AnyOrUnknown | nullish | TypeFlags::Void | TypeFlags::Never | TypeFlags::Instantiable)
         || (flags.intersects(TypeFlags::UnionOrIntersection)
-            && t.types().iter().any(|&part| type_may_be_nullish(part, include_null)))
+            && t.types().iter().any(|&part| type_may_be_nullish(part, nullish)))
 }
 
 /// The `return` statements of a function body, without those of nested functions and classes.

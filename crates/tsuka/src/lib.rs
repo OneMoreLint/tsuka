@@ -7,7 +7,7 @@ mod suppress;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-pub use rules::{Profile, RULES, Rule, Severity, rule};
+pub use rules::{Profile, RULES, Rule, rule};
 pub use tsuka_semantic::Error;
 pub use tsuka_semantic::facts::Location;
 
@@ -27,10 +27,6 @@ pub struct Finding {
 }
 
 impl Finding {
-    pub fn meta(&self) -> &'static Rule {
-        rule(self.rule).expect("findings come from known rules")
-    }
-
     /// A stable hash of the rule and the key, for baselines and code scanning.
     pub fn fingerprint(&self) -> String {
         // FNV-1a: the standard library's hasher may change between Rust releases.
