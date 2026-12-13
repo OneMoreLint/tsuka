@@ -17,6 +17,12 @@ All notable changes to `tsuka` are documented here. The format follows
 - `unused-contract-member`: inspect single-implementation dependency-inversion ports (which `single-impl-abstraction` intentionally keeps) and avoid double-counting getter/setter pairs or method overloads on a single class.
 - `speculative-generic`: match generic arrow/function-expression declarations (`const id = <T>(x: T) => x`) and namespace-qualified generic references (`ns.Box<T>`, `extends ns.Base<T>`).
 - Resolve overloaded function calls to the implementation declaration rather than the first overload signature.
+- `pass-through`: typed specializations of generic functions, such as `useAppDispatch = () => useDispatch<AppDispatch>()` or a `useAppSelector` that pins the state type, are no longer reported as hollow wrappers.
+- Functions, classes and variables inside a namespace that an entry point exports now count as public API, so closed-world rules leave them alone.
+- `write-only-state`, `unused-contract-member`, `undistinguished-error`: objects handed to code outside the project inside an array, tuple, `Map`, `Set`, promise or union (`res.json(users)` with `users: UserDto[]`) now count as read in full.
+- A project that sits inside a `node_modules` directory is no longer rejected as having no source files.
+- `tsuka check | head` and other readers that close the pipe early no longer make `tsuka` panic.
+- Deeply nested code, such as a generated string built from thousands of `+` terms, no longer crashes `tsuka` with a stack overflow: analysis runs on a thread with the 512 MiB stack that `tsrs` expects.
 
 ## [0.1.1] - 2026-12-12
 

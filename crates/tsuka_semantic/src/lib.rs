@@ -54,8 +54,23 @@ pub struct Options {
     pub checkers: Option<usize>,
 }
 
+/// The stack that the `tsrs` CLI gives its checkers. They recurse deeply, as does the extraction of facts, and a
+/// pool of one checker runs on the calling thread.
+const STACK_SIZE: usize = 512 << 20;
+
 /// Reads the project whose `tsconfig.json` is in `root` and describes it as facts.
 pub fn analyze(root: &Path, options: &Options) -> Result<ProgramFacts, Error> {
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .name("tsuka".into())
+            .stack_size(STACK_SIZE)
+            .spawn_scoped(scope, || analyze_here(root, options))
+            .map_err(|error| Error::Compiler(format!("cannot start the analysis thread: {error}")))?;
+        worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+fn analyze_here(root: &Path, options: &Options) -> Result<ProgramFacts, Error> {
     let canonical =
         std::fs::canonicalize(root).map_err(|source| Error::Io { path: root.display().to_string(), source })?;
     let root = normalize_fs_path(&canonical);
@@ -145,20 +160,24 @@ pub(crate) fn normalize_fs_path(path: &Path) -> String {
     if normalized.len() > 1 { normalized.trim_end_matches('/').to_owned() } else { normalized }
 }
 
+/// The path of `file_name` relative to `root`, if `file_name` is under `root`.
+fn under_root<'a>(root: &str, file_name: &'a str) -> Option<&'a str> {
+    let rest = if root == "/" { Some(file_name) } else { file_name.strip_prefix(root) };
+    rest?.strip_prefix('/')
+}
+
 fn is_own_source(root: &str, file: P<SourceFile>) -> bool {
-    let name = file.file_name();
-    let under_root =
-        if root == "/" { name.starts_with('/') } else { name.strip_prefix(root).is_some_and(|r| r.starts_with('/')) };
-    !file.is_declaration_file() && under_root && !name.contains("/node_modules/")
+    !file.is_declaration_file() && is_own_path(root, file.file_name())
+}
+
+/// Under `root` and not in a dependency. Only the path below `root` is checked for `node_modules`, so a project
+/// that itself sits in a `node_modules` directory still has sources.
+fn is_own_path(root: &str, file_name: &str) -> bool {
+    under_root(root, file_name).is_some_and(|rel| !rel.split('/').any(|segment| segment == "node_modules"))
 }
 
 fn relative(root: &str, file_name: &str) -> String {
-    let rel = if root == "/" {
-        file_name.strip_prefix('/')
-    } else {
-        file_name.strip_prefix(root).and_then(|rest| rest.strip_prefix('/'))
-    };
-    rel.unwrap_or(file_name).to_string()
+    under_root(root, file_name).unwrap_or(file_name).to_string()
 }
 
 #[cfg(test)]
@@ -173,5 +192,27 @@ mod tests {
         assert_eq!(normalize_fs_path(Path::new("/")), "/");
         assert_eq!(relative("/", "/src/index.ts"), "src/index.ts");
         assert_eq!(relative("C:/Users/dev/app", "C:/Users/dev/app/src/index.ts"), "src/index.ts");
+        assert_eq!(relative("/app", "/application/index.ts"), "/application/index.ts");
+    }
+
+    #[test]
+    fn analyze_survives_a_deeply_nested_expression_with_one_checker() {
+        let dir = std::env::temp_dir().join(format!("tsuka-deep-expression-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("tsconfig.json"), r#"{ "include": ["src"] }"#).unwrap();
+        let chain = vec![r#""a""#; 20_000].join(" + ");
+        std::fs::write(dir.join("src/big.ts"), format!("export const text = {chain};\n")).unwrap();
+        let facts = analyze(&dir, &Options { checkers: Some(1) });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(facts.unwrap().files.len(), 1);
+    }
+
+    #[test]
+    fn is_own_path_looks_for_node_modules_below_the_root_only() {
+        assert!(is_own_path("/repo/node_modules/pkg", "/repo/node_modules/pkg/src/index.ts"));
+        assert!(is_own_path("/", "/src/index.ts"));
+        assert!(!is_own_path("/repo", "/repo/node_modules/dep/index.ts"));
+        assert!(!is_own_path("/repo", "/repo/packages/a/node_modules/dep/index.ts"));
+        assert!(!is_own_path("/repo", "/repository/src/index.ts"));
     }
 }

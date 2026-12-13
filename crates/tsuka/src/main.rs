@@ -1,4 +1,4 @@
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -55,7 +55,14 @@ fn main() -> ExitCode {
                 Format::Text => tsuka::report::pretty(root, &findings, command.color.enabled()),
                 Format::Json => tsuka::report::json(&findings),
             };
-            print!("{output}");
+            // A reader that stops early, such as `tsuka check | head`, closes the pipe; that is not an error.
+            let mut stdout = std::io::stdout().lock();
+            if let Err(error) = stdout.write_all(output.as_bytes()).and_then(|()| stdout.flush())
+                && error.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                eprintln!("tsuka: {error}");
+                return ExitCode::from(2);
+            }
             ExitCode::from(u8::from(!findings.is_empty()))
         }
         Err(error) => {

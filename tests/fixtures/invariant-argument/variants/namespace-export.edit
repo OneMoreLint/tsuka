@@ -1,0 +1,27 @@
+An entry point exports a namespace, so the functions in it have callers outside the project.
+
+--- package.json
+{ "name": "app", "private": true }
++++
+{ "name": "app", "main": "./src/index.ts" }
+--- src/index.ts
++++
+export { Units } from "./api.js";
+--- src/api.ts
+export function format(value: number, unit: string = "ms"): string {
+  return `${value}${unit}`;
+}
++++
+export namespace Units {
+  export function format(value: number, unit: string = "ms"): string {
+    return `${value}${unit}`;
+  }
+}
+--- src/page.ts
+import { draw, fetchUser, format, run, Mode, RETRIES } from "./api.js";
++++
+import { draw, fetchUser, Units, run, Mode, RETRIES } from "./api.js";
+--- src/page.ts
+  return format(n, "s") + format(n + 1, "m") + draw("box") + draw("circle");
++++
+  return Units.format(n, "s") + Units.format(n + 1, "m") + draw("box") + draw("circle");

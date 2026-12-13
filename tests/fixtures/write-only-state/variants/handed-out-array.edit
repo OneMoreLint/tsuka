@@ -1,0 +1,8 @@
+An array of the objects is handed to code outside the project, which may read any field of each one.
+
+--- src/counter.ts
+  return new Counter("runs").increment();
++++
+  const counters = [new Counter("runs")];
+  console.log(counters);
+  return counters[0].increment();

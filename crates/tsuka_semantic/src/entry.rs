@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde_json::Value;
-use tsrs_ast::{Kind, SourceFile};
+use tsrs_ast::{Kind, SourceFile, Symbol, SymbolFlags};
 use tsrs_checker::Checker;
 use tsrs_compiler::Program;
 use tsrs_core::P;
@@ -59,7 +59,11 @@ pub(crate) fn public_declarations(
     let mut public = BTreeSet::new();
     let mut visited = BTreeSet::new();
     for file in entries {
-        collect_exports(root, &mut checker, file, &mut visited, &mut public);
+        if visited.insert(file.file_name().to_string())
+            && let Some(module) = file.symbol()
+        {
+            collect_exports(root, &mut checker, module, &mut visited, &mut public);
+        }
     }
     Ok(public)
 }
@@ -253,27 +257,28 @@ fn files_by_output_path(program: &'static Program, files: &[P<SourceFile>]) -> B
     by_path
 }
 
+/// Adds what `module` exports to `public`, with the exports of the modules and namespaces it exports in turn.
 fn collect_exports(
     root: &str,
     checker: &mut Checker,
-    file: P<SourceFile>,
+    module: P<Symbol>,
     visited: &mut BTreeSet<String>,
     public: &mut BTreeSet<SymbolKey>,
 ) {
-    if !visited.insert(file.file_name().to_string()) {
-        return;
-    }
-    let Some(module) = file.symbol() else {
-        return;
-    };
     for export in checker.get_exports_of_module_exported(module) {
         let target = resolve_alias(checker, export);
-        for &declaration in target.declarations() {
-            if declaration.kind() == Kind::SourceFile {
-                collect_exports(root, checker, declaration.as_source_file_p(), visited, public);
-            } else if let Some(key) = key_of_declaration(root, declaration) {
-                public.insert(key);
+        let Some(&declaration) = target.declarations().first() else {
+            continue;
+        };
+        if declaration.kind() == Kind::SourceFile {
+            if visited.insert(declaration.as_source_file_p().file_name().to_string()) {
+                collect_exports(root, checker, target, visited, public);
             }
+        } else if let Some(key) = key_of_declaration(root, declaration)
+            && public.insert(key)
+            && target.flags().intersects(SymbolFlags::NamespaceModule | SymbolFlags::ValueModule)
+        {
+            collect_exports(root, checker, target, visited, public);
         }
     }
 }

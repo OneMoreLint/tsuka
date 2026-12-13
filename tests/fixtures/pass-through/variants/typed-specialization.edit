@@ -1,0 +1,12 @@
+A wrapper that fixes a generic function's type argument gives callers a type that a direct call would not.
+
+--- src/repo.ts
+export function findUser(id: string): User {
+  return { id };
++++
+export function findUser<T extends User = User>(id: string): T {
+  return { id } as T;
+--- src/service.ts
+  return findUser(id);
++++
+  return findUser<User>(id);

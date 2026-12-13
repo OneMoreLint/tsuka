@@ -171,7 +171,7 @@ impl Extractor<'_> {
 
     /// Whether a type says nothing definite: it involves a type parameter, `any` or `unknown`, also as a type
     /// argument, as in `Box<any>`.
-    fn opaque(&mut self, t: P<Type>, depth: u32) -> bool {
+    pub(super) fn opaque(&mut self, t: P<Type>, depth: u32) -> bool {
         const DEEPEST: u32 = 8;
         let flags = t.flags();
         if depth > DEEPEST || flags.intersects(TypeFlags::Instantiable | TypeFlags::AnyOrUnknown) {

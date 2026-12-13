@@ -1,4 +1,5 @@
 use tsrs_ast::{self as ast, Kind, Node, Symbol, SymbolFlags};
+use tsrs_checker::Type;
 use tsrs_checker::types::{ContextFlags, ObjectFlags, TypeFlags};
 use tsrs_core::P;
 
@@ -487,7 +488,7 @@ impl Extractor<'_> {
                         }
                         Kind::ShorthandPropertyAssignment => {
                             if let Some(name) = property.name() {
-                                self.whole_read(name);
+                                self.passed_out(name);
                             }
                         }
                         _ => {}
@@ -509,14 +510,42 @@ impl Extractor<'_> {
             | Kind::PropertyAccessExpression
             | Kind::ElementAccessExpression
             | Kind::NewExpression
-            | Kind::CallExpression => self.whole_read(value),
+            | Kind::CallExpression => {
+                let handed = self.checker.get_type_at_location(value);
+                self.handed_out(handed, 0);
+            }
             _ => {}
+        }
+    }
+
+    /// Code outside the project may read all of a value of type `t`, and of the values it holds: the members of a
+    /// union and the elements of an array, a tuple, a collection or a promise.
+    fn handed_out(&mut self, t: P<Type>, depth: u32) {
+        if depth > 4 {
+            return;
+        }
+        let parts = if t.flags().intersects(TypeFlags::UnionOrIntersection) {
+            t.types()
+        } else {
+            self.whole_read_type(t);
+            if t.flags().contains(TypeFlags::Object) && t.object_flags().intersects(ObjectFlags::Reference) {
+                self.checker.get_type_arguments_exported(t)
+            } else {
+                &[]
+            }
+        };
+        for &part in parts {
+            self.handed_out(part, depth + 1);
         }
     }
 
     pub(super) fn whole_read(&mut self, expression: P<Node>) {
         let read = self.checker.get_type_at_location(expression);
         let read = self.checker.get_non_nullable_type(read);
+        self.whole_read_type(read);
+    }
+
+    fn whole_read_type(&mut self, read: P<Type>) {
         let declared = read
             .symbol()
             .filter(|symbol| symbol.flags().intersects(SymbolFlags::Class | SymbolFlags::Interface))

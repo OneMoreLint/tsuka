@@ -151,11 +151,11 @@ All 12 rules were tuned and validated across **41 real-world TypeScript reposito
 <details>
 <summary><strong>When rules stay silent (built-in noise guards)</strong></summary>
 
-- **Public APIs:** Symbols reachable from `package.json` entry points (`exports`, `main`, `module`, `types`, `typings`) — including workspace packages in monorepos — are never given closed-world findings. CLI-only `bin` shims do not mark an application's exports public.
+- **Public APIs:** Symbols reachable from `package.json` entry points (`exports`, `main`, `module`, `types`, `typings`) — including members of exported namespaces and workspace packages in monorepos — are never given closed-world findings. CLI-only `bin` shims do not mark an application's exports public.
 - **Non-production files:** Generated/vendored files (`@generated`, `@ts-nocheck`, `vendor/`, `third_party/`, `generated/`) and support files (Storybook `*.stories.*`, `fixtures/`, `mocks/`, `test-helpers/`, `bench/`, `examples/`, `*.e2e.*`) are excluded from production findings.
 - **`invariant-argument`:** Skips `default-never-used` when any call passes a `T | undefined` value or the default is `{}`/`[]`; skips runtime/ambient DI defaults (`Date.now()`, `process.env`, service singletons, optional/`= {}` DI bags with function/module fields); skips `_`-prefixed placeholders in `never-passed`.
 - **`overwide-contract`:** Accounts for unchecked index access (`map[k]`), non-tuple array destructuring (`const [row] = await db.select()`), optional chains, and `as` assertions when `noUncheckedIndexedAccess` is off; ignores named aliases like `ReactNode`; requires `>= 1` production call.
-- **`pass-through`:** Skips nested local closures (`useEffect`, DOM event listeners), deprecated wrappers, `new` factories passed as callback values, and `*ForTesting` seams called only in tests.
+- **`pass-through`:** Skips nested local closures (`useEffect`, DOM event listeners), deprecated wrappers, `new` factories passed as callback values, typed specializations of generic functions (`useAppDispatch = () => useDispatch<AppDispatch>()`), and `*ForTesting` seams called only in tests.
 - **`speculative-generic`:** Leaves unconstrained, non-defaulted inferred utilities (`withLock<T>`, `mapIterable<T, U>`) alone; requires `>= 1` production use.
 - **`semantic-clone`:** Hashes `TypePredicate` target types so distinct type guards (`x is A` vs `x is B`) never collide; prefers exported keepers and tailors fix advice for class/object methods.
 - **`field-leak`:** Treats a module file as the encapsulation boundary (companion classes and factories in the same file are allowed), requires the class to read the field, and allows `_`-prefixed friend fields written within the same directory.

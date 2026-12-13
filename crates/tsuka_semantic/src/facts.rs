@@ -280,7 +280,7 @@ pub struct BodyShape {
 
 /// The function's body is a single call that passes its parameters on, unchanged and in order, to a function
 /// with the same parameter and return types, named directly or through a namespace import. A method called on
-/// a value is not a forward.
+/// a value is not a forward, and neither is a call that fixes a generic callee's type arguments to concrete types.
 #[derive(Debug)]
 pub struct Forward {
     pub target: Target,

@@ -255,7 +255,15 @@ impl Extractor<'_> {
                 return None;
             }
         }
-        self.same_signature(function, call).then_some(call)
+        (self.same_signature(function, call) && !self.specializes(call)).then_some(call)
+    }
+
+    /// Whether the call fixes a type argument of a generic callee to a concrete type, as typed hooks such as
+    /// `useAppDispatch = () => useDispatch<AppDispatch>()` do: a direct call of the callee would not get that type.
+    fn specializes(&mut self, call: P<Node>) -> bool {
+        let signature = self.checker.get_resolved_signature_exported(call);
+        let arguments = self.checker.get_type_arguments_for_resolved_signature(signature);
+        arguments.into_iter().any(|argument| !self.opaque(argument, 0))
     }
 
     /// Whether `callee` is a plain name or a member of a namespace import, as opposed to a method of some value.
