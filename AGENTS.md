@@ -18,7 +18,7 @@ Agent instructions for `tsuka`. See `README.md` for project overview, rule catal
 
 ## Verification & Fixtures
 
-Before finishing any code change, run:
+Before finishing any code change, run `just check` (or each step directly):
 
 ```bash
 cargo fmt --check
