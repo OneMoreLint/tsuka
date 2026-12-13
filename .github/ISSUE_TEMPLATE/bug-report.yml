@@ -1,0 +1,64 @@
+name: "Bug report"
+description: "tsuka crashes, exits with 2 on a project that builds, or prints broken output"
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For a finding you disagree with, use the false positive form instead.
+
+  - type: input
+    id: version
+    attributes:
+      label: tsuka version
+      description: "Output of `tsuka --version`."
+      placeholder: "tsuka 0.0.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - "macOS (Apple Silicon)"
+        - "macOS (Intel)"
+        - "Linux (x64)"
+        - "Linux (arm64)"
+        - "Windows (x64)"
+    validations:
+      required: true
+
+  - type: input
+    id: command
+    attributes:
+      label: Command
+      description: "The exact command you ran."
+      placeholder: "tsuka check . --format json"
+    validations:
+      required: true
+
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: "What it printed, stderr included. For a crash, the whole message."
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: "A link to a public repository and commit, or a minimal `tsconfig.json` that shows the problem. Put each file under a comment with its path (`// src/index.ts`). Add `package.json` or `tsconfig.json` when a setting matters."
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: "What you expected instead, if it is not obvious."
+    validations:
+      required: false

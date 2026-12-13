@@ -1,0 +1,53 @@
+name: "Missed slop"
+description: "tsuka stays silent about code a rule should report, or slop that no rule covers yet"
+labels: ["false-negative"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this when tsuka passes code that it should flag. Show the smallest code that slips through and say what is wrong with it.
+
+  - type: input
+    id: rule
+    attributes:
+      label: Rule
+      description: "The rule that should report it. Leave empty if no rule covers this kind of slop yet."
+      placeholder: "pass-through"
+    validations:
+      required: false
+
+  - type: input
+    id: version
+    attributes:
+      label: tsuka version
+      description: "Output of `tsuka --version`."
+      placeholder: "tsuka 0.0.0"
+    validations:
+      required: true
+
+  - type: textarea
+    id: code
+    attributes:
+      label: Code
+      description: "Minimal TypeScript code that tsuka should report. Put each file under a comment with its path (`// src/index.ts`). Add `package.json` or `tsconfig.json` when a setting matters."
+      render: typescript
+    validations:
+      required: true
+
+  - type: textarea
+    id: why
+    attributes:
+      label: What is wrong with it
+      description: "What makes it slop, and what the code should look like instead. If you have seen it in real projects, say how often."
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before you submit
+      options:
+        - label: "I reproduced this with the latest tsuka release."
+          required: true
+        - label: "The code here is mine to share. Issues are public."
+          required: true
