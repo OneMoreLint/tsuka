@@ -19,7 +19,7 @@ pub fn pretty(root: &Path, outcome: &Outcome, color: bool) -> String {
 
     for finding in &outcome.findings {
         let at = &finding.at;
-        let severity = finding.meta().severity;
+        let severity = finding.meta().profile.severity();
         let paint = if severity == Severity::Error { bold_red } else { bold_yellow };
         let gutter = at.line.to_string().len().max(2);
         let pad = " ".repeat(gutter);
@@ -45,9 +45,8 @@ pub fn pretty(root: &Path, outcome: &Outcome, color: bool) -> String {
 
     for note in &outcome.notes {
         writeln!(out, "{bold_cyan}note{reset}: {}", note.message).unwrap();
-        if let Some(at) = &note.at {
-            writeln!(out, "  {bold_cyan}-->{reset} {}:{}:{}", at.file, at.line, at.column).unwrap();
-        }
+        let at = &note.at;
+        writeln!(out, "  {bold_cyan}-->{reset} {}:{}:{}", at.file, at.line, at.column).unwrap();
     }
     if !outcome.notes.is_empty() {
         out.push('\n');
@@ -111,8 +110,7 @@ struct JsonFinding<'a> {
 #[derive(Serialize)]
 struct JsonNote<'a> {
     message: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    location: Option<&'a Location>,
+    location: &'a Location,
 }
 
 pub fn json(outcome: &Outcome) -> String {
@@ -123,7 +121,7 @@ pub fn json(outcome: &Outcome) -> String {
             let rule = finding.meta();
             JsonFinding {
                 rule: rule.name,
-                severity: rule.severity.name(),
+                severity: rule.profile.severity().name(),
                 profile: rule.profile.name(),
                 category: rule.category,
                 fingerprint: finding.fingerprint(),
@@ -136,8 +134,7 @@ pub fn json(outcome: &Outcome) -> String {
             }
         })
         .collect();
-    let notes =
-        outcome.notes.iter().map(|note| JsonNote { message: &note.message, location: note.at.as_ref() }).collect();
+    let notes = outcome.notes.iter().map(|note| JsonNote { message: &note.message, location: &note.at }).collect();
     let report = Json {
         schema_version: SCHEMA_VERSION,
         tool: Tool { name: "tsuka", version: VERSION },
@@ -152,7 +149,6 @@ pub fn json(outcome: &Outcome) -> String {
 
 /// SARIF 2.1.0, in the shape GitHub code scanning accepts.
 pub fn sarif(outcome: &Outcome) -> String {
-    let level = |severity: Severity| severity.name();
     let rules: Vec<_> = RULES
         .iter()
         .map(|rule| {
@@ -164,7 +160,7 @@ pub fn sarif(outcome: &Outcome) -> String {
                 "fullDescription": { "text": rule.summary },
                 "helpUri": rule.docs_url(),
                 "help": { "text": format!("{} See {}", rule.summary, rule.docs_url()) },
-                "defaultConfiguration": { "level": level(rule.severity) },
+                "defaultConfiguration": { "level": rule.profile.severity().name() },
                 "properties": { "tags": [rule.category, rule.profile.name()] },
             })
         })
@@ -179,7 +175,7 @@ pub fn sarif(outcome: &Outcome) -> String {
             json!({
                 "ruleId": rule.name,
                 "ruleIndex": RULES.iter().position(|other| other.name == rule.name),
-                "level": level(rule.severity),
+                "level": rule.profile.severity().name(),
                 "message": {
                     "text": format!("{}{evidence}\nfix: {}\nlegit if: {}", finding.message, finding.fix, finding.legit_if),
                 },
@@ -343,7 +339,7 @@ mod tests {
             fix: "remove `retries` and use `3` inside `fetchUser`".into(),
             legit_if: "callers outside this project need other values".into(),
         };
-        let note = Note { at: Some(at(3, 1, 30)), message: "unused tsuka-ignore[pass-through]".into() };
+        let note = Note { at: at(3, 1, 30), message: "unused tsuka-ignore[pass-through]".into() };
         Outcome { findings: vec![finding], suppressed: 2, baselined: 0, notes: vec![note] }
     }
 

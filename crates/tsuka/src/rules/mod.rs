@@ -43,6 +43,11 @@ impl Profile {
             Profile::Experimental => "rules still being tuned on the corpus; expect more false positives",
         }
     }
+
+    /// Findings of the `slop` rules are errors; the others are warnings.
+    pub fn severity(self) -> Severity {
+        if self == Profile::Slop { Severity::Error } else { Severity::Warning }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,7 +68,6 @@ impl Severity {
 pub struct Rule {
     pub name: &'static str,
     pub profile: Profile,
-    pub severity: Severity,
     pub category: &'static str,
     pub summary: &'static str,
     pub(crate) check: Check,
@@ -84,7 +88,6 @@ pub const RULES: &[Rule] = &[
     Rule {
         name: field_leak::RULE,
         profile: Profile::Architecture,
-        severity: Severity::Warning,
         category: STATE,
         summary: "Class fields and exported objects that other modules change.",
         check: field_leak::check,
@@ -92,7 +95,6 @@ pub const RULES: &[Rule] = &[
     Rule {
         name: invariant_argument::RULE,
         profile: Profile::Experimental,
-        severity: Severity::Warning,
         category: OVERWIDE,
         summary: "Parameters that get the same value in every call, are never passed, or always override their \
                   default.",
@@ -101,7 +103,6 @@ pub const RULES: &[Rule] = &[
     Rule {
         name: module_cycle::RULE,
         profile: Profile::Architecture,
-        severity: Severity::Warning,
         category: STATE,
         summary: "Runtime import cycles between files or sibling directories.",
         check: module_cycle::check,
@@ -109,7 +110,6 @@ pub const RULES: &[Rule] = &[
     Rule {
         name: overwide_contract::RULE,
         profile: Profile::Slop,
-        severity: Severity::Error,
         category: OVERWIDE,
         summary: "Parameters that admit `null` or `undefined` no call passes, and nullable returns that never \
                   return either.",
@@ -118,7 +118,6 @@ pub const RULES: &[Rule] = &[
     Rule {
         name: pass_through::RULE,
         profile: Profile::Slop,
-        severity: Severity::Error,
         category: HOLLOW,
         summary: "Functions that forward their parameters unchanged to another function.",
         check: pass_through::check,
@@ -126,7 +125,6 @@ pub const RULES: &[Rule] = &[
     Rule {
         name: semantic_clone::RULE,
         profile: Profile::Slop,
-        severity: Severity::Error,
         category: "Duplication",
         summary: "Functions and methods whose bodies match once locals are renamed.",
         check: semantic_clone::check,
@@ -134,7 +132,6 @@ pub const RULES: &[Rule] = &[
     Rule {
         name: single_impl_abstraction::RULE,
         profile: Profile::Architecture,
-        severity: Severity::Warning,
         category: HOLLOW,
         summary: "Internal interfaces and abstract classes with one implementation and no test double.",
         check: single_impl_abstraction::check,
@@ -142,7 +139,6 @@ pub const RULES: &[Rule] = &[
     Rule {
         name: speculative_generic::RULE,
         profile: Profile::Experimental,
-        severity: Severity::Warning,
         category: OVERWIDE,
         summary: "Type parameters that every use sets to the same type.",
         check: speculative_generic::check,
@@ -150,7 +146,6 @@ pub const RULES: &[Rule] = &[
     Rule {
         name: time_in_test::RULE,
         profile: Profile::Experimental,
-        severity: Severity::Warning,
         category: "Tests",
         summary: "Unit tests that read the real clock or wait for real time without fake timers.",
         check: time_in_test::check,
@@ -158,7 +153,6 @@ pub const RULES: &[Rule] = &[
     Rule {
         name: undistinguished_error::RULE,
         profile: Profile::Slop,
-        severity: Severity::Error,
         category: OVERWIDE,
         summary: "Internal `Error` subclasses that no code tells apart from other errors.",
         check: undistinguished_error::check,
@@ -166,7 +160,6 @@ pub const RULES: &[Rule] = &[
     Rule {
         name: unused_contract_member::RULE,
         profile: Profile::Experimental,
-        severity: Severity::Warning,
         category: OVERWIDE,
         summary: "Interface members that no code uses through the interface.",
         check: unused_contract_member::check,
@@ -174,7 +167,6 @@ pub const RULES: &[Rule] = &[
     Rule {
         name: write_only_state::RULE,
         profile: Profile::Experimental,
-        severity: Severity::Warning,
         category: STATE,
         summary: "Class fields and exported variables that code writes and nothing reads.",
         check: write_only_state::check,

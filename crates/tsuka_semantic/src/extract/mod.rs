@@ -556,12 +556,9 @@ fn source_file_of(node: P<Node>) -> P<SourceFile> {
     ast::get_source_file_of_node(node).expect("nodes of a program belong to a source file")
 }
 
-fn source_text(node: P<Node>) -> &'static str {
-    text_in(source_file_of(node), node)
-}
-
 /// The text of `node`, without the trivia before it.
-fn text_in(file: P<SourceFile>, node: P<Node>) -> &'static str {
+fn source_text(node: P<Node>) -> &'static str {
+    let file = source_file_of(node);
     let start = token_pos_in(file, node) as usize;
     let end = (node.end().expect_source("parsed nodes have source positions") as usize).min(file.text().len());
     file.text().get(start..end).unwrap_or("")

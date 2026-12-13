@@ -72,9 +72,7 @@ fn render_text(outcome: &Outcome) -> String {
     }
     for note in &outcome.notes {
         writeln!(out, "note: {}", note.message).unwrap();
-        if let Some(at) = &note.at {
-            writeln!(out, "  --> {}:{}:{}", at.file, at.line, at.column).unwrap();
-        }
+        writeln!(out, "  --> {}:{}:{}", note.at.file, note.at.line, note.at.column).unwrap();
     }
     out
 }

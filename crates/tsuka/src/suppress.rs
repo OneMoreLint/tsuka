@@ -15,7 +15,7 @@ pub(crate) fn apply<'a>(
     let mut valid = Vec::new();
     for directive in directives {
         match problem(directive) {
-            Some(message) => notes.push(Note { at: Some(directive.at.clone()), message }),
+            Some(message) => notes.push(Note { at: directive.at.clone(), message }),
             None => valid.push((directive, false)),
         }
     }
@@ -42,7 +42,7 @@ pub(crate) fn apply<'a>(
         .filter(|(directive, used)| !used && directive.rules.iter().any(|name| enabled.contains(name.as_str())))
     {
         notes.push(Note {
-            at: Some(directive.at.clone()),
+            at: directive.at.clone(),
             message: format!("unused {}: nothing here is reported any more; remove it", label(directive)),
         });
     }

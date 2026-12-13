@@ -258,7 +258,7 @@ The comment covers the next line of code (past blank lines, other comments and d
 }
 ```
 
-Lines and columns are 1-based, columns count UTF-16 code units, and `end_column` is the column after the node. A note has a `message` and, when it is about a place in the code, a `location`.
+Lines and columns are 1-based, columns count UTF-16 code units, and `end_column` is the column after the node. A note has a `message` and a `location`.
 
 ### GitHub code scanning
 

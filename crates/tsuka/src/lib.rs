@@ -45,7 +45,7 @@ impl Finding {
 /// Something tsuka tells the user that is not a finding and never changes the exit code.
 #[derive(Debug)]
 pub struct Note {
-    pub at: Option<Location>,
+    pub at: Location,
     pub message: String,
 }
 
@@ -69,13 +69,8 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { checkers: None, rules: rule_names().collect(), exclude_paths: Vec::new() }
+        Options { checkers: None, rules: RULES.iter().map(|rule| rule.name).collect(), exclude_paths: Vec::new() }
     }
-}
-
-/// The names of all rules, in the order they run.
-pub fn rule_names() -> impl Iterator<Item = &'static str> {
-    RULES.iter().map(|rule| rule.name)
 }
 
 pub fn check(root: &Path, options: &Options) -> Result<Outcome, Error> {
