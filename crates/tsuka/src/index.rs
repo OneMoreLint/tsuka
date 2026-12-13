@@ -81,4 +81,12 @@ impl<'a> Index<'a> {
     pub fn name_compared(&self, name: &str) -> bool {
         self.name_compares.contains(name)
     }
+
+    /// Walks `start` and its project `extends` chain up to 32 classes deep.
+    pub fn ancestors(&self, start: &SymbolKey) -> impl Iterator<Item = &'a Class> + use<'_, 'a> {
+        std::iter::successors(self.classes.get(start).copied(), |class| {
+            class.extends.as_ref().and_then(|base| self.classes.get(base).copied())
+        })
+        .take(32)
+    }
 }

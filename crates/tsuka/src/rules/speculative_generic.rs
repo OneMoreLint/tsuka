@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use tsuka_semantic::facts::{Instantiation, Location, SymbolKey};
 
-use super::list_locations;
+use super::{list_locations, snippet};
 use crate::Finding;
 use crate::index::Index;
 
@@ -52,7 +52,7 @@ pub fn check(index: &Index) -> Vec<Finding> {
 
 fn report(key: &SymbolKey, at: &Location, param: &str, argument: &str, uses: &[&Instantiation]) -> Finding {
     let name = &key.name;
-    let shown = short_type(argument);
+    let shown = snippet(argument, 60);
     Finding {
         rule: RULE,
         at: at.clone(),
@@ -69,14 +69,5 @@ fn report(key: &SymbolKey, at: &Location, param: &str, argument: &str, uses: &[&
         legit_if: format!(
             "code outside the project uses `{name}` with other types; then export it from an entry point"
         ),
-    }
-}
-
-fn short_type(text: &str) -> String {
-    const LONGEST: usize = 60;
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    match line.char_indices().nth(LONGEST) {
-        Some((end, _)) => format!("{}…", &line[..end]),
-        None => line,
     }
 }

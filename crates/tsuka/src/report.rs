@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::Path;
 
@@ -31,12 +31,10 @@ pub fn pretty(root: &Path, findings: &[Finding], color: bool) -> String {
     }
     let style = Palette::new(color);
     let mut sources: BTreeMap<&str, Option<String>> = BTreeMap::new();
-    let mut files: BTreeSet<&str> = BTreeSet::new();
     let mut out = String::new();
 
     for finding in findings {
         let at = &finding.at;
-        files.insert(&at.file);
         let gutter = at.line.to_string().len().max(2);
         let pad = " ".repeat(gutter);
 
@@ -112,12 +110,12 @@ pub fn pretty(root: &Path, findings: &[Finding], color: bool) -> String {
     }
 
     let finding_word = if findings.len() == 1 { "finding" } else { "findings" };
-    let file_word = if files.len() == 1 { "file" } else { "files" };
+    let file_word = if sources.len() == 1 { "file" } else { "files" };
     writeln!(
         out,
         "{red}{} {finding_word}{reset}{bold} in {} {file_word}{reset}",
         findings.len(),
-        files.len(),
+        sources.len(),
         red = style.bold_red,
         bold = style.bold,
         reset = style.reset,

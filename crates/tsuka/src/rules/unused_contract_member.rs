@@ -14,15 +14,18 @@ pub fn check(index: &Index) -> Vec<Finding> {
     let mut findings = Vec::new();
     for interface in index.interfaces.values() {
         let key = &interface.key;
-        let classes: Vec<&Class> =
-            index.classes.values().copied().filter(|class| class.implements.contains(key)).collect();
-        if classes.is_empty()
-            || interface.callable
+        if interface.callable
             || index.is_public(key)
             || index.read_whole(key)
             || index.refs_of(key).iter().any(|reference| reference.kind == RefKind::Keys)
-            // The whole interface goes; its members need no finding of their own.
-            || single_impl_abstraction::sole_implementation(index, key).is_some()
+        {
+            continue;
+        }
+        let classes: Vec<&Class> =
+            index.classes.values().copied().filter(|class| class.implements.contains(key)).collect();
+        // The whole interface goes; its members need no finding of their own.
+        if classes.is_empty()
+            || (classes.len() == 1 && single_impl_abstraction::sole_implementation(index, key).is_some())
         {
             continue;
         }

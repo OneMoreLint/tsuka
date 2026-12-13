@@ -48,8 +48,9 @@ fn distinguished(index: &Index, class: &Class) -> bool {
     index.read_whole(&class.key)
         || index.name_compared(&class.key.name)
         || class.error_names.iter().any(|name| index.name_compared(name))
-        || has_read_error_fields(index, class)
-        || base_has_read_error_fields(index, class)
+        // A subclass of a project error that carries read fields (e.g. `code`, `statusCode`) specializes those
+        // fields via `super(...)`, so callers distinguish it through the base error's fields.
+        || index.ancestors(&class.key).any(|ancestor| has_read_error_fields(index, ancestor))
 }
 
 fn has_read_error_fields(index: &Index, class: &Class) -> bool {
@@ -58,23 +59,4 @@ fn has_read_error_fields(index: &Index, class: &Class) -> bool {
             || index.read_structurally(&member.key.name)
             || index.refs_of(&member.key).iter().any(|reference| reference.kind != RefKind::Write)
     })
-}
-
-/// A subclass of a project error that itself carries read fields (e.g. `code`, `statusCode`) specializes those
-/// fields via `super(...)`, so callers distinguish it through the base error's fields.
-fn base_has_read_error_fields(index: &Index, class: &Class) -> bool {
-    let mut current = class.extends.as_ref();
-    for _ in 0..16 {
-        let Some(base_key) = current else {
-            return false;
-        };
-        let Some(base) = index.classes.get(base_key) else {
-            return false;
-        };
-        if has_read_error_fields(index, base) {
-            return true;
-        }
-        current = base.extends.as_ref();
-    }
-    false
 }

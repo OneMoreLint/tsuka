@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 use tsuka_semantic::facts::{Function, Location, Param, RefKind, Returns};
 
 use super::invariant_argument::{self, label};
@@ -21,16 +19,26 @@ pub fn check(index: &Index) -> Vec<Finding> {
         // A function passed around as a value may be called with anything; test-only calls do not establish a
         // production contract.
         let calls = index.calls_of(&function.key);
-        if calls.is_empty() || !calls.iter().any(|call| !index.in_test(&call.at)) || index.used_as_value(&function.key)
-        {
+        if !calls.iter().any(|call| !index.in_test(&call.at)) || index.used_as_value(&function.key) {
             continue;
         }
-        let invariant: BTreeSet<usize> =
-            invariant_argument::findings(index, function).into_iter().map(|(position, _)| position).collect();
-        for (position, param) in function.params.iter().enumerate().take_while(|(_, param)| !param.rest) {
-            let never_nullish =
-                calls.iter().all(|call| call.maybe_nullish.get(position).is_some_and(|&maybe_nullish| !maybe_nullish));
-            if param.nullable && param.default.is_none() && !invariant.contains(&position) && never_nullish {
+        let candidates: Vec<(usize, &Param)> = function
+            .params
+            .iter()
+            .enumerate()
+            .take_while(|(_, param)| !param.rest)
+            .filter(|&(position, param)| {
+                param.nullable
+                    && param.default.is_none()
+                    && calls.iter().all(|call| call.maybe_nullish.get(position).is_some_and(|&nullish| !nullish))
+            })
+            .collect();
+        if candidates.is_empty() {
+            continue;
+        }
+        let invariant = invariant_argument::invariant_positions(index, function);
+        for (position, param) in candidates {
+            if !invariant.contains(&position) {
                 let sites = calls.iter().map(|call| &call.at).collect();
                 findings.push(param_finding(index, function, param, position, sites));
             }
@@ -84,7 +92,10 @@ fn return_finding(function: &Function, returns: &Returns) -> Finding {
     Finding {
         rule: RULE,
         at: returns.at.clone(),
-        message: format!("`{name}` declares `{}`, but never returns `null` or `undefined`", snippet(&returns.declared)),
+        message: format!(
+            "`{name}` declares `{}`, but never returns `null` or `undefined`",
+            snippet(&returns.declared, 40)
+        ),
         evidence: vec![
             "every `return` gives a value whose type rules out `null` and `undefined`, and the end of the body is \
              unreachable"

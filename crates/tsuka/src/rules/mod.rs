@@ -37,11 +37,10 @@ pub const RULES: &[(&str, Check)] = &[
     (write_only_state::RULE, write_only_state::check),
 ];
 
-/// Source text on one line, cut to a length that fits in a message.
-fn snippet(text: &str) -> String {
-    const LONGEST: usize = 40;
+/// Source text on one line, cut to `max_len` characters so it fits in a message.
+fn snippet(text: &str, max_len: usize) -> String {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    match line.char_indices().nth(LONGEST) {
+    match line.char_indices().nth(max_len) {
         Some((end, _)) => format!("{}…", &line[..end]),
         None => line,
     }
