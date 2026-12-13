@@ -1,0 +1,51 @@
+# AGENTS.md
+
+Agent instructions for `tsuka`. See `README.md` for project overview, rule catalog, and crate layout.
+
+## Design Bar
+
+- **Whole-program only.** Only add or extend checks that require cross-file types or a closed world; per-file syntax/style and unused-file checks are out of scope.
+- **Precision over recall.** Treat every false positive on idiomatic TypeScript as a bug. Prefer silencing noisy patterns over shipping weak rules.
+- **Actionable diagnostics.** Every finding must carry concrete `= evidence:`, a specific `= fix:`, and a `= legit if:` escape hatch.
+
+## Repo Invariants
+
+- **Strict crate boundary:** never import `tsrs_*` in `crates/tsuka`; all `tsrs` usage stays inside `crates/tsuka_semantic`.
+- **Determinism:** `clippy.toml` denies `HashMap`/`HashSet` — always use `BTreeMap`/`BTreeSet`. Output must stay byte-identical across 1 or N threads.
+- **Pinned `tsrs`:** every `tsrs_*` crate is exact-pinned in root `Cargo.toml` — upgrade them together.
+- **Keep release symbols:** do not add `strip = true` to `[profile.release]` (readable backtraces matter while `tsrs` is on RC releases).
+- **Local-only notes:** `docs/design.md` (if present) is excluded via `.git/info/exclude` — never force-add or commit it.
+
+## Verification & Fixtures
+
+Before finishing any code change, run:
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+```
+
+- Every false-positive fix or new rule guard **must** add a regression variant (`variants/<case>.edit` and `variants/<case>.expected`) under `tests/fixtures/<rule>/`.
+- Use `TSUKA_BLESS=1 cargo test` only after intentional diagnostic text changes, and inspect the snapshot diff before committing.
+
+## Changelog (`CHANGELOG.md`)
+
+- Follow [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) and Semantic Versioning.
+- Add every **user-visible** change (rule behavior, false-positive fixes, CLI/output/packaging changes) under `## [Unreleased]` (`Added`, `Changed`, `Fixed`, `Removed`). Write what changed for someone running `tsuka`, not internal refactors or PR titles.
+- **Never** manually cut a `## [X.Y.Z] - YYYY-MM-DD` section, edit the compare links at the bottom, or hand-bump versions in `Cargo.toml`, `Cargo.lock`, or `npm/tsuka/package.json` — the release workflow owns all four atomically.
+
+## Releases
+
+Releases run **only** via `workflow_dispatch` on `.github/workflows/release.yml` — never create or push `v*` tags manually (tag pushes do nothing, and an existing tag blocks the workflow).
+
+When asked to cut a release:
+
+1. Verify `## [Unreleased]` in `CHANGELOG.md` is non-empty and accurate, and that `main` is pushed and green.
+2. Dispatch without a leading `v`:
+   ```bash
+   gh workflow run release.yml --repo OneMoreLint/tsuka --ref main -f version=X.Y.Z
+   ```
+   Prereleases (`X.Y.Z-rc.1`) automatically publish as GitHub prereleases and under the npm `next` dist-tag.
+3. Wait for the run to finish without pushing to `main` (the workflow aborts if `HEAD` moves mid-build). It cuts `CHANGELOG.md`, stamps manifests, runs tests, builds all 5 targets, then commits/tags `main`, creates the GitHub Release from `CHANGELOG.md`, and publishes all 6 `@onemorelint/tsuka*` packages to npm via OIDC Trusted Publishing (no `NPM_TOKEN`).
+4. Fast-forward local `main` (`git pull --ff-only origin main`) to pick up the release commit.
