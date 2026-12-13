@@ -3,7 +3,7 @@ use tsrs_checker::Type;
 use tsrs_core::P;
 
 use super::refs::COLLECTIONS;
-use super::{Extractor, key_of_declaration, location, string_literal};
+use super::{Extractor, declared_in_libs, key_of_declaration, location, string_literal};
 use crate::facts::{Class, Interface, Member, MemberKind, SharedObject, SymbolKey, Variable};
 
 impl Extractor<'_> {
@@ -102,13 +102,12 @@ impl Extractor<'_> {
         };
         let mut keys = Vec::new();
         for &named in clause.as_heritage_clause().types().nodes() {
-            let Some(name) = (match named.kind() {
+            let name = match named.kind() {
                 Kind::TypeReference => Some(named.as_type_reference_node().type_name),
                 _ => named.expression(),
-            }) else {
-                continue;
             };
-            let declared = self.resolve(name).and_then(|symbol| symbol.declarations().first().copied());
+            let declared =
+                name.and_then(|name| self.resolve(name)).and_then(|symbol| symbol.declarations().first().copied());
             keys.extend(declared.and_then(|declared| key_of_declaration(self.root, declared)));
         }
         keys
@@ -145,11 +144,7 @@ impl Extractor<'_> {
             let Some(symbol) = base.symbol() else {
                 continue;
             };
-            let from_lib = !symbol.declarations().is_empty()
-                && symbol.declarations().iter().all(|&declaration| {
-                    ast::get_source_file_of_node(declaration).is_some_and(|file| file.is_declaration_file())
-                });
-            if symbol.name() == "Error" && from_lib {
+            if symbol.name() == "Error" && declared_in_libs(symbol) {
                 return true;
             }
             let declared = self.checker.get_declared_type_of_symbol_exported(symbol);
@@ -193,13 +188,7 @@ impl Extractor<'_> {
                     .filter_map(|&property| key_of_declaration(self.root, property))
                     .collect(),
                 Kind::ArrayLiteralExpression => Vec::new(),
-                Kind::NewExpression
-                    if value.expression().map(ast::skip_parentheses).is_some_and(|class| {
-                        class.kind() == Kind::Identifier && COLLECTIONS.contains(&class.text())
-                    }) =>
-                {
-                    Vec::new()
-                }
+                Kind::NewExpression if constructs_collection(value) => Vec::new(),
                 _ => continue,
             };
             self.facts.shared_objects.push(SharedObject { key, at, properties });
@@ -207,22 +196,32 @@ impl Extractor<'_> {
     }
 }
 
+/// `new Map()` and the like.
+fn constructs_collection(new: P<Node>) -> bool {
+    new.expression()
+        .map(ast::skip_parentheses)
+        .is_some_and(|class| class.kind() == Kind::Identifier && COLLECTIONS.contains(&class.text()))
+}
+
 /// If `method` is a single `return this.field;` statement, returns `field`.
 fn returns_field(method: P<Node>) -> Option<String> {
     let [statement] = method.body()?.statements() else {
         return None;
     };
-    (statement.kind() == Kind::ReturnStatement)
-        .then(|| statement.expression().map(ast::skip_parentheses).and_then(this_member))
-        .flatten()
+    if statement.kind() != Kind::ReturnStatement {
+        return None;
+    }
+    this_member(ast::skip_parentheses(statement.expression()?))
 }
 
 /// The name of the member that `this.name` reads.
 fn this_member(node: P<Node>) -> Option<String> {
-    (node.kind() == Kind::PropertyAccessExpression
-        && node.expression().is_some_and(|object| object.kind() == Kind::ThisKeyword))
-    .then(|| node.name().map(|name| name.text().to_string()))
-    .flatten()
+    let on_this = node.kind() == Kind::PropertyAccessExpression
+        && node.expression().is_some_and(|object| object.kind() == Kind::ThisKeyword);
+    if !on_this {
+        return None;
+    }
+    node.name().map(|name| name.text().to_string())
 }
 
 /// String literals that a class assigns to `name`, in a property initializer or in its constructor.
@@ -238,29 +237,24 @@ fn assigned_names(class: P<Node>) -> Vec<String> {
                 names.extend(member.initializer().and_then(string_literal));
             }
             Kind::Constructor => {
-                let Some(body) = member.body() else {
-                    continue;
-                };
-                for &statement in body.statements() {
-                    if statement.kind() != Kind::ExpressionStatement {
-                        continue;
-                    }
-                    let Some(assignment) = statement.expression() else {
-                        continue;
-                    };
-                    if assignment.kind() != Kind::BinaryExpression {
-                        continue;
-                    }
-                    let data = assignment.as_binary_expression();
-                    let target = data.left;
-                    if data.operator_token.kind() == Kind::EqualsToken && this_member(target).as_deref() == Some("name")
-                    {
-                        names.extend(string_literal(data.right.get()));
-                    }
-                }
+                let statements = member.body().map_or(&[][..], |body| body.statements());
+                names.extend(statements.iter().filter_map(|&statement| assigned_name(statement)));
             }
             _ => {}
         }
     }
     names
+}
+
+/// The string literal in a `this.name = "..."` statement.
+fn assigned_name(statement: P<Node>) -> Option<String> {
+    if statement.kind() != Kind::ExpressionStatement {
+        return None;
+    }
+    let assignment = statement.expression().filter(|assignment| assignment.kind() == Kind::BinaryExpression)?;
+    let data = assignment.as_binary_expression();
+    if data.operator_token.kind() != Kind::EqualsToken || this_member(data.left).as_deref() != Some("name") {
+        return None;
+    }
+    string_literal(data.right.get())
 }

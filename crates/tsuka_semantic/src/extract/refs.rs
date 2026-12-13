@@ -3,7 +3,7 @@ use tsrs_checker::Type;
 use tsrs_checker::types::{ContextFlags, ObjectFlags, TypeFlags};
 use tsrs_core::P;
 
-use super::{Extractor, key_of_declaration, location, resolve_alias, string_literal};
+use super::{Extractor, in_declaration_file, key_of_declaration, location, resolve_alias, string_literal};
 use crate::facts::{Import, Ref, RefKind, SymbolKey};
 
 /// Methods of the lib collections that change the collection they are called on.
@@ -57,18 +57,8 @@ impl Extractor<'_> {
             kinds = &[RefKind::Type];
         }
         let symbol = raw_symbol.map(|symbol| resolve_alias(self.checker, symbol));
-
-        // A project interface or type literal may describe a class's instances; a lib one describes lib objects.
-        if member
-            && (kinds.contains(&RefKind::Read) || kinds.contains(&RefKind::Call))
-            && symbol.is_none_or(|symbol| {
-                symbol.declarations().is_empty()
-                    || symbol.declarations().iter().any(|&declaration| {
-                        matches!(declaration.kind(), Kind::PropertySignature | Kind::MethodSignature)
-                            && ast::get_source_file_of_node(declaration).is_some_and(|file| !file.is_declaration_file())
-                    })
-            })
-        {
+        let member_read = member && kinds.iter().any(|kind| matches!(kind, RefKind::Read | RefKind::Call));
+        if member_read && symbol.is_none_or(structural) {
             self.facts.structural_reads.push(identifier.text().to_string());
         }
         let Some(symbol) = symbol else {
@@ -81,18 +71,13 @@ impl Extractor<'_> {
         if matches!(kinds, [RefKind::Type | RefKind::Keys | RefKind::Implements | RefKind::Extends]) {
             self.type_instantiation(identifier, symbol);
         }
-        let mut meta = if member && kinds.contains(&RefKind::Write) {
+        let meta = if member && kinds.contains(&RefKind::Write) {
             parent.expression().map(|object| self.member_write_meta(identifier, object)).unwrap_or_default()
         } else {
-            let from_class = if member && (kinds.contains(&RefKind::Read) || kinds.contains(&RefKind::Call)) {
-                self.class_around(identifier)
-            } else {
-                None
-            };
+            let from_class = if member_read { self.class_around(identifier) } else { None };
             RefMeta { from_class, ..RefMeta::default() }
         };
-        meta.import = import;
-        self.push_refs(keys, kinds, identifier, meta);
+        self.push_refs(keys, kinds, identifier, RefMeta { import, ..meta });
     }
 
     /// Whether the reference reaches its target through a static `import` in this file, and whether that import is
@@ -106,20 +91,20 @@ impl Extractor<'_> {
             if object.kind() != Kind::Identifier {
                 return Import::None;
             }
-            let Some(ns_symbol) = self.checker.get_symbol_at_location_exported(object) else {
+            let Some(namespace) = self.checker.get_symbol_at_location_exported(object) else {
                 return Import::None;
             };
-            ns_symbol.declarations().first().copied().filter(|decl| decl.kind() == Kind::NamespaceImport)
+            namespace.declarations().first().copied().filter(|declaration| declaration.kind() == Kind::NamespaceImport)
         } else {
-            raw_symbol.and_then(|symbol| symbol.declarations().first().copied()).filter(|decl| {
+            raw_symbol.and_then(|symbol| symbol.declarations().first().copied()).filter(|declaration| {
                 matches!(
-                    decl.kind(),
+                    declaration.kind(),
                     Kind::ImportSpecifier | Kind::NamespaceImport | Kind::ImportClause | Kind::ImportEqualsDeclaration
                 )
             })
         };
         match binding {
-            Some(decl) if ast::is_type_only_import_declaration(decl) => Import::Type,
+            Some(declaration) if ast::is_type_only_import_declaration(declaration) => Import::Type,
             Some(_) => Import::Value,
             None => Import::None,
         }
@@ -160,14 +145,11 @@ impl Extractor<'_> {
     /// a project generic.
     fn type_instantiation(&mut self, identifier: P<Node>, symbol: P<Symbol>) {
         let mut named = identifier;
-        while let Some(parent) = named.parent() {
-            let qualified = (parent.kind() == Kind::QualifiedName && parent.as_qualified_name().right == named)
-                || (parent.kind() == Kind::PropertyAccessExpression && parent.name() == Some(named));
-            if qualified {
-                named = parent;
-            } else {
-                break;
-            }
+        while let Some(parent) = named.parent()
+            && ((parent.kind() == Kind::QualifiedName && parent.as_qualified_name().right == named)
+                || (parent.kind() == Kind::PropertyAccessExpression && parent.name() == Some(named)))
+        {
+            named = parent;
         }
         let Some(reference) = named.parent().filter(|parent| match parent.kind() {
             Kind::TypeReference => parent.as_type_reference_node().type_name == named,
@@ -194,36 +176,8 @@ impl Extractor<'_> {
     /// `x == null`, `x === undefined`, `typeof x === "undefined"`, `x ?? y`, `x?.y`, `x?.[y]` or `x?.()` on a
     /// parameter.
     pub(super) fn null_check(&mut self, node: P<Node>) {
-        let checked = match node.kind() {
-            Kind::BinaryExpression => {
-                let data = node.as_binary_expression();
-                let (left, right) = (data.left, data.right.get());
-                match data.operator_token.kind() {
-                    Kind::QuestionQuestionToken => Some(left),
-                    Kind::EqualsEqualsToken
-                    | Kind::EqualsEqualsEqualsToken
-                    | Kind::ExclamationEqualsToken
-                    | Kind::ExclamationEqualsEqualsToken => {
-                        if is_nullish(right) {
-                            Some(left)
-                        } else if is_nullish(left) {
-                            Some(right)
-                        } else {
-                            [(left, right), (right, left)].into_iter().find_map(|(typeof_side, other)| {
-                                let typeof_side = ast::skip_parentheses(typeof_side);
-                                (typeof_side.kind() == Kind::TypeOfExpression
-                                    && string_literal(other).as_deref() == Some("undefined"))
-                                .then(|| typeof_side.expression())
-                                .flatten()
-                            })
-                        }
-                    }
-                    _ => None,
-                }
-            }
-            _ => node.question_dot_token().and(node.expression()),
-        };
-        let Some(checked) = checked.map(ast::skip_parentheses).filter(|checked| checked.kind() == Kind::Identifier)
+        let Some(checked) =
+            null_checked(node).map(ast::skip_parentheses).filter(|checked| checked.kind() == Kind::Identifier)
         else {
             return;
         };
@@ -235,17 +189,7 @@ impl Extractor<'_> {
         if declaration.kind() == Kind::Parameter
             && let Some(to) = key_of_declaration(self.root, declaration)
         {
-            let at = location(self.root, node);
-            self.facts.refs.push(Ref {
-                to,
-                kind: RefKind::NullCheck,
-                import: Import::None,
-                at,
-                from_class: None,
-                receiver: None,
-                fresh: false,
-                mapped_receiver: false,
-            });
+            self.push_refs(vec![to], &[RefKind::NullCheck], node, RefMeta::default());
         }
     }
 
@@ -274,23 +218,23 @@ impl Extractor<'_> {
             Kind::PropertyAccessExpression => object.name()?,
             _ => return None,
         };
-        self.resolve(target)?.declarations().first().and_then(|&decl| key_of_declaration(self.root, decl))
+        self.resolve(target)?.declarations().first().and_then(|&declaration| key_of_declaration(self.root, declaration))
     }
 
     /// Whether `object`'s non-nullable type is a mapped type (or a union of mapped types). Properties of mapped
     /// types inherit declarations from their source object or class without referring to an instance of it.
     fn is_mapped_receiver(&mut self, object: P<Node>) -> bool {
-        let is_mapped = |ty: P<tsrs_checker::Type>| {
-            ty.flags().intersects(TypeFlags::Object)
-                && ty.object_flags().intersects(ObjectFlags::Mapped | ObjectFlags::ReverseMapped)
+        let is_mapped = |t: P<Type>| {
+            t.flags().intersects(TypeFlags::Object)
+                && t.object_flags().intersects(ObjectFlags::Mapped | ObjectFlags::ReverseMapped)
         };
-        let raw = self.checker.get_type_at_location(object);
-        let ty = self.checker.get_non_nullable_type(raw);
-        if is_mapped(ty) {
+        let t = self.checker.get_type_at_location(object);
+        let t = self.checker.get_non_nullable_type(t);
+        if is_mapped(t) {
             return true;
         }
-        if ty.flags().intersects(TypeFlags::Union) {
-            let constituents = ty.types();
+        if t.flags().intersects(TypeFlags::Union) {
+            let constituents = t.types();
             return !constituents.is_empty() && constituents.iter().all(|&member| is_mapped(member));
         }
         false
@@ -380,19 +324,22 @@ impl Extractor<'_> {
         if callee.kind() != Kind::PropertyAccessExpression {
             return;
         }
-        let Some(callee_name) = callee.name().filter(|name| MUTATORS.contains(&name.text())) else {
+        let Some(method) = callee.name().filter(|name| MUTATORS.contains(&name.text())) else {
             return;
         };
-        let collection_method = self.checker.get_symbol_at_location_exported(callee_name).is_some_and(|symbol| {
+        let collection_method = self.checker.get_symbol_at_location_exported(method).is_some_and(|symbol| {
             symbol.declarations().iter().any(|&declaration| {
                 declaration.parent().is_some_and(|owner| {
                     owner.kind() == Kind::InterfaceDeclaration
                         && owner.name().is_some_and(|name| COLLECTIONS.contains(&name.text()))
-                        && ast::get_source_file_of_node(owner).is_some_and(|file| file.is_declaration_file())
+                        && in_declaration_file(owner)
                 })
             })
         });
-        let Some(receiver) = callee.expression().map(ast::skip_parentheses).filter(|_| collection_method) else {
+        if !collection_method {
+            return;
+        }
+        let Some(receiver) = callee.expression().map(ast::skip_parentheses) else {
             return;
         };
         let access = match receiver.kind() {
@@ -410,10 +357,10 @@ impl Extractor<'_> {
             }
             _ => return,
         };
-        let (Some(name), Some(object)) = (access.name(), access.expression()) else {
+        let (Some(holder), Some(object)) = (access.name(), access.expression()) else {
             return;
         };
-        let Some(symbol) = self.resolve(name) else {
+        let Some(symbol) = self.resolve(holder) else {
             return;
         };
         let keys = self.keys(symbol);
@@ -421,7 +368,7 @@ impl Extractor<'_> {
             return;
         }
         let meta = self.member_write_meta(access, object);
-        self.push_refs(keys, &[RefKind::Mutate], name, meta);
+        self.push_refs(keys, &[RefKind::Mutate], holder, meta);
     }
 
     pub(super) fn destructured(&mut self, element: P<Node>) {
@@ -521,18 +468,15 @@ impl Extractor<'_> {
     /// Code outside the project may read all of a value of type `t`, and of the values it holds: the members of a
     /// union and the elements of an array, a tuple, a collection or a promise.
     fn handed_out(&mut self, t: P<Type>, depth: u32) {
-        if depth > 4 {
+        const DEEPEST: u32 = 4;
+        if depth > DEEPEST {
             return;
         }
         let parts = if t.flags().intersects(TypeFlags::UnionOrIntersection) {
             t.types()
         } else {
             self.whole_read_type(t);
-            if t.flags().contains(TypeFlags::Object) && t.object_flags().intersects(ObjectFlags::Reference) {
-                self.checker.get_type_arguments_exported(t)
-            } else {
-                &[]
-            }
+            self.reference_arguments(t)
         };
         for &part in parts {
             self.handed_out(part, depth + 1);
@@ -540,13 +484,13 @@ impl Extractor<'_> {
     }
 
     pub(super) fn whole_read(&mut self, expression: P<Node>) {
-        let read = self.checker.get_type_at_location(expression);
-        let read = self.checker.get_non_nullable_type(read);
-        self.whole_read_type(read);
+        let t = self.checker.get_type_at_location(expression);
+        let t = self.checker.get_non_nullable_type(t);
+        self.whole_read_type(t);
     }
 
-    fn whole_read_type(&mut self, read: P<Type>) {
-        let declared = read
+    fn whole_read_type(&mut self, t: P<Type>) {
+        let declared = t
             .symbol()
             .filter(|symbol| symbol.flags().intersects(SymbolFlags::Class | SymbolFlags::Interface))
             .and_then(|symbol| symbol.declarations().first().copied())
@@ -555,40 +499,87 @@ impl Extractor<'_> {
     }
 
     pub(super) fn name_compare(&mut self, node: P<Node>) {
-        let is_name = |node: P<Node>| {
-            let node = ast::skip_parentheses(node);
-            node.kind() == Kind::PropertyAccessExpression && node.name().is_some_and(|name| name.text() == "name")
-        };
-        let compared = if node.kind() == Kind::CaseClause {
-            let switch = node.parent().and_then(|block| block.parent());
-            switch
-                .and_then(|switch| switch.expression())
-                .filter(|&value| is_name(value))
-                .and_then(|_| node.expression())
-                .and_then(string_literal)
-        } else {
-            let data = node.as_binary_expression();
-            if !matches!(
-                data.operator_token.kind(),
-                Kind::EqualsEqualsEqualsToken
-                    | Kind::EqualsEqualsToken
-                    | Kind::ExclamationEqualsEqualsToken
-                    | Kind::ExclamationEqualsToken
-            ) {
-                return;
-            }
-            if is_name(data.left) {
-                string_literal(data.right.get())
-            } else if is_name(data.right.get()) {
-                string_literal(data.left)
-            } else {
-                None
-            }
-        };
-        if let Some(compared) = compared {
-            self.facts.name_compares.push(compared);
-        }
+        self.facts.name_compares.extend(compared_name(node));
     }
+}
+
+/// A project interface or type literal may describe a class's instances, so a member read through one, or through
+/// no declaration at all, may read a class member without naming it. A lib declaration describes lib objects.
+fn structural(symbol: P<Symbol>) -> bool {
+    symbol.declarations().is_empty()
+        || symbol.declarations().iter().any(|&declaration| {
+            matches!(declaration.kind(), Kind::PropertySignature | Kind::MethodSignature)
+                && !in_declaration_file(declaration)
+        })
+}
+
+/// The operand that `node` checks for `null` or `undefined`.
+fn null_checked(node: P<Node>) -> Option<P<Node>> {
+    if node.kind() != Kind::BinaryExpression {
+        return node.question_dot_token().and(node.expression());
+    }
+    let data = node.as_binary_expression();
+    let (left, right) = (data.left, data.right.get());
+    match data.operator_token.kind() {
+        Kind::QuestionQuestionToken => Some(left),
+        operator if is_equality(operator) => {
+            if is_nullish(right) {
+                Some(left)
+            } else if is_nullish(left) {
+                Some(right)
+            } else {
+                typeof_undefined(left, right).or_else(|| typeof_undefined(right, left))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `x` in `typeof x === "undefined"`.
+fn typeof_undefined(typeof_side: P<Node>, other: P<Node>) -> Option<P<Node>> {
+    let typeof_side = ast::skip_parentheses(typeof_side);
+    if typeof_side.kind() != Kind::TypeOfExpression || string_literal(other).as_deref() != Some("undefined") {
+        return None;
+    }
+    typeof_side.expression()
+}
+
+/// The string literal that `node` compares some value's `name` with: `error.name === "NotFound"`, or a `case` of
+/// a `switch (error.name)`.
+fn compared_name(node: P<Node>) -> Option<String> {
+    let reads_name = |node: P<Node>| {
+        let node = ast::skip_parentheses(node);
+        node.kind() == Kind::PropertyAccessExpression && node.name().is_some_and(|name| name.text() == "name")
+    };
+    if node.kind() == Kind::CaseClause {
+        let switch = node.parent()?.parent()?;
+        if !switch.expression().is_some_and(reads_name) {
+            return None;
+        }
+        return node.expression().and_then(string_literal);
+    }
+    let data = node.as_binary_expression();
+    if !is_equality(data.operator_token.kind()) {
+        return None;
+    }
+    let (left, right) = (data.left, data.right.get());
+    if reads_name(left) {
+        string_literal(right)
+    } else if reads_name(right) {
+        string_literal(left)
+    } else {
+        None
+    }
+}
+
+fn is_equality(operator: Kind) -> bool {
+    matches!(
+        operator,
+        Kind::EqualsEqualsToken
+            | Kind::EqualsEqualsEqualsToken
+            | Kind::ExclamationEqualsToken
+            | Kind::ExclamationEqualsEqualsToken
+    )
 }
 
 fn is_nullish(node: P<Node>) -> bool {

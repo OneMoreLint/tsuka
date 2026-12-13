@@ -19,7 +19,7 @@ pub fn check(index: &Index) -> Vec<Finding> {
         // A function passed around as a value may be called with anything; test-only calls do not establish a
         // production contract.
         let calls = index.calls_of(&function.key);
-        if !calls.iter().any(|call| !index.in_test(&call.at)) || index.used_as_value(&function.key) {
+        if calls.iter().all(|call| index.in_test(&call.at)) || index.used_as_value(&function.key) {
             continue;
         }
         let candidates: Vec<(usize, &Param)> = function
@@ -30,7 +30,7 @@ pub fn check(index: &Index) -> Vec<Finding> {
             .filter(|&(position, param)| {
                 param.nullable
                     && param.default.is_none()
-                    && calls.iter().all(|call| call.maybe_nullish.get(position).is_some_and(|&nullish| !nullish))
+                    && calls.iter().all(|call| call.args.get(position).is_some_and(|arg| !arg.maybe_nullish))
             })
             .collect();
         if candidates.is_empty() {
@@ -74,7 +74,7 @@ fn param_finding(index: &Index, function: &Function, param: &Param, position: us
         format!("`{name}` is not passed around as a value and is not reachable from an entry point"),
     ];
     if !checks.is_empty() {
-        evidence.push(format!("these checks of {label} are then dead: {}", list_locations(checks.into_iter())));
+        evidence.push(format!("these checks of {label} are then dead: {}", list_locations(checks)));
         fix.push_str(", and remove the checks");
     }
     Finding {

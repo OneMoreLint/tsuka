@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use tsuka_semantic::facts::{Call, Class, Function, Interface, Location, ProgramFacts, Ref, RefKind, SymbolKey};
+use tsuka_semantic::facts::{
+    Call, Class, FileFacts, Function, Interface, Location, ProgramFacts, Ref, RefKind, SymbolKey,
+};
 
 pub struct Index<'a> {
     pub facts: &'a ProgramFacts,
@@ -47,6 +49,11 @@ impl<'a> Index<'a> {
             index.name_compares.extend(file.name_compares.iter().map(String::as_str));
         }
         index
+    }
+
+    /// Files that are not tests, support code or generated code.
+    pub fn production_files(&self) -> impl Iterator<Item = &'a FileFacts> + use<'a> {
+        self.facts.files.iter().filter(|file| !file.test && !file.support && !file.generated)
     }
 
     pub fn calls_of(&self, key: &SymbolKey) -> &[&'a Call] {

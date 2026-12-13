@@ -1,7 +1,7 @@
 use tsrs_ast::{self as ast, Kind, Node, Symbol};
 use tsrs_core::P;
 
-use super::{Extractor, location, string_literal};
+use super::{Extractor, declared_in_libs, location, string_literal};
 use crate::facts::ClockRead;
 
 const WIDE_MARGIN_MS: f64 = 10_000.0;
@@ -9,7 +9,10 @@ const WIDE_MARGIN_MS: f64 = 10_000.0;
 impl Extractor<'_> {
     /// In a test file: a call that reads the clock or waits, a call of `useFakeTimers`, or a test case.
     pub(super) fn test_call(&mut self, call: P<Node>) {
-        let Some(callee) = call.expression().map(ast::skip_parentheses).filter(|_| self.facts.test) else {
+        if !self.facts.test {
+            return;
+        }
+        let Some(callee) = call.expression().map(ast::skip_parentheses) else {
             return;
         };
         let name = if callee.kind() == Kind::PropertyAccessExpression { callee.name() } else { Some(callee) };
@@ -25,55 +28,47 @@ impl Extractor<'_> {
         if matches!(root_name(callee), Some("it" | "test")) {
             self.facts.test_cases = true;
         }
-        let Some(symbol) = self.lib_symbol(name) else {
+        let Some(symbol) = self.resolve(name).filter(|&symbol| declared_in_libs(symbol)) else {
             return;
         };
         let call_name = match symbol.name() {
-            "now" => match owner_name(symbol) {
-                Some("DateConstructor") if !benign_date_now(call) => "Date.now",
-                _ => return,
-            },
+            "now" if owner_name(symbol) == Some("DateConstructor") && !benign_date_now(call) => "Date.now",
             "hrtime" => "process.hrtime",
-            timer @ ("setTimeout" | "setInterval") => {
-                // `setTimeout(ms)` from `timers/promises` takes the delay first.
-                let promised = symbol.declarations().iter().any(|&declaration| {
-                    ast::get_source_file_of_node(declaration)
-                        .is_some_and(|file| file.file_name().contains("timers/promises"))
-                });
-                let delay = call.arguments().get(usize::from(!promised)).map(|&delay| ast::skip_parentheses(delay));
-                if delay.is_none_or(|delay| delay.kind() == Kind::NumericLiteral && delay.text() == "0") {
-                    return;
-                }
-                if timer == "setTimeout"
-                    && ((!promised && call.arguments().first().is_some_and(|&cb| is_hang_guard_callback(cb)))
-                        || (delay.and_then(const_number).is_some_and(|ms| ms >= 1_000.0) && inside_promise_race(call)))
-                {
-                    return;
-                }
-                timer
-            }
+            timer @ ("setTimeout" | "setInterval") if waits(call, timer, symbol) => timer,
             _ => return,
         };
         self.facts.clock_reads.push(ClockRead { call: call_name, at: location(self.root, call) });
     }
+}
 
-    /// The symbol `name` resolves to, if only lib or package declaration files declare it.
-    fn lib_symbol(&mut self, name: P<Node>) -> Option<P<Symbol>> {
-        self.resolve(name).filter(|symbol| {
-            !symbol.declarations().is_empty()
-                && symbol.declarations().iter().all(|&declaration| {
-                    ast::get_source_file_of_node(declaration).is_some_and(|file| file.is_declaration_file())
-                })
-        })
+/// Whether a `setTimeout` or `setInterval` call waits for real time: it has a delay other than `0`, and it is not
+/// a guard that fails a hanging test or a timeout raced against the real work.
+fn waits(call: P<Node>, timer: &str, symbol: P<Symbol>) -> bool {
+    // `setTimeout(ms)` from `timers/promises` takes the delay first.
+    let promised = symbol.declarations().iter().any(|&declaration| {
+        ast::get_source_file_of_node(declaration).is_some_and(|file| file.file_name().contains("timers/promises"))
+    });
+    let Some(delay) = call.arguments().get(usize::from(!promised)).map(|&delay| ast::skip_parentheses(delay)) else {
+        return false;
+    };
+    if delay.kind() == Kind::NumericLiteral && delay.text() == "0" {
+        return false;
     }
+    if timer != "setTimeout" {
+        return true;
+    }
+    if !promised && call.arguments().first().is_some_and(|&callback| is_hang_guard_callback(callback)) {
+        return false;
+    }
+    !(const_number(delay).is_some_and(|ms| ms >= 1_000.0) && inside_promise_race(call))
 }
 
 fn spies_on_date_now(call: P<Node>) -> bool {
-    let args = call.arguments();
-    args.len() >= 2
-        && ast::skip_parentheses(args[0]).kind() == Kind::Identifier
-        && ast::skip_parentheses(args[0]).text() == "Date"
-        && string_literal(args[1]).as_deref() == Some("now")
+    let [object, method, ..] = call.arguments() else {
+        return false;
+    };
+    let object = ast::skip_parentheses(*object);
+    object.kind() == Kind::Identifier && object.text() == "Date" && string_literal(*method).as_deref() == Some("now")
 }
 
 /// `Date.now()` used to build unique string IDs, construct a `new Date(...)` fixture, populate an object-literal
@@ -187,67 +182,43 @@ fn const_number(node: P<Node>) -> Option<f64> {
 /// A `setTimeout` callback that rejects, throws, aborts or kills a child process is a hang timeout guard, not a
 /// sleep-and-pray wait.
 fn is_hang_guard_callback(node: P<Node>) -> bool {
-    let mut found = false;
-    fn walk(node: P<Node>, found: &mut bool) {
-        if *found {
-            return;
-        }
-        match node.kind() {
-            Kind::ThrowStatement => {
-                *found = true;
-                return;
-            }
-            Kind::CallExpression => {
-                if let Some(callee) = node.expression().map(ast::skip_parentheses) {
-                    let hit = match callee.kind() {
-                        Kind::Identifier => callee.text() == "reject",
-                        Kind::PropertyAccessExpression => {
-                            callee.name().is_some_and(|name| matches!(name.text(), "abort" | "kill" | "destroy"))
-                        }
-                        _ => false,
-                    };
-                    if hit {
-                        *found = true;
-                        return;
-                    }
+    let fails = match node.kind() {
+        Kind::ThrowStatement => true,
+        Kind::CallExpression => {
+            node.expression().map(ast::skip_parentheses).is_some_and(|callee| match callee.kind() {
+                Kind::Identifier => callee.text() == "reject",
+                Kind::PropertyAccessExpression => {
+                    callee.name().is_some_and(|name| matches!(name.text(), "abort" | "kill" | "destroy"))
                 }
-            }
-            _ => {}
+                _ => false,
+            })
         }
-        node.for_each_child(&mut |child| {
-            walk(child, found);
-            *found
-        });
-    }
-    walk(node, &mut found);
-    found
+        _ => false,
+    };
+    fails || node.for_each_child(&mut |child| is_hang_guard_callback(child))
 }
 
 fn inside_promise_race(node: P<Node>) -> bool {
-    let mut cur = node.parent();
-    while let Some(parent) = cur {
-        if parent.kind() == Kind::CallExpression
-            && let Some(callee) = parent.expression().map(ast::skip_parentheses)
-            && callee.kind() == Kind::PropertyAccessExpression
-            && callee.name().is_some_and(|name| name.text() == "race")
-            && callee
-                .expression()
-                .map(ast::skip_parentheses)
-                .is_some_and(|obj| obj.kind() == Kind::Identifier && obj.text() == "Promise")
-        {
-            return true;
-        }
-        cur = parent.parent();
-    }
-    false
+    std::iter::successors(node.parent(), |node| node.parent()).any(|ancestor| {
+        ancestor.kind() == Kind::CallExpression
+            && ancestor.expression().map(ast::skip_parentheses).is_some_and(|callee| {
+                callee.kind() == Kind::PropertyAccessExpression
+                    && callee.name().is_some_and(|name| name.text() == "race")
+                    && callee
+                        .expression()
+                        .map(ast::skip_parentheses)
+                        .is_some_and(|object| object.kind() == Kind::Identifier && object.text() == "Promise")
+            })
+    })
 }
 
 /// The interface or class that declares a member.
 fn owner_name(symbol: P<Symbol>) -> Option<&'static str> {
     let owner = symbol.declarations().first()?.parent()?;
-    matches!(owner.kind(), Kind::InterfaceDeclaration | Kind::ClassDeclaration)
-        .then(|| owner.name())?
-        .map(|name| name.text())
+    if !matches!(owner.kind(), Kind::InterfaceDeclaration | Kind::ClassDeclaration) {
+        return None;
+    }
+    owner.name().map(|name| name.text())
 }
 
 /// `it` in `it(...)`, `it.only(...)` and `it.each(rows)(...)`.

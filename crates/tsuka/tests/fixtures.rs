@@ -97,12 +97,11 @@ fn changes(base: &str, variant: &str) -> String {
         *count.entry(line).or_default() += 1;
     }
     let mut changes = String::new();
-    for (sign, gone) in [('-', true), ('+', false)] {
-        for (line, &n) in count.iter().filter(|(_, n)| (**n < 0) == gone && **n != 0) {
-            for _ in 0..n.abs() {
-                changes.push_str(&format!("{sign} {line}\n"));
-            }
-        }
+    for (line, &n) in count.iter().filter(|(_, n)| **n < 0) {
+        changes += &format!("- {line}\n").repeat(n.unsigned_abs() as usize);
+    }
+    for (line, &n) in count.iter().filter(|(_, n)| **n > 0) {
+        changes += &format!("+ {line}\n").repeat(n.unsigned_abs() as usize);
     }
     changes
 }

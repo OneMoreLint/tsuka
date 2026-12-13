@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use tsuka_semantic::facts::{Function, SymbolKey, Target};
+use tsuka_semantic::facts::{Forward, Function, SymbolKey, Target};
 
 use super::list_locations;
 use crate::Finding;
@@ -28,14 +28,18 @@ pub fn check(index: &Index) -> Vec<Finding> {
 }
 
 /// A deprecated wrapper is kept for old callers on purpose.
+fn forward(function: &Function) -> Option<&Forward> {
+    function.forward.as_ref().filter(|_| !function.deprecated)
+}
+
 fn forward_target(function: &Function) -> Option<&Target> {
-    function.forward.as_ref().filter(|_| !function.deprecated).map(|forward| &forward.target)
+    forward(function).map(|forward| &forward.target)
 }
 
 /// Whether `function` can be folded into a caller's forwarding chain. Public exports and `new Class` factories
 /// passed around as values are independent boundaries and stay evaluated on their own.
 fn can_collapse(index: &Index, function: &Function) -> bool {
-    let Some(forward) = function.forward.as_ref().filter(|_| !function.deprecated) else {
+    let Some(forward) = forward(function) else {
         return false;
     };
     !index.is_public(&function.key) && !(forward.construct && index.used_as_value(&function.key))
@@ -58,26 +62,25 @@ fn report(index: &Index, head: &Function) -> Option<Finding> {
     if matches!(target, Target::Workspace(key) if chain.iter().any(|seen| seen.key == *key)) {
         return None;
     }
-    let last = chain.last().and_then(|function| function.forward.as_ref())?;
+    let last = chain.last().and_then(|function| forward(function))?;
     let target_name = match target {
         Target::Workspace(key) => key.name.as_str(),
         Target::External(text) => text.as_str(),
     };
     let call = if last.construct { format!("new {target_name}") } else { target_name.to_string() };
     let names: Vec<&str> = chain.iter().map(|function| function.key.name.as_str()).collect();
-    let head_name = names[0];
+    let head_name = head.key.name.as_str();
 
     // A `new Class(...)` factory passed around as a value cannot be replaced with `new Class`.
     if last.construct && index.used_as_value(&head.key) {
         return None;
     }
 
-    let in_chain =
-        |key: &Option<SymbolKey>| key.as_ref().is_some_and(|key| chain.iter().any(|function| &function.key == key));
+    let in_chain = |key: Option<&SymbolKey>| key.is_some_and(|key| chain.iter().any(|function| &function.key == key));
     let callers: Vec<_> = chain
         .iter()
         .flat_map(|function| index.calls_of(&function.key))
-        .filter(|call| !in_chain(&call.from))
+        .filter(|call| !in_chain(call.from.as_ref()))
         .map(|call| &call.at)
         .collect();
     if is_test_seam_name(head_name) && callers.iter().all(|at| index.in_test(at)) {
@@ -113,7 +116,7 @@ fn report(index: &Index, head: &Function) -> Option<Finding> {
 
     let mut evidence = vec![format!("parameter and return types are identical to those of `{call}`")];
     if !callers.is_empty() {
-        evidence.push(format!("callers: {}", list_locations(callers.into_iter())));
+        evidence.push(format!("callers: {}", list_locations(callers)));
     }
     let legit_if = match target {
         Target::Workspace(_) => format!(

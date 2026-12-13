@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use tsuka_semantic::facts::{Arg, Call, Function, Param};
+use tsuka_semantic::facts::{ArgValue, Call, Function, Param};
 
 use super::{list_locations, snippet};
 use crate::Finding;
@@ -12,7 +12,7 @@ pub(super) const RULE: &str = "invariant-argument";
 #[derive(PartialEq)]
 enum Passed<'a> {
     Absent,
-    Value(&'a Arg),
+    Value(&'a ArgValue),
 }
 
 enum Invariant<'a> {
@@ -87,7 +87,7 @@ fn classify_param<'a>(
         }
     }
     let any_maybe_undefined =
-        production.iter().chain(in_tests).any(|call| call.maybe_undefined.get(position).copied().unwrap_or(false));
+        production.iter().chain(in_tests).any(|call| call.args.get(position).is_some_and(|arg| arg.maybe_undefined));
     let empty_container_default = param.default.as_deref().is_some_and(|text| matches!(text.trim(), "{}" | "[]"));
     let ignored_placeholder = param.key.as_ref().is_some_and(|key| key.name.starts_with('_'));
     match first {
@@ -99,7 +99,7 @@ fn classify_param<'a>(
         {
             Some(Invariant::NeverPassed)
         }
-        Passed::Value(Arg::Literal(value) | Arg::Constant { written: value, .. }) if uniform => {
+        Passed::Value(ArgValue::Literal(value) | ArgValue::Constant { written: value, .. }) if uniform => {
             Some(Invariant::AlwaysSame(value))
         }
         _ => param
@@ -120,9 +120,9 @@ pub(super) fn label(param: &Param, position: usize) -> String {
 
 /// `None` when a spread hides what the call passes at `position`. Passing `undefined` is the same as passing nothing.
 fn passed_at(call: &Call, position: usize) -> Option<Passed<'_>> {
-    match call.args.get(position) {
-        Some(Arg::Literal(text)) if text == "undefined" => Some(Passed::Absent),
-        Some(arg) => Some(Passed::Value(arg)),
+    match call.args.get(position).map(|arg| &arg.value) {
+        Some(ArgValue::Literal(text)) if text == "undefined" => Some(Passed::Absent),
+        Some(value) => Some(Passed::Value(value)),
         None if call.spread => None,
         None => Some(Passed::Absent),
     }

@@ -1,4 +1,3 @@
-use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use tsuka_semantic::facts::{Import, Location};
@@ -22,12 +21,10 @@ type Edges<'a> = BTreeMap<(usize, usize), Edge<'a>>;
 /// types, `implements` included, are left out: they do not order module loading, and a cycle through types alone
 /// is common and harmless.
 pub fn check(index: &Index) -> Vec<Finding> {
-    let production: Vec<_> =
-        index.facts.files.iter().filter(|file| !file.test && !file.support && !file.generated).collect();
-    let files: Vec<&str> = production.iter().map(|file| file.path.as_str()).collect();
+    let files: Vec<&str> = index.production_files().map(|file| file.path.as_str()).collect();
     let position: BTreeMap<&str, usize> = files.iter().enumerate().map(|(at, &path)| (path, at)).collect();
     let mut edges = Edges::new();
-    for (from, file) in production.iter().enumerate() {
+    for (from, file) in index.production_files().enumerate() {
         let values =
             file.refs.iter().filter(|reference| reference.import == Import::Value && reference.kind.by_value());
         for reference in values {
@@ -81,16 +78,9 @@ fn directory_cycles(files: &[&str], file_edges: &Edges) -> Vec<Finding> {
 }
 
 fn merge<'a, K: Ord>(edges: &mut BTreeMap<K, Edge<'a>>, key: K, edge: &Edge<'a>) {
-    match edges.entry(key) {
-        Entry::Vacant(slot) => {
-            slot.insert(Edge { symbols: edge.symbols.clone(), first_use: edge.first_use });
-        }
-        Entry::Occupied(mut slot) => {
-            let merged = slot.get_mut();
-            merged.symbols.extend(&edge.symbols);
-            merged.first_use = merged.first_use.min(edge.first_use);
-        }
-    }
+    let merged = edges.entry(key).or_insert_with(|| Edge { symbols: BTreeSet::new(), first_use: edge.first_use });
+    merged.symbols.extend(&edge.symbols);
+    merged.first_use = merged.first_use.min(edge.first_use);
 }
 
 /// For two file paths in different sibling subdirectories under a shared parent directory, returns

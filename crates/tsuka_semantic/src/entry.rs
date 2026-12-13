@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use tsrs_ast::{Kind, SourceFile, Symbol, SymbolFlags};
@@ -70,40 +70,26 @@ pub(crate) fn public_declarations(
 
 /// Groups each source file under the nearest ancestor directory (up to `root`) that contains a `package.json`.
 fn group_by_package(root: &str, files: &[P<SourceFile>]) -> BTreeMap<String, Vec<P<SourceFile>>> {
-    let mut cache: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let root = Path::new(root);
+    let mut package_of_dir: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
     let mut packages: BTreeMap<String, Vec<P<SourceFile>>> = BTreeMap::new();
-    let root_path = Path::new(root);
     for &file in files {
-        let Some(parent) = Path::new(file.file_name()).parent() else {
+        let Some(dir) = Path::new(file.file_name()).parent() else {
             continue;
         };
-        let dir_key = parent.to_string_lossy().into_owned();
-        let pkg_dir = if let Some(cached) = cache.get(&dir_key) {
-            cached.clone()
-        } else {
-            let mut found = None;
-            let mut cur = Some(parent);
-            while let Some(dir) = cur {
-                if !dir.starts_with(root_path) {
-                    break;
-                }
-                if dir.join("package.json").is_file() {
-                    found = Some(normalize_fs_path(dir));
-                    break;
-                }
-                if dir == root_path {
-                    break;
-                }
-                cur = dir.parent();
-            }
-            cache.insert(dir_key, found.clone());
-            found
-        };
-        if let Some(pkg_dir) = pkg_dir {
-            packages.entry(pkg_dir).or_default().push(file);
+        if let Some(package) = package_of_dir.entry(dir.to_path_buf()).or_insert_with(|| nearest_package(root, dir)) {
+            packages.entry(package.clone()).or_default().push(file);
         }
     }
     packages
+}
+
+/// The nearest directory from `dir` up to `root` that holds a `package.json`.
+fn nearest_package(root: &Path, dir: &Path) -> Option<String> {
+    dir.ancestors()
+        .take_while(|ancestor| ancestor.starts_with(root))
+        .find(|ancestor| ancestor.join("package.json").is_file())
+        .map(normalize_fs_path)
 }
 
 fn collect_package_entries(
@@ -165,20 +151,15 @@ fn collect_package_entries(
     }
 }
 
+/// One group for each subpath of a subpath map (`{ ".": ..., "./utils": ... }`), or one for the whole field.
 fn collect_export_groups(exports: &Value, groups: &mut Vec<Vec<String>>) {
-    if let Value::Object(map) = exports
-        && map.keys().any(|key| key.starts_with('.'))
-    {
-        for value in map.values() {
-            let mut group = Vec::new();
-            collect_strings(value, &mut group);
-            if !group.is_empty() {
-                groups.push(group);
-            }
-        }
-    } else {
+    let subpaths: Vec<&Value> = match exports {
+        Value::Object(map) if map.keys().any(|key| key.starts_with('.')) => map.values().collect(),
+        _ => vec![exports],
+    };
+    for value in subpaths {
         let mut group = Vec::new();
-        collect_strings(exports, &mut group);
+        collect_strings(value, &mut group);
         if !group.is_empty() {
             groups.push(group);
         }
@@ -220,12 +201,10 @@ fn resolve_entry(pkg_dir: &str, specifier: &str, by_output: &BTreeMap<String, P<
 }
 
 fn strip_module_extension(path: &str) -> &str {
-    for ext in [".d.ts", ".d.mts", ".d.cts", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"] {
-        if let Some(stem) = path.strip_suffix(ext) {
-            return stem;
-        }
-    }
-    path
+    [".d.ts", ".d.mts", ".d.cts", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"]
+        .into_iter()
+        .find_map(|extension| path.strip_suffix(extension))
+        .unwrap_or(path)
 }
 
 fn collect_strings(value: &Value, out: &mut Vec<String>) {

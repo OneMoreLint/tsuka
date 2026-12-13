@@ -16,7 +16,7 @@ const SMALLEST_METHOD: u32 = 45;
 /// Clones in tests and generated code are left alone: that code is not checked.
 pub fn check(index: &Index) -> Vec<Finding> {
     let mut groups: BTreeMap<u64, Vec<&BodyShape>> = BTreeMap::new();
-    for file in index.facts.files.iter().filter(|file| !file.test && !file.support && !file.generated) {
+    for file in index.production_files() {
         for body in
             file.bodies.iter().filter(|body| body.size >= if body.is_method { SMALLEST_METHOD } else { SMALLEST })
         {
@@ -25,9 +25,8 @@ pub fn check(index: &Index) -> Vec<Finding> {
     }
     let mut findings = Vec::new();
     for mut copies in groups.into_values().filter(|copies| copies.len() > 1) {
-        copies.sort_by(|a, b| {
-            (!index.is_public(&a.key), !a.exported, &a.at).cmp(&(!index.is_public(&b.key), !b.exported, &b.at))
-        });
+        // Keep the public or exported copy, else the first.
+        copies.sort_by_key(|&body| (!index.is_public(&body.key), !body.exported, &body.at));
         let keeper = copies[0];
         let kept = &keeper.key.name;
         let at = &keeper.at;
@@ -40,37 +39,37 @@ pub fn check(index: &Index) -> Vec<Finding> {
                 at.file, at.line, at.column
             )];
             if !others.is_empty() {
-                evidence.push(format!("other copies: {}", list_locations(others.into_iter())));
+                evidence.push(format!("other copies: {}", list_locations(others)));
             }
-            let fix = if copy.is_method || keeper.is_method {
-                if copy.key.name == *kept {
-                    "extract the shared logic into a helper function and call it from both methods".to_owned()
-                } else {
-                    format!(
-                        "extract the shared logic into a helper function and call it from `{}` and `{kept}`",
-                        copy.key.name
-                    )
-                }
-            } else if copy.at.file == at.file {
-                format!("call `{kept}` instead, and remove `{}`", copy.key.name)
-            } else if keeper.exported {
-                format!("call `{kept}` from `{}` instead, and remove `{}`", at.file, copy.key.name)
-            } else {
-                format!(
-                    "export `{kept}` from `{}` (or move it to a shared module) and call it instead of `{}`",
-                    at.file, copy.key.name
-                )
-            };
             findings.push(Finding {
                 rule: RULE,
                 at: copy.at.clone(),
                 message: format!("`{}` repeats the logic of `{kept}` in {}", copy.key.name, at.file),
                 evidence,
-                fix,
+                fix: fix(keeper, copy),
                 legit_if: "the copies are meant to change apart, for example in features owned by different teams"
                     .into(),
             });
         }
     }
     findings
+}
+
+fn fix(keeper: &BodyShape, copy: &BodyShape) -> String {
+    let kept = &keeper.key.name;
+    let removed = &copy.key.name;
+    let file = &keeper.at.file;
+    if copy.is_method || keeper.is_method {
+        if removed == kept {
+            "extract the shared logic into a helper function and call it from both methods".to_owned()
+        } else {
+            format!("extract the shared logic into a helper function and call it from `{removed}` and `{kept}`")
+        }
+    } else if copy.at.file == *file {
+        format!("call `{kept}` instead, and remove `{removed}`")
+    } else if keeper.exported {
+        format!("call `{kept}` from `{file}` instead, and remove `{removed}`")
+    } else {
+        format!("export `{kept}` from `{file}` (or move it to a shared module) and call it instead of `{removed}`")
+    }
 }

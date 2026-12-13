@@ -23,7 +23,7 @@ pub fn check(index: &Index) -> Vec<Finding> {
             Some(Finding {
                 rule: RULE,
                 at: first.at.clone(),
-                message: format!("{} uses the real clock: {}", file.path, list_names(calls.iter().copied())),
+                message: format!("{} uses the real clock: {}", file.path, list_names(calls)),
                 evidence: vec![
                     format!("calls at {}", list_locations(reads.iter().map(|read| &read.at))),
                     "neither this file, a setup file nor the test runner configuration turns on fake timers".to_owned(),

@@ -8,7 +8,7 @@ use tsrs_ast::{self as ast, Kind, Node, NodeFlags, SourceFile, Symbol, SymbolFla
 use tsrs_checker::Checker;
 use tsrs_core::P;
 
-use crate::facts::{Arg, Call, FileFacts, Forward, Function, Location, Param, SymbolKey, Target};
+use crate::facts::{Arg, ArgValue, Call, FileFacts, Forward, Function, Location, Param, SymbolKey, Target};
 use crate::{is_own_source, relative};
 
 pub(crate) fn file_facts(root: &str, checker: &mut Checker, file: P<SourceFile>) -> FileFacts {
@@ -153,25 +153,7 @@ impl Extractor<'_> {
 
     fn function(&mut self, declaration: P<Node>, function: P<Node>) -> Option<SymbolKey> {
         let key = key_of_declaration(self.root, declaration)?;
-        let mut params = Vec::new();
-        for &param in own_params(function) {
-            let data = param.as_parameter_declaration();
-            let named = param.name().is_some_and(|name| name.kind() == Kind::Identifier);
-            let initializer = data.initializer();
-            let default = initializer.map(|value| source_text(value).to_string());
-            let empty_object_default = default.as_deref().is_some_and(|text| text.trim() == "{}");
-            let ambient_default = initializer.is_some_and(|value| !self.is_static_default(value))
-                || ((data.question_token().is_some() || empty_object_default) && self.is_di_bag(param));
-            params.push(Param {
-                key: if named { key_of_declaration(self.root, param) } else { None },
-                at: location(self.root, param),
-                optional: data.question_token().is_some(),
-                default,
-                ambient_default,
-                rest: data.dot_dot_dot_token().is_some(),
-                nullable: self.nullable_param(param),
-            });
-        }
+        let params = own_params(function).iter().map(|&param| self.param(param)).collect();
         let forward = self.forward(declaration, function);
         let returns = self.returns(function);
         self.body_shape(declaration, function);
@@ -185,6 +167,26 @@ impl Extractor<'_> {
             returns,
         });
         Some(key)
+    }
+
+    fn param(&mut self, param: P<Node>) -> Param {
+        let data = param.as_parameter_declaration();
+        let optional = data.question_token().is_some();
+        let initializer = data.initializer();
+        let default = initializer.map(|value| source_text(value).to_string());
+        let empty_object_default = default.as_deref().is_some_and(|text| text.trim() == "{}");
+        let ambient_default = initializer.is_some_and(|value| !self.is_static_default(value))
+            || ((optional || empty_object_default) && self.is_di_bag(param));
+        let named = param.name().is_some_and(|name| name.kind() == Kind::Identifier);
+        Param {
+            key: if named { key_of_declaration(self.root, param) } else { None },
+            at: location(self.root, param),
+            optional,
+            default,
+            ambient_default,
+            rest: data.dot_dot_dot_token().is_some(),
+            nullable: self.nullable_param(param),
+        }
     }
 
     /// The call this function's body consists of, if it passes every parameter on, unchanged and in order.
@@ -306,43 +308,27 @@ impl Extractor<'_> {
             return;
         };
         self.mutation(callee);
-        let symbol = self.resolve(callee);
-        let Some(key) = symbol.and_then(|symbol| self.callable_key(symbol)) else {
+        let resolved = self.resolve(callee).and_then(|symbol| Some((symbol, self.callable_key(symbol)?)));
+        let Some((symbol, key)) = resolved else {
             self.pass_out(call);
             return;
         };
-        let declaration = symbol.and_then(|symbol| {
-            symbol
-                .declarations()
-                .iter()
-                .copied()
-                .find(|d| d.kind() != Kind::FunctionDeclaration || d.body().is_some())
-                .or_else(|| symbol.declarations().first().copied())
-        });
+        let declaration = implementation(symbol);
         let params = declaration.and_then(callee_function).map_or(&[][..], own_params);
         let mut args = Vec::new();
-        let mut maybe_nullish = Vec::new();
-        let mut maybe_undefined = Vec::new();
         let mut spread = false;
         for (position, &arg) in call.arguments().iter().enumerate() {
             if arg.kind() == Kind::SpreadElement {
                 spread = true;
                 break;
             }
-            args.push(self.classify(arg));
-            let param = params.get(position).copied();
-            let nullable = param.is_some_and(|param| self.nullable_param(param));
-            maybe_nullish.push(nullable && self.may_be_nullish(arg));
-            let has_default = param.is_some_and(|param| param.as_parameter_declaration().initializer().is_some());
-            maybe_undefined.push(has_default && self.may_be_undefined(arg));
+            args.push(self.argument(arg, params.get(position).copied()));
         }
         self.facts.calls.push(Call {
             callee: key,
             from: self.enclosing.clone(),
             at: location(self.root, call),
             args,
-            maybe_nullish,
-            maybe_undefined,
             spread,
         });
         if let Some(declaration) = declaration
@@ -352,16 +338,27 @@ impl Extractor<'_> {
         }
     }
 
+    fn argument(&mut self, arg: P<Node>, param: Option<P<Node>>) -> Arg {
+        let value = self.arg_value(arg);
+        let nullable = param.is_some_and(|param| self.nullable_param(param));
+        let maybe_nullish = nullable && self.may_be_nullish(arg);
+        let has_default = param.is_some_and(|param| param.as_parameter_declaration().initializer().is_some());
+        let maybe_undefined = has_default && self.may_be_undefined(arg);
+        Arg { value, maybe_nullish, maybe_undefined }
+    }
+
     fn new_expression(&mut self, new: P<Node>) {
         self.pass_out(new);
-        let target = new
+        let Some(class) = new
             .expression()
             .and_then(|class| self.resolve(class))
             .and_then(|symbol| symbol.declarations().first().copied())
             .filter(|declaration| declaration.kind() == Kind::ClassDeclaration)
-            .and_then(|declaration| self.generic_declaration(declaration).map(|generic| (declaration, generic)));
-        if let Some((declaration, generic)) = target {
-            self.instantiate(new, declaration, generic);
+        else {
+            return;
+        };
+        if let Some(generic) = self.generic_declaration(class) {
+            self.instantiate(new, class, generic);
         }
     }
 
@@ -372,20 +369,20 @@ impl Extractor<'_> {
         self.instantiation(call, declaration, generic, arguments);
     }
 
-    fn classify(&mut self, arg: P<Node>) -> Arg {
+    fn arg_value(&mut self, arg: P<Node>) -> ArgValue {
         let arg = ast::skip_parentheses(arg);
         if let Some(literal) = literal(arg) {
-            return Arg::Literal(literal);
+            return ArgValue::Literal(literal);
         }
         match arg.kind() {
-            Kind::Identifier if arg.text() == "undefined" => Arg::Literal("undefined".into()),
+            Kind::Identifier if arg.text() == "undefined" => ArgValue::Literal("undefined".into()),
             Kind::Identifier | Kind::PropertyAccessExpression => {
                 match self.resolve(arg).and_then(|symbol| self.constant_key(symbol)) {
-                    Some(key) => Arg::Constant { key, written: source_text(arg).to_string() },
-                    None => Arg::Other,
+                    Some(key) => ArgValue::Constant { key, written: source_text(arg).to_string() },
+                    None => ArgValue::Other,
                 }
             }
-            _ => Arg::Other,
+            _ => ArgValue::Other,
         }
     }
 
@@ -405,18 +402,18 @@ impl Extractor<'_> {
                 self.is_static_default(data.left) && self.is_static_default(data.right.get())
             }
             Kind::AsExpression | Kind::SatisfiesExpression => {
-                node.expression().is_some_and(|expr| self.is_static_default(expr))
+                node.expression().is_some_and(|operand| self.is_static_default(operand))
             }
             Kind::ArrayLiteralExpression => node
                 .as_array_literal_expression()
                 .elements
                 .nodes()
                 .iter()
-                .all(|&el| el.kind() != Kind::SpreadElement && self.is_static_default(el)),
+                .all(|&element| element.kind() != Kind::SpreadElement && self.is_static_default(element)),
             Kind::ObjectLiteralExpression => {
-                node.as_object_literal_expression().properties.nodes().iter().all(|&prop| {
-                    prop.kind() == Kind::PropertyAssignment
-                        && prop.initializer().is_some_and(|val| self.is_static_default(val))
+                node.as_object_literal_expression().properties.nodes().iter().all(|&property| {
+                    property.kind() == Kind::PropertyAssignment
+                        && property.initializer().is_some_and(|value| self.is_static_default(value))
                 })
             }
             _ => false,
@@ -454,6 +451,16 @@ impl Extractor<'_> {
         };
         if constant { key_of_declaration(self.root, declaration) } else { None }
     }
+}
+
+/// The declaration of `symbol` that a call runs: the first with a body, past overload signatures.
+fn implementation(symbol: P<Symbol>) -> Option<P<Node>> {
+    let declarations = symbol.declarations();
+    declarations
+        .iter()
+        .copied()
+        .find(|declaration| declaration.kind() != Kind::FunctionDeclaration || declaration.body().is_some())
+        .or_else(|| declarations.first().copied())
 }
 
 /// The parameters a call passes arguments to: all but a leading `this` parameter.
@@ -508,6 +515,16 @@ fn string_literal(node: P<Node>) -> Option<String> {
     matches!(node.kind(), Kind::StringLiteral | Kind::NoSubstitutionTemplateLiteral).then(|| node.text().to_string())
 }
 
+/// Whether only declaration files, the lib's and those of packages, declare `symbol`.
+fn declared_in_libs(symbol: P<Symbol>) -> bool {
+    let declarations = symbol.declarations();
+    !declarations.is_empty() && declarations.iter().all(|&declaration| in_declaration_file(declaration))
+}
+
+fn in_declaration_file(node: P<Node>) -> bool {
+    ast::get_source_file_of_node(node).is_some_and(|file| file.is_declaration_file())
+}
+
 pub(crate) fn resolve_alias(checker: &mut Checker, symbol: P<Symbol>) -> P<Symbol> {
     if symbol.flags().contains(SymbolFlags::Alias) { checker.get_aliased_symbol(symbol) } else { symbol }
 }
@@ -533,18 +550,25 @@ fn token_pos_in(file: P<SourceFile>, node: P<Node>) -> u32 {
     tsrs_scanner::skip_trivia(file.text(), node.pos().expect_source("parsed nodes have source positions"))
 }
 
+fn source_file_of(node: P<Node>) -> P<SourceFile> {
+    ast::get_source_file_of_node(node).expect("nodes of a program belong to a source file")
+}
+
 fn source_text(node: P<Node>) -> &'static str {
-    let file = ast::get_source_file_of_node(node).expect("nodes of a program belong to a source file");
+    text_in(source_file_of(node), node)
+}
+
+/// The text of `node`, without the trivia before it.
+fn text_in(file: P<SourceFile>, node: P<Node>) -> &'static str {
     let start = token_pos_in(file, node) as usize;
     let end = (node.end().expect_source("parsed nodes have source positions") as usize).min(file.text().len());
     file.text().get(start..end).unwrap_or("")
 }
 
 fn location(root: &str, node: P<Node>) -> Location {
-    let file = ast::get_source_file_of_node(node).expect("nodes of a program belong to a source file");
+    let file = source_file_of(node);
     let start = token_pos_in(file, node);
-    let end = (node.end().expect_source("parsed nodes have source positions") as usize).min(file.text().len());
-    let first_line = file.text().get(start as usize..end).and_then(|slice| slice.split('\n').next()).unwrap_or("");
+    let first_line = text_in(file, node).split('\n').next().unwrap_or("");
     let length = first_line.trim_end_matches('\r').chars().count().max(1) as u32;
     let (line, column) = tsrs_scanner::get_ecma_line_and_utf16_character_of_position(&*file, start);
     Location { file: relative(root, file.file_name()), line: line as u32 + 1, column: column + 1, length }

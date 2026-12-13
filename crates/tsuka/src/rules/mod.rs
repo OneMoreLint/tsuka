@@ -57,10 +57,10 @@ fn list(items: impl ExactSizeIterator<Item = String>) -> String {
     text
 }
 
-fn list_locations<'a>(locations: impl ExactSizeIterator<Item = &'a Location>) -> String {
-    list(locations.map(|at| format!("{}:{}:{}", at.file, at.line, at.column)))
+fn list_locations<'a>(locations: impl IntoIterator<Item = &'a Location, IntoIter: ExactSizeIterator>) -> String {
+    list(locations.into_iter().map(|at| format!("{}:{}:{}", at.file, at.line, at.column)))
 }
 
-fn list_names<'a>(names: impl ExactSizeIterator<Item = &'a str>) -> String {
-    list(names.map(|name| format!("`{name}`")))
+fn list_names<'a>(names: impl IntoIterator<Item = &'a str, IntoIter: ExactSizeIterator>) -> String {
+    list(names.into_iter().map(|name| format!("`{name}`")))
 }

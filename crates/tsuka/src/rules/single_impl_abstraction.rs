@@ -17,8 +17,8 @@ pub fn check(index: &Index) -> Vec<Finding> {
         if let Some(base) = &class.extends {
             implementers.entry(base).or_default().push(class);
         }
-        for iface in &class.implements {
-            implementers.entry(iface).or_default().push(class);
+        for interface in &class.implements {
+            implementers.entry(interface).or_default().push(class);
         }
     }
     let interfaces = index
@@ -68,7 +68,7 @@ fn report(index: &Index, abstraction: &SymbolKey, at: &Location, class: &Class) 
     let name = &abstraction.name;
     let class_name = &class.key.name;
     let is_interface = index.interfaces.contains_key(abstraction);
-    let at_class = list_locations(std::iter::once(&class.at));
+    let at_class = list_locations([&class.at]);
     let mut evidence = vec![
         format!(
             "`{class_name}` at {at_class} is its only implementation; no other class, object literal, assertion or \
@@ -83,7 +83,7 @@ fn report(index: &Index, abstraction: &SymbolKey, at: &Location, class: &Class) 
         .map(|reference| &reference.at)
         .collect();
     if !named.is_empty() {
-        evidence.push(format!("named as a type at {}", list_locations(named.into_iter())));
+        evidence.push(format!("named as a type at {}", list_locations(named)));
     }
     let (message, fix) = if is_interface {
         (
@@ -117,12 +117,10 @@ pub(super) struct Modules<'a> {
 
 impl<'a> Modules<'a> {
     pub(super) fn new(index: &Index<'a>) -> Self {
-        let production: Vec<_> =
-            index.facts.files.iter().filter(|file| !file.test && !file.support && !file.generated).collect();
         let position: BTreeMap<&str, usize> =
-            production.iter().enumerate().map(|(at, file)| (file.path.as_str(), at)).collect();
+            index.production_files().enumerate().map(|(at, file)| (file.path.as_str(), at)).collect();
         let mut edges: BTreeMap<(usize, usize), BTreeSet<&SymbolKey>> = BTreeMap::new();
-        for (from, file) in production.iter().enumerate() {
+        for (from, file) in index.production_files().enumerate() {
             for reference in file.refs.iter().filter(|reference| reference.import != Import::None) {
                 if let Some(&to) = position.get(reference.to.file.as_str()).filter(|&&to| to != from) {
                     edges.entry((from, to)).or_default().insert(&reference.to);

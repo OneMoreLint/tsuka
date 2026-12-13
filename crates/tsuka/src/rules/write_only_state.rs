@@ -21,55 +21,45 @@ pub fn check(index: &Index) -> Vec<Finding> {
             {
                 continue;
             }
-            findings.extend(write_only(
-                index,
-                &field.key,
-                &field.at,
-                || format!("`{}.{}`", class.key.name, field.key.name),
-                &class.key.name,
-            ));
+            if let Some(writes) = only_writes(index, &field.key) {
+                let name = format!("`{}.{}`", class.key.name, field.key.name);
+                findings.push(report(&name, &field.at, writes, &class.key.name));
+            }
         }
     }
     for file in &index.facts.files {
         for variable in &file.mutable_exports {
-            if !index.is_public(&variable.key) {
-                findings.extend(write_only(
-                    index,
-                    &variable.key,
-                    &variable.at,
-                    || format!("`{}`", variable.key.name),
-                    &variable.key.name,
-                ));
+            if !index.is_public(&variable.key)
+                && let Some(writes) = only_writes(index, &variable.key)
+            {
+                let name = format!("`{}`", variable.key.name);
+                findings.push(report(&name, &variable.at, writes, &variable.key.name));
             }
         }
     }
     findings
 }
 
-/// `exported` is what an entry point would have to export for the state to be read outside the project.
-fn write_only(
-    index: &Index,
-    key: &SymbolKey,
-    at: &Location,
-    format_name: impl FnOnce() -> String,
-    exported: &str,
-) -> Option<Finding> {
-    let raw = index.refs_of(key);
-    if raw.is_empty() || raw.iter().any(|reference| reference.kind != RefKind::Write) {
+/// Where the state is written, if nothing reads it. Writes through a mapped type, such as `Partial<T>`, do not
+/// count: they fill in some other object.
+fn only_writes<'a>(index: &Index<'a>, key: &SymbolKey) -> Option<Vec<&'a Location>> {
+    let refs = index.refs_of(key);
+    if refs.is_empty() || refs.iter().any(|reference| reference.kind != RefKind::Write) {
         return None;
     }
     let writes: Vec<&Location> =
-        raw.iter().filter(|reference| !reference.mapped_receiver).map(|reference| &reference.at).collect();
-    if writes.is_empty() {
-        return None;
-    }
-    let name = format_name();
-    Some(Finding {
+        refs.iter().filter(|reference| !reference.mapped_receiver).map(|reference| &reference.at).collect();
+    (!writes.is_empty()).then_some(writes)
+}
+
+/// `exported` is what an entry point would have to export for the state to be read outside the project.
+fn report(name: &str, at: &Location, writes: Vec<&Location>, exported: &str) -> Finding {
+    Finding {
         rule: RULE,
         at: at.clone(),
         message: format!("{name} is written but never read"),
         evidence: vec![
-            format!("written at {}", list_locations(writes.into_iter())),
+            format!("written at {}", list_locations(writes)),
             format!(
                 "no code, tests included, reads it by name or reads the whole object; `{exported}` is not reachable \
                  from an entry point"
@@ -80,5 +70,5 @@ fn write_only(
             "code outside the project reads it, then export `{exported}` from an entry point; or a serializer or \
              framework reads it without naming it"
         ),
-    })
+    }
 }

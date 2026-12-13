@@ -1,4 +1,4 @@
-use tsuka_semantic::facts::{Class, Location, MemberKind, RefKind, SymbolKey};
+use tsuka_semantic::facts::{Class, Location, MemberKind, RefKind, SharedObject, SymbolKey};
 
 use super::{list_locations, list_names};
 use crate::Finding;
@@ -12,50 +12,52 @@ pub fn check(index: &Index) -> Vec<Finding> {
         findings.extend(class_leaks(index, class));
     }
     for file in &index.facts.files {
-        for shared in &file.shared_objects {
-            if index.is_public(&shared.key) {
-                continue;
-            }
-            let property_refs = shared
-                .properties
-                .iter()
-                .flat_map(|key| index.refs_of(key))
-                .copied()
-                .filter(|reference| reference.receiver.as_ref() == Some(&shared.key));
-            let changes: Vec<&Location> = index
-                .refs_of(&shared.key)
-                .iter()
-                .copied()
-                .chain(property_refs)
-                .filter(|reference| {
-                    matches!(reference.kind, RefKind::Write | RefKind::Mutate)
-                        && reference.at.file != shared.key.file
-                        && !index.in_test(&reference.at)
-                })
-                .map(|reference| &reference.at)
-                .collect();
-            if changes.is_empty() {
-                continue;
-            }
-            let name = &shared.key.name;
-            findings.push(Finding {
-                rule: RULE,
-                at: shared.at.clone(),
-                message: format!("`{name}` is changed from other modules"),
-                evidence: vec![
-                    format!("changed at {}", list_locations(changes.into_iter())),
-                    format!("`{name}` is not reachable from an entry point"),
-                ],
-                fix: format!(
-                    "make the changes through functions that `{}` exports, or pass the object to the code that \
-                     changes it",
-                    shared.key.file
-                ),
-                legit_if: "it is a registry that other modules fill in once, at startup".into(),
-            });
-        }
+        findings.extend(file.shared_objects.iter().filter_map(|shared| shared_object_leak(index, shared)));
     }
     findings
+}
+
+/// An exported object, array or collection that other modules change, itself or through its properties.
+fn shared_object_leak(index: &Index, shared: &SharedObject) -> Option<Finding> {
+    if index.is_public(&shared.key) {
+        return None;
+    }
+    let property_refs = shared
+        .properties
+        .iter()
+        .flat_map(|key| index.refs_of(key))
+        .copied()
+        .filter(|reference| reference.receiver.as_ref() == Some(&shared.key));
+    let changes: Vec<&Location> = index
+        .refs_of(&shared.key)
+        .iter()
+        .copied()
+        .chain(property_refs)
+        .filter(|reference| {
+            matches!(reference.kind, RefKind::Write | RefKind::Mutate)
+                && reference.at.file != shared.key.file
+                && !index.in_test(&reference.at)
+        })
+        .map(|reference| &reference.at)
+        .collect();
+    if changes.is_empty() {
+        return None;
+    }
+    let name = &shared.key.name;
+    Some(Finding {
+        rule: RULE,
+        at: shared.at.clone(),
+        message: format!("`{name}` is changed from other modules"),
+        evidence: vec![
+            format!("changed at {}", list_locations(changes)),
+            format!("`{name}` is not reachable from an entry point"),
+        ],
+        fix: format!(
+            "make the changes through functions that `{}` exports, or pass the object to the code that changes it",
+            shared.key.file
+        ),
+        legit_if: "it is a registry that other modules fill in once, at startup".into(),
+    })
 }
 
 /// A class with methods whose fields code outside the class and its subclasses changes. A class without
@@ -76,7 +78,8 @@ fn class_leaks(index: &Index, class: &Class) -> Vec<Finding> {
     let inside = |from: Option<&SymbolKey>| {
         from.is_some_and(|from| index.ancestors(from).any(|ancestor| ancestor.key == class.key))
     };
-    let changes_outside = |key: &SymbolKey, kinds: &[RefKind], friend_field: bool| -> Vec<&Location> {
+    // `friends` is the directory whose code may change the member too.
+    let changes_outside = |key: &SymbolKey, kinds: &[RefKind], friends: Option<&str>| -> Vec<&Location> {
         index
             .refs_of(key)
             .iter()
@@ -87,7 +90,7 @@ fn class_leaks(index: &Index, class: &Class) -> Vec<Finding> {
                     && !reference.mapped_receiver
                     && !index.in_test(&reference.at)
                     && !inside(reference.from_class.as_ref())
-                    && !(friend_field && parent_dir(&reference.at.file) == owner_dir)
+                    && friends != Some(parent_dir(&reference.at.file))
             })
             .map(|reference| &reference.at)
             .collect()
@@ -107,24 +110,25 @@ fn class_leaks(index: &Index, class: &Class) -> Vec<Finding> {
             continue;
         }
         let name = &field.key.name;
-        let friend_field = name.starts_with('_');
+        // An `_underscored` field is shared with the code next to its class.
+        let friends = name.starts_with('_').then_some(owner_dir);
         let mut evidence = Vec::new();
         let mut fixes = Vec::new();
-        let direct = changes_outside(&field.key, &[RefKind::Write, RefKind::Mutate], friend_field);
+        let direct = changes_outside(&field.key, &[RefKind::Write, RefKind::Mutate], friends);
         if !direct.is_empty() {
-            evidence.push(format!("changed at {}", list_locations(direct.into_iter())));
+            evidence.push(format!("changed at {}", list_locations(direct)));
             fixes.push(format!("move the changes into methods of `{owner}` and make `{name}` private"));
         }
         for getter in &class.members {
             if getter.returns_field.as_deref() != Some(name) {
                 continue;
             }
-            let through = changes_outside(&getter.key, &[RefKind::Mutate], friend_field);
+            let through = changes_outside(&getter.key, &[RefKind::Mutate], friends);
             if !through.is_empty() {
                 let getter_name = &getter.key.name;
                 evidence.push(format!(
                     "`{getter_name}` hands it out, and callers change it at {}",
-                    list_locations(through.into_iter())
+                    list_locations(through)
                 ));
                 fixes.push(format!("return a copy from `{getter_name}` and add a method to `{owner}` for the change"));
             }

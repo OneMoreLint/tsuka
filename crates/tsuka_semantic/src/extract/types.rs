@@ -13,12 +13,11 @@ impl Extractor<'_> {
         if param.as_parameter_declaration().question_token().is_some() {
             return true;
         }
-        param.type_node().is_some_and(|annotation| {
-            explicit_nullish_annotation(annotation) && {
-                let declared = self.checker.get_type_from_type_node_exported(annotation);
-                admits_nullish(declared)
-            }
-        })
+        let Some(annotation) = param.type_node().filter(|&annotation| explicit_nullish_annotation(annotation)) else {
+            return false;
+        };
+        let declared = self.checker.get_type_from_type_node_exported(annotation);
+        admits_nullish(declared)
     }
 
     /// Whether an expression may give `null` or `undefined`, by its type or by a value the type hides: an element
@@ -146,7 +145,6 @@ impl Extractor<'_> {
         generic: P<Node>,
         arguments: Vec<P<Type>>,
     ) {
-        let count = generic.type_parameters().len();
         if ast::is_node_descendant_of(used, generic) {
             return;
         }
@@ -154,6 +152,7 @@ impl Extractor<'_> {
             return;
         };
         let explicit = !used.type_arguments().is_empty();
+        let count = generic.type_parameters().len();
         let args = arguments.into_iter().take(count).map(|argument| self.type_name(argument)).collect();
         self.facts.instantiations.push(Instantiation { target, at: location(self.root, used), explicit, args });
     }
@@ -177,14 +176,18 @@ impl Extractor<'_> {
         if depth > DEEPEST || flags.intersects(TypeFlags::Instantiable | TypeFlags::AnyOrUnknown) {
             return true;
         }
-        let parts = if flags.intersects(TypeFlags::UnionOrIntersection) {
-            t.types()
-        } else if flags.contains(TypeFlags::Object) && t.object_flags().intersects(ObjectFlags::Reference) {
+        let parts =
+            if flags.intersects(TypeFlags::UnionOrIntersection) { t.types() } else { self.reference_arguments(t) };
+        parts.iter().any(|&part| self.opaque(part, depth + 1))
+    }
+
+    /// The type arguments of an instantiated generic object type, such as `T` in `Array<T>` or `Promise<T>`.
+    pub(super) fn reference_arguments(&mut self, t: P<Type>) -> &'static [P<Type>] {
+        if t.flags().contains(TypeFlags::Object) && t.object_flags().intersects(ObjectFlags::Reference) {
             self.checker.get_type_arguments_exported(t)
         } else {
             &[]
-        };
-        parts.iter().any(|&part| self.opaque(part, depth + 1))
+        }
     }
 
     /// The generic function, class or interface that `declaration` declares, if it has type parameters.
@@ -234,28 +237,15 @@ impl Extractor<'_> {
     }
 }
 
-fn explicit_nullish_annotation(node: P<Node>) -> bool {
-    let mut node = node;
-    while node.kind() == Kind::ParenthesizedType {
-        let Some(inner) = node.type_node() else {
-            break;
-        };
-        node = inner;
-    }
-    if is_nullish_type_node(node) {
-        return true;
-    }
-    node.kind() == Kind::UnionType
-        && node.as_union_type_node().types().nodes().iter().any(|&member| is_nullish_type_node(member))
+fn explicit_nullish_annotation(annotation: P<Node>) -> bool {
+    let annotation = ast::skip_type_parentheses(annotation);
+    is_nullish_type_node(annotation)
+        || (annotation.kind() == Kind::UnionType
+            && annotation.as_union_type_node().types().nodes().iter().any(|&member| is_nullish_type_node(member)))
 }
 
-fn is_nullish_type_node(mut node: P<Node>) -> bool {
-    while node.kind() == Kind::ParenthesizedType {
-        let Some(inner) = node.type_node() else {
-            break;
-        };
-        node = inner;
-    }
+fn is_nullish_type_node(node: P<Node>) -> bool {
+    let node = ast::skip_type_parentheses(node);
     match node.kind() {
         Kind::NullKeyword | Kind::UndefinedKeyword => true,
         Kind::LiteralType => node.as_literal_type_node().literal.kind() == Kind::NullKeyword,

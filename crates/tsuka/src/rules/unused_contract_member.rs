@@ -15,8 +15,8 @@ pub fn check(index: &Index) -> Vec<Finding> {
     let extended: BTreeSet<&SymbolKey> = index.interfaces.values().flat_map(|interface| &interface.extends).collect();
     let mut implementers: BTreeMap<&SymbolKey, Vec<&Class>> = BTreeMap::new();
     for &class in index.classes.values() {
-        for iface in &class.implements {
-            implementers.entry(iface).or_default().push(class);
+        for interface in &class.implements {
+            implementers.entry(interface).or_default().push(class);
         }
     }
     let mut modules: Option<Modules<'_>> = None;
@@ -99,7 +99,7 @@ fn unused_member(index: &Index, interface: &Interface, member: &Member, classes:
         )
     } else {
         (
-            format!("code uses `{name}` on the classes directly, at {}", list_locations(direct.into_iter())),
+            format!("code uses `{name}` on the classes directly, at {}", list_locations(direct)),
             format!("remove `{name}` from `{contract}`; the classes keep it"),
         )
     };

@@ -92,11 +92,12 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Command>, Stri
         Command { root: None, format: Format::Text, color: Color::Auto, options: tsuka::Options::default() };
     while let Some(arg) = args.next() {
         let (flag, inline) = match arg.split_once('=') {
-            Some((flag, value)) if flag.starts_with('-') => (flag.to_owned(), Some(value.to_owned())),
-            _ => (arg.clone(), None),
+            Some((flag, value)) if flag.starts_with('-') => (flag, Some(value)),
+            _ => (arg.as_str(), None),
         };
-        let mut value = || inline.clone().or_else(|| args.next()).ok_or_else(|| format!("`{flag}` needs a value"));
-        match flag.as_str() {
+        let mut value =
+            || inline.map(str::to_owned).or_else(|| args.next()).ok_or_else(|| format!("`{flag}` needs a value"));
+        match flag {
             "--format" => {
                 command.format = match value()?.as_str() {
                     "text" => Format::Text,
@@ -121,8 +122,8 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Command>, Stri
                 }
             }
             _ if flag.starts_with('-') => return Err(format!("unknown option `{flag}`")),
-            _ if command.root.is_none() => command.root = Some(PathBuf::from(arg)),
-            _ => return Err(format!("unexpected argument `{arg}`")),
+            _ if command.root.is_none() => command.root = Some(PathBuf::from(flag)),
+            _ => return Err(format!("unexpected argument `{flag}`")),
         }
     }
     Ok(Some(command))

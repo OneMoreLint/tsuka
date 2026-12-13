@@ -12,7 +12,7 @@ pub fn pretty(root: &Path, findings: &[Finding], color: bool) -> String {
     if findings.is_empty() {
         return String::new();
     }
-    let style = Palette::new(color);
+    let Palette { bold, bold_red, bold_cyan, bold_green, yellow, reset } = Palette::new(color);
     let mut sources: BTreeMap<&str, Option<String>> = BTreeMap::new();
     let mut out = String::new();
 
@@ -20,90 +20,30 @@ pub fn pretty(root: &Path, findings: &[Finding], color: bool) -> String {
         let at = &finding.at;
         let gutter = at.line.to_string().len().max(2);
         let pad = " ".repeat(gutter);
-
-        writeln!(
-            out,
-            "{error}error[{rule}]{reset}{bold}: {msg}{reset}",
-            error = style.bold_red,
-            rule = finding.rule,
-            bold = style.bold,
-            msg = finding.message,
-            reset = style.reset,
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "{pad}{cyan}-->{reset} {}:{}:{}",
-            at.file,
-            at.line,
-            at.column,
-            cyan = style.bold_cyan,
-            reset = style.reset,
-        )
-        .unwrap();
+        writeln!(out, "{bold_red}error[{}]{reset}{bold}: {}{reset}", finding.rule, finding.message).unwrap();
+        writeln!(out, "{pad}{bold_cyan}-->{reset} {}:{}:{}", at.file, at.line, at.column).unwrap();
 
         let source =
             sources.entry(&at.file).or_insert_with(|| std::fs::read_to_string(root.join(&at.file)).ok()).as_deref();
         if let Some(snippet) = source.and_then(|text| extract_snippet(text, at.line, at.column, at.length)) {
-            writeln!(out, "{pad} {cyan}|{reset}", cyan = style.bold_cyan, reset = style.reset).unwrap();
-            writeln!(
-                out,
-                "{cyan}{line:>gutter$} |{reset} {code}",
-                line = at.line,
-                code = snippet.line,
-                cyan = style.bold_cyan,
-                reset = style.reset,
-            )
-            .unwrap();
-            writeln!(
-                out,
-                "{pad} {cyan}|{reset} {indent}{red}{carets}{reset}",
-                indent = " ".repeat(snippet.offset),
-                carets = "^".repeat(snippet.width),
-                cyan = style.bold_cyan,
-                red = style.bold_red,
-                reset = style.reset,
-            )
-            .unwrap();
+            let (indent, carets) = (" ".repeat(snippet.offset), "^".repeat(snippet.width));
+            writeln!(out, "{pad} {bold_cyan}|{reset}").unwrap();
+            writeln!(out, "{bold_cyan}{:>gutter$} |{reset} {}", at.line, snippet.line).unwrap();
+            writeln!(out, "{pad} {bold_cyan}|{reset} {indent}{bold_red}{carets}{reset}").unwrap();
         }
 
         for evidence in &finding.evidence {
-            writeln!(out, "{pad} {cyan}= evidence:{reset} {evidence}", cyan = style.bold_cyan, reset = style.reset,)
-                .unwrap();
+            writeln!(out, "{pad} {bold_cyan}= evidence:{reset} {evidence}").unwrap();
         }
-        writeln!(
-            out,
-            "{pad} {cyan}={reset} {green}fix:{reset} {}",
-            finding.fix,
-            cyan = style.bold_cyan,
-            green = style.bold_green,
-            reset = style.reset,
-        )
-        .unwrap();
-        writeln!(
-            out,
-            "{pad} {cyan}={reset} {yellow}legit if:{reset} {}",
-            finding.legit_if,
-            cyan = style.bold_cyan,
-            yellow = style.yellow,
-            reset = style.reset,
-        )
-        .unwrap();
+        writeln!(out, "{pad} {bold_cyan}={reset} {bold_green}fix:{reset} {}", finding.fix).unwrap();
+        writeln!(out, "{pad} {bold_cyan}={reset} {yellow}legit if:{reset} {}", finding.legit_if).unwrap();
         out.push('\n');
     }
 
     let finding_word = if findings.len() == 1 { "finding" } else { "findings" };
     let file_word = if sources.len() == 1 { "file" } else { "files" };
-    writeln!(
-        out,
-        "{red}{} {finding_word}{reset}{bold} in {} {file_word}{reset}",
-        findings.len(),
-        sources.len(),
-        red = style.bold_red,
-        bold = style.bold,
-        reset = style.reset,
-    )
-    .unwrap();
+    writeln!(out, "{bold_red}{} {finding_word}{reset}{bold} in {} {file_word}{reset}", findings.len(), sources.len())
+        .unwrap();
     out
 }
 
@@ -157,9 +97,7 @@ fn extract_snippet(source: &str, line: u32, column: u32, length: u32) -> Option<
             vis_start = Some(vis_len);
         }
         if ch == '\t' {
-            for _ in 0..TAB_WIDTH {
-                expanded.push(' ');
-            }
+            expanded.extend(std::iter::repeat_n(' ', TAB_WIDTH));
             vis_len += TAB_WIDTH;
         } else if ch != '\r' {
             expanded.push(ch);

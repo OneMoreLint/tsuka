@@ -303,15 +303,20 @@ pub struct Call {
     pub at: Location,
     /// Arguments up to the first spread; with a spread, the arguments after it are unknown.
     pub args: Vec<Arg>,
-    /// Per argument: the parameter admits `null` or `undefined`, and so may the argument's type.
-    pub maybe_nullish: Vec<bool>,
-    /// Per argument: the parameter has a default value, and the argument may be `undefined` at run time.
-    pub maybe_undefined: Vec<bool>,
     pub spread: bool,
 }
 
 #[derive(Debug)]
-pub enum Arg {
+pub struct Arg {
+    pub value: ArgValue,
+    /// The parameter admits `null` or `undefined`, and so may the argument's type.
+    pub maybe_nullish: bool,
+    /// The parameter has a default value, and the argument may be `undefined` at run time.
+    pub maybe_undefined: bool,
+}
+
+#[derive(Debug)]
+pub enum ArgValue {
     /// A literal, as written.
     Literal(String),
     /// A module-level `const` or an enum member, and how the call writes it.
@@ -323,12 +328,12 @@ pub enum Arg {
 }
 
 /// Two constants are equal if they are the same declaration, however the calls write them.
-impl PartialEq for Arg {
+impl PartialEq for ArgValue {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Arg::Literal(a), Arg::Literal(b)) => a == b,
-            (Arg::Constant { key: a, .. }, Arg::Constant { key: b, .. }) => a == b,
-            (Arg::Other, Arg::Other) => true,
+            (ArgValue::Literal(a), ArgValue::Literal(b)) => a == b,
+            (ArgValue::Constant { key: a, .. }, ArgValue::Constant { key: b, .. }) => a == b,
+            (ArgValue::Other, ArgValue::Other) => true,
             _ => false,
         }
     }
