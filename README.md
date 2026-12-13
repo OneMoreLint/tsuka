@@ -7,6 +7,15 @@
 </p>
 
 <p align="center">
+  <a href="https://www.npmjs.com/package/@onemorelint/tsuka"><img src="https://img.shields.io/npm/v/@onemorelint/tsuka" alt="npm version"></a>
+  <a href="https://www.npmjs.com/package/@onemorelint/tsuka"><img src="https://img.shields.io/npm/dm/@onemorelint/tsuka" alt="npm downloads"></a>
+  <a href="https://github.com/OneMoreLint/tsuka/actions/workflows/ci.yml"><img src="https://github.com/OneMoreLint/tsuka/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="#install--usage"><img src="https://img.shields.io/badge/prebuilt-macOS%20%7C%20Linux%20%7C%20Windows-2f81f7" alt="Prebuilt for macOS, Linux and Windows"></a>
+  <a href="#using-with-coding-agents"><img src="https://img.shields.io/badge/agent%20plugin-Claude%20Code%20%7C%20Codex%20%7C%20Antigravity-8a63d2" alt="Agent plugin for Claude Code, Codex and Antigravity"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
+</p>
+
+<p align="center">
   <a href="#install--usage">Install &amp; Usage</a> &nbsp;·&nbsp;
   <a href="#why-tsuka">Why tsuka?</a> &nbsp;·&nbsp;
   <a href="#rules">Rules (12)</a> &nbsp;·&nbsp;
@@ -38,6 +47,8 @@ error[overwide-contract]: `user` of `greet` admits `null` or `undefined`, but no
 ---
 
 ## Install & Usage
+
+> Writing code with an AI agent? Install the [OneMoreLint agent plugin](#agent-plugin) and run `/onemorelint:setup`: it sets tsuka up for you, and the agent then fixes what tsuka finds after every change.
 
 ### 1. Run directly with `npx` (recommended)
 
@@ -272,9 +283,31 @@ Lines and columns are 1-based, columns count UTF-16 code units, and `end_column`
 
 Each result carries the finding's fingerprint as `partialFingerprints["tsuka/v1"]`, so code scanning keeps tracking an alert when the lines around it move.
 
-### Using with coding agents
+---
+
+## Using with coding agents
 
 `tsuka` is designed to sit inside an agent's verification loop right next to `tsc` and tests. When piped (non-TTY), it strips ANSI escapes and keeps compact source snippets. Agents that parse output should use `--format json`: every finding carries `evidence`, `fix`, `legit_if`, the `suppress` comment to use when `legit_if` holds, and a `docs_url`, so the agent can fix the structure instead of guessing.
+
+### Agent plugin
+
+If agents write your code, install the [OneMoreLint agent plugin](https://github.com/OneMoreLint/agent-plugins) next to tsuka. It works in Claude Code, Codex and Antigravity, and one install covers tsuka, korsai and kotachi:
+
+```bash
+# Claude Code
+claude plugin install onemorelint --marketplace OneMoreLint/agent-plugins
+# Codex
+codex plugin marketplace add OneMoreLint/agent-plugins && codex plugin add onemorelint@onemorelint
+# Antigravity
+agy plugin install https://github.com/OneMoreLint/agent-plugins
+```
+
+- `/onemorelint:setup` adds tsuka to the project as a dev dependency, with the package manager that your lockfile names, and runs it once.
+- After the agent changes TypeScript code, the plugin's `lint` skill runs tsuka, makes the change that each finding's `fix` names, and suppresses a finding only when its `legit_if` holds, with a reason. When it cannot tell, it asks you. It never moves findings into a baseline or turns rules off in `tsuka.toml` unless you ask.
+
+In Codex and Antigravity, ask in plain words: "set up tsuka", "lint this for slop".
+
+### Without the plugin
 
 Drop this into your `AGENTS.md` or `CLAUDE.md`:
 
