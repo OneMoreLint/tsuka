@@ -6,6 +6,8 @@ All notable changes to `tsuka` are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-13
+
 ### Added
 
 - Inline suppressions with a required reason: `// tsuka-ignore[<rule>]: <reason>` silences the finding on the next line of code (or on its own line after code), and `// tsuka-ignore-file[<rule>]: <reason>` silences the rule in the whole file. A comment without a reason or with an unknown rule is ignored with a note, and so is one that no longer silences anything.
@@ -67,7 +69,8 @@ All notable changes to `tsuka` are documented here. The format follows
 - Closed-world public-API awareness reading `package.json` entry points (`exports`, `main`, `module`, `types`, `typings`) across single packages and monorepo workspaces.
 - Prebuilt native binaries via `@onemorelint/tsuka` on npm (`npx @onemorelint/tsuka check`) and GitHub Releases for macOS (arm64, x64), Linux (x64, arm64 glibc), and Windows (x64).
 
-[unreleased]: https://github.com/OneMoreLint/tsuka/compare/v0.1.2...HEAD
+[unreleased]: https://github.com/OneMoreLint/tsuka/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/OneMoreLint/tsuka/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/OneMoreLint/tsuka/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/OneMoreLint/tsuka/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/OneMoreLint/tsuka/releases/tag/v0.1.0
