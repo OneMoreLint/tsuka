@@ -107,18 +107,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: aarch64-apple-darwin
-            pkg: darwin-arm64
-            os: macos-latest
-            archive: tar.gz
-            binary: tsuka
-            native: true
-          - target: x86_64-apple-darwin
-            pkg: darwin-x64
-            os: macos-latest
-            archive: tar.gz
-            binary: tsuka
-            native: false
           - target: x86_64-unknown-linux-gnu
             pkg: linux-x64-gnu
             os: ubuntu-22.04
@@ -211,13 +199,126 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # macOS hosted runners occasionally stall in queue; build both darwin targets on one runner and
+  # treat the job as optional so a 5-minute queue stall never blocks a release.
+  build-macos:
+    name: Build (macOS)
+    needs: prepare
+    runs-on: macos-latest
+    continue-on-error: true
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.base_sha }}
+
+      - name: Apply stamped version manifests
+        uses: actions/download-artifact@v8
+        with:
+          name: release-patch
+          path: .
+
+      - name: Install Rust toolchain and macOS targets
+        shell: bash
+        run: |
+          rustup show active-toolchain
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-universal
+
+      - name: Build macOS arm64 and x64 binaries
+        shell: bash
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin --bin tsuka
+          cargo build --release --locked --target x86_64-apple-darwin --bin tsuka
+
+      - name: Smoke test arm64 binary
+        shell: bash
+        run: |
+          ACTUAL=$("target/aarch64-apple-darwin/release/tsuka" --version | tr -d '\r')
+          EXPECTED="tsuka ${{ inputs.version }}"
+          echo "Binary reported: ${ACTUAL}"
+          test "${ACTUAL}" = "${EXPECTED}"
+
+      - name: Package macOS archives
+        shell: bash
+        run: |
+          tar -czf tsuka-aarch64-apple-darwin.tar.gz -C target/aarch64-apple-darwin/release tsuka
+          tar -czf tsuka-x86_64-apple-darwin.tar.gz -C target/x86_64-apple-darwin/release tsuka
+
+      - name: Upload darwin-arm64 binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: bin-darwin-arm64
+          path: target/aarch64-apple-darwin/release/tsuka
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload darwin-x64 binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: bin-darwin-x64
+          path: target/x86_64-apple-darwin/release/tsuka
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload darwin-arm64 archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: archive-aarch64-apple-darwin
+          path: tsuka-aarch64-apple-darwin.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload darwin-x64 archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: archive-x86_64-apple-darwin
+          path: tsuka-x86_64-apple-darwin.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
   publish-release:
     name: Commit, tag & GitHub Release
     needs: [prepare, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     steps:
+      - name: Wait for optional macOS build (up to 5m queue)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          queue_deadline=$((SECONDS + 300))
+          build_deadline=$((SECONDS + 600))
+          while true; do
+            info=$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs" \
+              --jq '.jobs[] | select(.name == "Build (macOS)") | "\(.status) \(.conclusion // "")"' | head -n1 || true)
+            status="${info%% *}"
+            conclusion="${info#* }"
+            echo "Build (macOS): status=${status:-pending} conclusion=${conclusion:-none}"
+            if [ "${status}" = "completed" ]; then
+              if [ "${conclusion}" != "success" ]; then
+                echo "::warning::Optional Build (macOS) finished with ${conclusion}; releasing without macOS binaries."
+              fi
+              break
+            fi
+            if [ "${status}" = "in_progress" ]; then
+              if [ "${SECONDS}" -ge "${build_deadline}" ]; then
+                echo "::warning::Optional Build (macOS) exceeded wait budget; releasing without macOS binaries."
+                break
+              fi
+            elif [ "${SECONDS}" -ge "${queue_deadline}" ]; then
+              echo "::warning::macOS runner was not acquired within 5 minutes; releasing without macOS binaries."
+              break
+            fi
+            sleep 15
+          done
+
       - uses: actions/checkout@v7
         with:
           ref: main
@@ -345,6 +446,10 @@ jobs:
           }
 
           for pkg in darwin-arm64 darwin-x64 linux-x64-gnu linux-arm64-gnu win32-x64; do
+            if [ ! -d "dist-npm/${pkg}" ]; then
+              echo "Skipping ${pkg} (not built)"
+              continue
+            fi
             publish_pkg "dist-npm/${pkg}"
           done
 

@@ -12,6 +12,7 @@ const TARGETS = [
     os: ["darwin"],
     cpu: ["arm64"],
     binary: "tsuka",
+    optional: true,
     description: "macOS arm64 binary for @onemorelint/tsuka",
   },
   {
@@ -19,6 +20,7 @@ const TARGETS = [
     os: ["darwin"],
     cpu: ["x64"],
     binary: "tsuka",
+    optional: true,
     description: "macOS x64 binary for @onemorelint/tsuka",
   },
   {
@@ -84,11 +86,17 @@ function main() {
     url: mainPkg.repository.url,
   };
 
+  const builtTargets = [];
   for (const target of TARGETS) {
     const srcBinary = path.join(artifactsDir, `bin-${target.pkg}`, target.binary);
     if (!fs.existsSync(srcBinary)) {
+      if (target.optional) {
+        console.warn(`Skipping optional target ${target.pkg} (binary not built: ${srcBinary})`);
+        continue;
+      }
       throw new Error(`Missing built binary for ${target.pkg}: ${srcBinary}`);
     }
+    builtTargets.push(target);
 
     const pkgDir = path.join(outDir, target.pkg);
     const binDir = path.join(pkgDir, "bin");
@@ -127,7 +135,7 @@ function main() {
 
   mainPkg.version = version;
   mainPkg.optionalDependencies = Object.fromEntries(
-    TARGETS.map((t) => [`@onemorelint/tsuka-${t.pkg}`, version])
+    builtTargets.map((t) => [`@onemorelint/tsuka-${t.pkg}`, version])
   );
   writeJson(path.join(mainOutDir, "package.json"), mainPkg);
 
@@ -151,7 +159,7 @@ function main() {
   fs.writeFileSync(path.join(mainOutDir, "README.md"), readme, "utf8");
 
   console.log(
-    `Prepared @onemorelint/tsuka@${version} and ${TARGETS.length} platform packages in ${outDir}`
+    `Prepared @onemorelint/tsuka@${version} and ${builtTargets.length} platform packages in ${outDir}`
   );
 }
 
