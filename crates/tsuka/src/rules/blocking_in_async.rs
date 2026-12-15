@@ -151,7 +151,10 @@ fn find_transitive<'a, 'b>(
     None
 }
 
-fn report_direct(callable: &AsyncCallable, calls: &[&BlockingCall]) -> Finding {
+const LEGIT_IF: &str =
+    "this runs once during startup or in a short-lived CLI script where blocking the event loop is fine";
+
+fn format_calls(calls: &[&BlockingCall]) -> (String, String) {
     let names: BTreeSet<&str> = calls.iter().map(|c| c.call).collect();
     let alts: Vec<String> = calls
         .iter()
@@ -160,6 +163,11 @@ fn report_direct(callable: &AsyncCallable, calls: &[&BlockingCall]) -> Finding {
         .into_iter()
         .map(|(sync, alt)| format!("`{sync}` → `{alt}`"))
         .collect();
+    (list_names(names), alts.join(", "))
+}
+
+fn report_direct(callable: &AsyncCallable, calls: &[&BlockingCall]) -> Finding {
+    let (names, alts) = format_calls(calls);
     let mut evidence: Vec<String> = calls
         .iter()
         .take(3)
@@ -172,11 +180,10 @@ fn report_direct(callable: &AsyncCallable, calls: &[&BlockingCall]) -> Finding {
         rule: RULE,
         key: key(&callable.key.file, &callable.key.name),
         at: callable.at.clone(),
-        message: format!("async `{}` calls blocking API directly: {}", callable.key.name, list_names(names)),
+        message: format!("async `{}` calls blocking API directly: {names}", callable.key.name),
         evidence,
-        fix: format!("in `{}`, switch to the async equivalents ({})", callable.key.name, alts.join(", ")),
-        legit_if: "this runs once during startup or in a short-lived CLI script where blocking the event loop is fine"
-            .to_owned(),
+        fix: format!("in `{}`, switch to the async equivalents ({alts})", callable.key.name),
+        legit_if: LEGIT_IF.to_owned(),
         autofix: Vec::new(),
     }
 }
@@ -189,14 +196,7 @@ fn report_transitive(
     chain: &[&SymbolKey],
     calls: &[&BlockingCall],
 ) -> Finding {
-    let names: BTreeSet<&str> = calls.iter().map(|c| c.call).collect();
-    let alts: Vec<String> = calls
-        .iter()
-        .map(|c| (c.call, c.async_alt))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(|(sync, alt)| format!("`{sync}` → `{alt}`"))
-        .collect();
+    let (names, alts) = format_calls(calls);
     let chain_str = chain.iter().map(|k| k.name.as_str()).collect::<Vec<_>>().join(" → ");
     let mut evidence = vec![
         format!("reached from async callers: {}", list_names(callers.iter().copied())),
@@ -212,15 +212,10 @@ fn report_transitive(
         rule: RULE,
         key: key(&leaf.file, &leaf.name),
         at: first.from_at.clone().unwrap_or_else(|| first.at.clone()),
-        message: format!(
-            "sync `{}` blocks the event loop via {} when called from async code",
-            leaf.name,
-            list_names(names)
-        ),
+        message: format!("sync `{}` blocks the event loop via {names} when called from async code", leaf.name),
         evidence,
-        fix: format!("make `{}` async and use the async equivalents ({})", leaf.name, alts.join(", ")),
-        legit_if: "this runs once during startup or in a short-lived CLI script where blocking the event loop is fine"
-            .to_owned(),
+        fix: format!("make `{}` async and use the async equivalents ({alts})", leaf.name),
+        legit_if: LEGIT_IF.to_owned(),
         autofix: Vec::new(),
     }
 }

@@ -913,12 +913,7 @@ fn compared_name(node: P<Node>) -> Option<String> {
 fn enclosing_top_level_var(mut node: P<Node>) -> Option<P<Node>> {
     while let Some(parent) = node.parent() {
         if parent.kind() == Kind::VariableDeclaration {
-            let is_top = parent
-                .parent()
-                .and_then(|list| list.parent())
-                .and_then(|stmt| stmt.parent())
-                .is_some_and(|scope| scope.kind() == Kind::SourceFile);
-            return is_top.then_some(parent);
+            return super::is_top_level_var(parent).then_some(parent);
         }
         node = parent;
     }

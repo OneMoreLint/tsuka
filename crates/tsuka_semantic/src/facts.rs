@@ -99,8 +99,6 @@ pub struct FileFacts {
 pub struct CallEdge {
     pub from: SymbolKey,
     pub to: SymbolKey,
-    pub at: Location,
-    pub from_async: bool,
     /// True when `to` is declared `async`.
     pub to_async: bool,
 }
@@ -138,19 +136,9 @@ pub struct Stub {
     pub is_default_or_route_export: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConfigKind {
-    ZodSchema,
-    Interface,
-    TypeAlias,
-    Class,
-}
-
 #[derive(Clone, Debug)]
 pub struct ConfigType {
     pub key: SymbolKey,
-    pub at: Location,
-    pub kind: ConfigKind,
     /// True when the type's name carries a configuration suffix (`*Config`, `*Settings`, `*Options`, etc.).
     pub config_named: bool,
     pub fields: Vec<ConfigField>,
@@ -406,8 +394,6 @@ pub struct MethodForward {
     pub field: SymbolKey,
     pub target_owner: SymbolKey,
     pub target_method: String,
-    /// True when the field's type specializes a generic `target_owner` with concrete type arguments (`Repo<User>`).
-    pub specializes_owner: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

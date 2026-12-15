@@ -15,9 +15,7 @@ impl Extractor<'_> {
     /// Records functions and class methods whose whole body is an empty or constant stub and that carry comments
     /// nearby (the rule decides whether any comment calls it a placeholder).
     pub(super) fn stub(&mut self, declaration: P<Node>, function: P<Node>, owner: StubOwner) {
-        if self.facts.test
-            || self.facts.support
-            || self.facts.generated
+        if !self.is_production()
             || ast::is_deprecated_declaration(declaration)
             || ast::has_syntactic_modifier(declaration, ModifierFlags::Abstract)
             || ast::has_syntactic_modifier(declaration, ModifierFlags::Ambient)

@@ -2,8 +2,8 @@ use tsrs_ast::{self as ast, Kind, Node, NodeFlags};
 use tsrs_checker::types::TypeFlags;
 use tsrs_core::P;
 
-use super::{Extractor, declared_in_libs, key_of_declaration, location, source_text};
-use crate::facts::{ConfigField, ConfigKind, ConfigLoad, ConfigType, SymbolKey};
+use super::{Extractor, declared_in_libs, is_top_level_var, key_of_declaration, location, source_text};
+use crate::facts::{ConfigField, ConfigLoad, ConfigType, SymbolKey};
 
 const CONFIG_SUFFIXES: &[&str] = &[
     "Config",
@@ -38,24 +38,8 @@ impl Extractor<'_> {
         let Some(key) = key_of_declaration(self.root, interface) else {
             return;
         };
-        let mut fields = Vec::new();
-        for &member in interface.members() {
-            if member.kind() == Kind::PropertySignature
-                && let Some(field) = self.config_field(member)
-            {
-                fields.push(field);
-            }
-        }
-        if !fields.is_empty() {
-            let config_named = is_config_name(&key.name);
-            self.facts.config_types.push(ConfigType {
-                at: location(self.root, interface.name().unwrap_or(interface)),
-                key,
-                kind: ConfigKind::Interface,
-                config_named,
-                fields,
-            });
-        }
+        let fields = self.property_signature_fields(interface.members());
+        self.push_config_type(key, fields);
     }
 
     pub(super) fn config_type_alias(&mut self, alias: P<Node>) {
@@ -72,24 +56,8 @@ impl Extractor<'_> {
         let Some(key) = key_of_declaration(self.root, alias) else {
             return;
         };
-        let mut fields = Vec::new();
-        for &member in body.members() {
-            if member.kind() == Kind::PropertySignature
-                && let Some(field) = self.config_field(member)
-            {
-                fields.push(field);
-            }
-        }
-        if !fields.is_empty() {
-            let config_named = is_config_name(&key.name);
-            self.facts.config_types.push(ConfigType {
-                at: location(self.root, alias.name().unwrap_or(alias)),
-                key,
-                kind: ConfigKind::TypeAlias,
-                config_named,
-                fields,
-            });
-        }
+        let fields = self.property_signature_fields(body.members());
+        self.push_config_type(key, fields);
     }
 
     pub(super) fn config_class(&mut self, class: P<Node>) {
@@ -121,31 +89,14 @@ impl Extractor<'_> {
                 _ => {}
             }
         }
-        if !fields.is_empty() {
-            let config_named = is_config_name(&key.name);
-            self.facts.config_types.push(ConfigType {
-                at: location(self.root, class.name().unwrap_or(class)),
-                key,
-                kind: ConfigKind::Class,
-                config_named,
-                fields,
-            });
-        }
+        self.push_config_type(key, fields);
     }
 
     /// Detects module-level `const AppConfigSchema = z.object({ ... })` (including chained `.strict()` / `.partial()`).
     pub(super) fn config_zod_schema(&mut self, declaration: P<Node>) {
         // Explicit `z.ZodType<SomeInterface>` annotations mean parsed values carry `SomeInterface`'s field symbols,
         // not the object literal's property assignments; `config_load_call` tracks `SomeInterface` directly.
-        if declaration.type_node().is_some() {
-            return;
-        }
-        let is_top_level = declaration
-            .parent()
-            .and_then(|list| list.parent())
-            .and_then(|stmt| stmt.parent())
-            .is_some_and(|scope| scope.kind() == Kind::SourceFile);
-        if !is_top_level {
+        if declaration.type_node().is_some() || !is_top_level_var(declaration) {
             return;
         }
         let Some(init) = declaration.initializer() else {
@@ -168,7 +119,12 @@ impl Extractor<'_> {
             let Some(field_key) = key_of_declaration(self.root, prop) else {
                 continue;
             };
-            let nested = prop.initializer().map(|expr| self.zod_nested_targets(expr)).unwrap_or_default();
+            let nested = prop
+                .initializer()
+                .and_then(|expr| self.resolve_chained_ident_decl(expr))
+                .and_then(|decl| key_of_declaration(self.root, decl))
+                .into_iter()
+                .collect();
             fields.push(ConfigField {
                 key: field_key,
                 at: location(self.root, name),
@@ -176,22 +132,13 @@ impl Extractor<'_> {
                 nested,
             });
         }
-        if !fields.is_empty() {
-            let config_named = is_config_name(&key.name);
-            self.facts.config_types.push(ConfigType {
-                at: location(self.root, declaration.name().unwrap_or(declaration)),
-                key,
-                kind: ConfigKind::ZodSchema,
-                config_named,
-                fields,
-            });
-        }
+        self.push_config_type(key, fields);
     }
 
     /// Records production calls that load or parse a configuration type (`ConfigSchema.parse(...)`,
     /// `loadConfig<AppConfig>()`, `toml.parse(...)`, `envalid.cleanEnv(...)`, etc.).
     pub(super) fn config_load_call(&mut self, call: P<Node>) {
-        if self.facts.test || self.facts.support || self.facts.generated {
+        if !self.is_production() {
             return;
         }
         let Some(callee) = call.expression().map(ast::skip_parentheses) else {
@@ -201,7 +148,8 @@ impl Extractor<'_> {
         if callee.kind() == Kind::PropertyAccessExpression
             && callee.name().is_some_and(|name| ZOD_PARSE_METHODS.contains(&name.text()))
             && let Some(receiver) = callee.expression()
-            && let Some(schema_decl) = self.resolve_schema_receiver_decl(receiver)
+            && let Some(schema_decl) =
+                self.resolve_chained_ident_decl(receiver).filter(|d| d.kind() == Kind::VariableDeclaration)
         {
             let strong_source = call.arguments().first().is_some_and(|&arg| is_env_or_config_input(arg));
             if let Some(type_node) = schema_decl.type_node() {
@@ -227,7 +175,7 @@ impl Extractor<'_> {
 
     /// Records `JSON.parse(...) as AppConfig` / `yaml.parse(...) as AppConfig` assertions in production code.
     pub(super) fn config_load_assertion(&mut self, node: P<Node>) {
-        if self.facts.test || self.facts.support || self.facts.generated {
+        if !self.is_production() {
             return;
         }
         let Some(expr) = node.expression().map(ast::skip_parentheses) else {
@@ -332,44 +280,27 @@ impl Extractor<'_> {
         None
     }
 
-    fn zod_nested_targets(&mut self, expr: P<Node>) -> Vec<SymbolKey> {
-        let mut out = Vec::new();
+    fn property_signature_fields(&mut self, members: &[P<Node>]) -> Vec<ConfigField> {
+        members
+            .iter()
+            .filter(|member| member.kind() == Kind::PropertySignature)
+            .filter_map(|&member| self.config_field(member))
+            .collect()
+    }
+
+    fn push_config_type(&mut self, key: SymbolKey, fields: Vec<ConfigField>) {
+        if !fields.is_empty() {
+            let config_named = is_config_name(&key.name);
+            self.facts.config_types.push(ConfigType { key, config_named, fields });
+        }
+    }
+
+    fn resolve_chained_ident_decl(&mut self, expr: P<Node>) -> Option<P<Node>> {
         let mut cur = ast::skip_parentheses(expr);
         for _ in 0..6 {
             match cur.kind() {
                 Kind::Identifier => {
-                    if let Some(sym) = self.resolve(cur)
-                        && let Some(&decl) = sym.declarations().first()
-                        && let Some(key) = key_of_declaration(self.root, decl)
-                    {
-                        out.push(key);
-                    }
-                    break;
-                }
-                Kind::CallExpression => {
-                    if let Some(callee) = cur.expression().map(ast::skip_parentheses)
-                        && callee.kind() == Kind::PropertyAccessExpression
-                        && let Some(recv) = callee.expression()
-                    {
-                        cur = ast::skip_parentheses(recv);
-                        continue;
-                    }
-                    break;
-                }
-                _ => break,
-            }
-        }
-        out
-    }
-
-    fn resolve_schema_receiver_decl(&mut self, receiver: P<Node>) -> Option<P<Node>> {
-        let mut cur = ast::skip_parentheses(receiver);
-        for _ in 0..6 {
-            match cur.kind() {
-                Kind::Identifier => {
-                    let sym = self.resolve(cur)?;
-                    let &decl = sym.declarations().first()?;
-                    return (decl.kind() == Kind::VariableDeclaration).then_some(decl);
+                    return self.resolve(cur)?.declarations().first().copied();
                 }
                 Kind::CallExpression => {
                     let callee = cur.expression().map(ast::skip_parentheses)?;

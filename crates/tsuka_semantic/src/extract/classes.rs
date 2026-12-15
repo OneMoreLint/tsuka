@@ -232,13 +232,10 @@ impl Extractor<'_> {
         let target_owner = key_of_declaration(self.root, owner_node)?;
         let field_type = self.checker.get_type_at_location(field_access);
         let field_type = self.checker.get_non_nullable_type(field_type);
-        let specializes_owner = self.reference_arguments(field_type).iter().any(|&arg| !self.opaque(arg, 0));
-        Some(MethodForward {
-            field,
-            target_owner,
-            target_method: target_method_node.text().to_owned(),
-            specializes_owner,
-        })
+        if self.reference_arguments(field_type).iter().any(|&arg| !self.opaque(arg, 0)) {
+            return None;
+        }
+        Some(MethodForward { field, target_owner, target_method: target_method_node.text().to_owned() })
     }
 
     fn extends_error(&mut self, class: P<Type>, depth: u32) -> bool {

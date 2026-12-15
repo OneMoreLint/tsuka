@@ -39,7 +39,6 @@ pub fn check(index: &Index) -> Vec<Finding> {
                 if !member.inherited
                     && !member.is_override
                     && let Some(fwd) = &member.delegates_to
-                    && !fwd.specializes_owner
                 {
                     groups
                         .entry((&fwd.field, &fwd.target_owner))

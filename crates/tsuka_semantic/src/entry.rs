@@ -69,11 +69,7 @@ pub(crate) fn public_declarations(
         let manifest =
             serde_json::from_str::<Value>(&text).map_err(|source| Error::Manifest { path: manifest_path, source })?;
         if is_cli_only_manifest(&manifest) {
-            let rel = if pkg_dir == root {
-                String::new()
-            } else {
-                pkg_dir.strip_prefix(root).and_then(|rest| rest.strip_prefix('/')).unwrap_or(pkg_dir).to_owned()
-            };
+            let rel = if pkg_dir == root { String::new() } else { crate::relative(root, pkg_dir) };
             cli_only_packages.insert(rel);
         }
         let private = manifest.get("private") == Some(&Value::Bool(true));

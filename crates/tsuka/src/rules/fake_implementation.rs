@@ -95,11 +95,6 @@ pub fn check(index: &Index) -> Vec<Finding> {
             let Some(comment) = matched_comment else {
                 continue;
             };
-            // Empty `void` bodies require at least one parameter or a comment right on the function itself
-            // (already guaranteed since `class_comments` is skipped when `returns` is empty).
-            if stub.returns.is_empty() && stub.param_count == 0 && !stub.comments.iter().any(|c| is_placeholder(c)) {
-                continue;
-            }
             findings.push(report(stub, comment));
         }
     }
@@ -192,7 +187,7 @@ fn is_strong_placeholder(comment: &str) -> bool {
         .iter()
         .filter(|&&p| !matches!(p, "for now" | "temporarily" | "in production"))
         .any(|phrase| contains_phrase(&lower, phrase))
-        || ["stub", "stubs", "mock", "fake", "faked"].iter().any(|word| contains_word(&lower, word))
+        || ["stub", "stubs", "mock", "fake", "faked"].iter().any(|word| contains_phrase(&lower, word))
 }
 
 fn is_placeholder(comment: &str) -> bool {
@@ -208,11 +203,11 @@ fn is_placeholder(comment: &str) -> bool {
                 .filter(|&&p| p != "in production")
                 .any(|phrase| contains_phrase(&lower, phrase))
         {
-            return ["would", "should", "will", "needs", "must"].iter().any(|modal| contains_word(&lower, modal));
+            return ["would", "should", "will", "needs", "must"].iter().any(|modal| contains_phrase(&lower, modal));
         }
         return true;
     }
-    ["stub", "stubs", "mock", "fake", "faked", "temporary"].iter().any(|word| contains_word(&lower, word))
+    ["stub", "stubs", "mock", "fake", "faked", "temporary"].iter().any(|word| contains_phrase(&lower, word))
 }
 
 fn is_class_placeholder(comment: &str) -> bool {
@@ -224,8 +219,8 @@ fn is_class_placeholder(comment: &str) -> bool {
 }
 
 fn has_todo_marker(comment: &str) -> bool {
-    contains_word(comment, "TODO")
-        || contains_word(comment, "FIXME")
+    contains_phrase(comment, "TODO")
+        || contains_phrase(comment, "FIXME")
         || contains_phrase(&comment.to_ascii_lowercase(), "todo:")
         || contains_phrase(&comment.to_ascii_lowercase(), "fixme:")
 }
@@ -235,14 +230,6 @@ fn contains_phrase(haystack: &str, phrase: &str) -> bool {
         let before = haystack.get(..start).and_then(|s| s.chars().next_back());
         let after = haystack.get(start + phrase.len()..).and_then(|s| s.chars().next());
         !before.is_some_and(is_word_char) && (phrase.ends_with([' ', ':']) || !after.is_some_and(is_word_char))
-    })
-}
-
-fn contains_word(haystack: &str, word: &str) -> bool {
-    haystack.match_indices(word).any(|(start, _)| {
-        let before = haystack.get(..start).and_then(|s| s.chars().next_back());
-        let after = haystack.get(start + word.len()..).and_then(|s| s.chars().next());
-        !before.is_some_and(is_word_char) && !after.is_some_and(is_word_char)
     })
 }
 

@@ -113,6 +113,10 @@ struct Extractor<'a> {
 }
 
 impl Extractor<'_> {
+    pub(super) fn is_production(&self) -> bool {
+        !self.facts.test && !self.facts.support && !self.facts.generated
+    }
+
     fn visit(&mut self, node: P<Node>) {
         let mut entered: Option<(SymbolKey, Location)> = None;
         let mut entered_async: Option<bool> = None;
@@ -155,7 +159,7 @@ impl Extractor<'_> {
                     && let Some(key) = key_of_declaration(self.root, node)
                 {
                     let is_async = is_async_fn(node);
-                    if is_async && !self.facts.test && !self.facts.support && !self.facts.generated {
+                    if is_async && self.is_production() {
                         self.record_async_callable(&key, node);
                     }
                     entered = Some((key, location(self.root, node.name().unwrap_or(node))));
@@ -231,7 +235,7 @@ impl Extractor<'_> {
         let returns = self.returns(function);
         self.body_shape(declaration, function);
         self.stub(declaration, function, stubs::StubOwner::Free);
-        if is_async_fn(function) && !self.facts.test && !self.facts.support && !self.facts.generated {
+        if is_async_fn(function) && self.is_production() {
             self.record_async_callable(&key, declaration);
         }
         self.facts.functions.push(Function {
@@ -365,7 +369,7 @@ impl Extractor<'_> {
 
     /// Whether the call fixes a type argument of a generic callee to a concrete type, as typed hooks such as
     /// `useAppDispatch = () => useDispatch<AppDispatch>()` do: a direct call of the callee would not get that type.
-    pub(super) fn specializes(&mut self, call: P<Node>) -> bool {
+    fn specializes(&mut self, call: P<Node>) -> bool {
         let signature = self.checker.get_resolved_signature_exported(call);
         let arguments = self.checker.get_type_arguments_for_resolved_signature(signature);
         arguments.into_iter().any(|argument| !self.opaque(argument, 0))
@@ -413,21 +417,13 @@ impl Extractor<'_> {
         self.mutation(callee);
         let target_node = if callee.kind() == Kind::PropertyAccessExpression { callee.name() } else { Some(callee) };
         if let Some(from) = self.enclosing.clone()
-            && !self.facts.test
-            && !self.facts.support
-            && !self.facts.generated
+            && self.is_production()
             && let Some(target_node) = target_node
             && let Some(sym) = self.resolve(target_node)
             && let Some(to) = self.callable_or_method_key(sym)
         {
             let to_async = implementation(sym).and_then(callee_function_or_method).is_some_and(is_async_fn);
-            self.facts.call_edges.push(CallEdge {
-                from,
-                to,
-                at: location(self.root, call),
-                from_async: self.in_async,
-                to_async,
-            });
+            self.facts.call_edges.push(CallEdge { from, to, to_async });
         }
         let resolved = self.resolve(callee).and_then(|symbol| Some((symbol, self.callable_key(symbol)?)));
         let Some((symbol, key)) = resolved else {
@@ -571,16 +567,19 @@ impl Extractor<'_> {
             Kind::VariableDeclaration => {
                 ast::get_combined_node_flags(declaration).contains(NodeFlags::Const)
                     && declaration.initializer().is_some_and(|value| literal(ast::skip_parentheses(value)).is_some())
-                    && declaration
-                        .parent()
-                        .and_then(|list| list.parent())
-                        .and_then(|statement| statement.parent())
-                        .is_some_and(|scope| scope.kind() == Kind::SourceFile)
+                    && is_top_level_var(declaration)
             }
             _ => false,
         };
         if constant { key_of_declaration(self.root, declaration) } else { None }
     }
+}
+
+pub(super) fn is_top_level_var(decl: P<Node>) -> bool {
+    decl.parent()
+        .and_then(|list| list.parent())
+        .and_then(|statement| statement.parent())
+        .is_some_and(|scope| scope.kind() == Kind::SourceFile)
 }
 
 /// The declaration of `symbol` that a call runs: the first with a body, past overload signatures.

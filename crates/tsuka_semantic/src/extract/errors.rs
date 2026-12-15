@@ -8,7 +8,7 @@ use crate::facts::{ErrorTextCheck, SymbolKey, TextMatchMethod, ThrownError};
 
 impl Extractor<'_> {
     pub(super) fn throw_statement(&mut self, stmt: P<Node>) {
-        if self.facts.test || self.facts.support || self.facts.generated {
+        if !self.is_production() {
             return;
         }
         let expr = stmt.as_throw_statement().expression();
@@ -18,7 +18,7 @@ impl Extractor<'_> {
     }
 
     pub(super) fn promise_reject_call(&mut self, call: P<Node>) {
-        if self.facts.test || self.facts.support || self.facts.generated {
+        if !self.is_production() {
             return;
         }
         let Some(callee) = call.expression().map(ast::skip_parentheses) else {
@@ -38,7 +38,7 @@ impl Extractor<'_> {
     }
 
     pub(super) fn try_statement(&mut self, try_stmt: P<Node>) {
-        if self.facts.test || self.facts.support || self.facts.generated {
+        if !self.is_production() {
             return;
         }
         let data = try_stmt.as_try_statement();
@@ -52,20 +52,12 @@ impl Extractor<'_> {
         let Some(param_key) = key_of_declaration(self.root, var_decl) else {
             return;
         };
-        let mut try_callees = Vec::new();
-        let mut inline_throws = Vec::new();
-        self.collect_try_sources(data.try_block, &mut try_callees, &mut inline_throws);
-        try_callees.sort();
-        try_callees.dedup();
-        if try_callees.is_empty() && inline_throws.is_empty() {
-            return;
-        }
-        self.scan_catch_body(param_key, catch_data.block, &try_callees, &inline_throws);
+        self.scan_catch_body(data.try_block, param_key, catch_data.block);
     }
 
     /// Handles `someCall().catch((e) => { if (e.message.includes("...")) ... })`.
     pub(super) fn dot_catch_call(&mut self, call: P<Node>) {
-        if self.facts.test || self.facts.support || self.facts.generated {
+        if !self.is_production() {
             return;
         }
         let Some(callee) = call.expression().map(ast::skip_parentheses) else {
@@ -94,15 +86,7 @@ impl Extractor<'_> {
         let Some(body) = handler.body() else {
             return;
         };
-        let mut try_callees = Vec::new();
-        let mut inline_throws = Vec::new();
-        self.collect_try_sources(receiver, &mut try_callees, &mut inline_throws);
-        try_callees.sort();
-        try_callees.dedup();
-        if try_callees.is_empty() && inline_throws.is_empty() {
-            return;
-        }
-        self.scan_catch_body(param_key, body, &try_callees, &inline_throws);
+        self.scan_catch_body(receiver, param_key, body);
     }
 
     fn extract_thrown(&mut self, expr: P<Node>, site: P<Node>) -> Option<ThrownError> {
@@ -169,17 +153,19 @@ impl Extractor<'_> {
         });
     }
 
-    fn scan_catch_body(
-        &mut self,
-        catch_param: SymbolKey,
-        body: P<Node>,
-        try_callees: &[SymbolKey],
-        inline_throws: &[ThrownError],
-    ) {
+    fn scan_catch_body(&mut self, source: P<Node>, catch_param: SymbolKey, body: P<Node>) {
+        let mut try_callees = Vec::new();
+        let mut inline_throws = Vec::new();
+        self.collect_try_sources(source, &mut try_callees, &mut inline_throws);
+        try_callees.sort();
+        try_callees.dedup();
+        if try_callees.is_empty() && inline_throws.is_empty() {
+            return;
+        }
         // Maps local variable SymbolKey -> `case_insensitive` flag if derived from catch error text.
         let mut text_vars: BTreeMap<SymbolKey, bool> = BTreeMap::new();
         self.collect_text_vars(body, &catch_param, &mut text_vars);
-        self.find_error_checks(body, &catch_param, &text_vars, try_callees, inline_throws);
+        self.find_error_checks(body, &catch_param, &text_vars, &try_callees, &inline_throws);
     }
 
     fn collect_text_vars(&mut self, node: P<Node>, catch_param: &SymbolKey, text_vars: &mut BTreeMap<SymbolKey, bool>) {
@@ -207,20 +193,8 @@ impl Extractor<'_> {
         try_callees: &[SymbolKey],
         inline_throws: &[ThrownError],
     ) {
-        match node.kind() {
-            Kind::CallExpression => {
-                if let Some((method, needle, ci)) = self.check_text_call(node, catch_param, text_vars) {
-                    self.facts.error_text_checks.push(ErrorTextCheck {
-                        at: location(self.root, node),
-                        method,
-                        needle,
-                        case_insensitive: ci,
-                        try_callees: try_callees.to_vec(),
-                        inline_throws: inline_throws.to_vec(),
-                        holder: self.enclosing.clone(),
-                    });
-                }
-            }
+        let matched = match node.kind() {
+            Kind::CallExpression => self.check_text_call(node, catch_param, text_vars),
             Kind::BinaryExpression => {
                 let data = node.as_binary_expression();
                 if matches!(
@@ -231,24 +205,15 @@ impl Extractor<'_> {
                         | Kind::ExclamationEqualsEqualsToken
                 ) {
                     let (left, right) = (data.left, data.right.get());
-                    let matched = if let Some(ci) = self.error_text_expr(left, catch_param, text_vars) {
-                        string_literal(right).map(|needle| (needle, ci))
+                    if let Some(ci) = self.error_text_expr(left, catch_param, text_vars) {
+                        string_literal(right).map(|needle| (TextMatchMethod::Equals, needle, ci))
                     } else if let Some(ci) = self.error_text_expr(right, catch_param, text_vars) {
-                        string_literal(left).map(|needle| (needle, ci))
+                        string_literal(left).map(|needle| (TextMatchMethod::Equals, needle, ci))
                     } else {
                         None
-                    };
-                    if let Some((needle, ci)) = matched {
-                        self.facts.error_text_checks.push(ErrorTextCheck {
-                            at: location(self.root, node),
-                            method: TextMatchMethod::Equals,
-                            needle,
-                            case_insensitive: ci,
-                            try_callees: try_callees.to_vec(),
-                            inline_throws: inline_throws.to_vec(),
-                            holder: self.enclosing.clone(),
-                        });
                     }
+                } else {
+                    None
                 }
             }
             Kind::CaseClause => {
@@ -257,18 +222,23 @@ impl Extractor<'_> {
                     && let Some(ci) = self.error_text_expr(expr, catch_param, text_vars)
                     && let Some(needle) = node.expression().and_then(string_literal)
                 {
-                    self.facts.error_text_checks.push(ErrorTextCheck {
-                        at: location(self.root, node),
-                        method: TextMatchMethod::Equals,
-                        needle,
-                        case_insensitive: ci,
-                        try_callees: try_callees.to_vec(),
-                        inline_throws: inline_throws.to_vec(),
-                        holder: self.enclosing.clone(),
-                    });
+                    Some((TextMatchMethod::Equals, needle, ci))
+                } else {
+                    None
                 }
             }
-            _ => {}
+            _ => None,
+        };
+        if let Some((method, needle, case_insensitive)) = matched {
+            self.facts.error_text_checks.push(ErrorTextCheck {
+                at: location(self.root, node),
+                method,
+                needle,
+                case_insensitive,
+                try_callees: try_callees.to_vec(),
+                inline_throws: inline_throws.to_vec(),
+                holder: self.enclosing.clone(),
+            });
         }
         if ast::is_function_like(node) || ast::is_class_like(node) {
             return;
