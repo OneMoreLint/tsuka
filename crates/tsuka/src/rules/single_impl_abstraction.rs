@@ -17,8 +17,8 @@ pub fn check(index: &Index) -> Vec<Finding> {
         if let Some(base) = &class.extends {
             implementers.entry(base).or_default().push(class);
         }
-        for interface in &class.implements {
-            implementers.entry(interface).or_default().push(class);
+        for entry in &class.implements {
+            implementers.entry(&entry.target).or_default().push(class);
         }
     }
     let interfaces = index
@@ -107,7 +107,7 @@ fn report(index: &Index, abstraction: &SymbolKey, at: &Location, class: &Class) 
             "a second implementation is planned, or code outside the project implements `{name}`; then export it \
              from an entry point"
         ),
-        autofix: None,
+        autofix: Vec::new(),
     }
 }
 

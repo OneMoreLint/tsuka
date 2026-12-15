@@ -5,7 +5,7 @@ use tsuka_semantic::facts::{Class, ImplementsEntry, Interface, Location, Member,
 use super::single_impl_abstraction::{self, Modules};
 use super::{key, list_locations, list_names};
 use crate::Finding;
-use crate::fix::Autofix;
+use crate::fix::FixOp;
 use crate::index::Index;
 
 pub(super) const RULE: &str = "unused-contract-member";
@@ -16,8 +16,8 @@ pub fn check(index: &Index) -> Vec<Finding> {
     let extended: BTreeSet<&SymbolKey> = index.interfaces.values().flat_map(|interface| &interface.extends).collect();
     let mut implementers: BTreeMap<&SymbolKey, Vec<&Class>> = BTreeMap::new();
     for &class in index.classes.values() {
-        for interface in &class.implements {
-            implementers.entry(interface).or_default().push(class);
+        for entry in &class.implements {
+            implementers.entry(&entry.target).or_default().push(class);
         }
     }
     let mut modules: Option<Modules<'_>> = None;
@@ -71,18 +71,21 @@ fn unused_interface(
     let implementers = list_names(classes.iter().map(|class| class.key.name.as_str()));
     let implements: Vec<ImplementsEntry> = classes
         .iter()
-        .flat_map(|class| class.implements_entries.iter().filter(|entry| entry.target == interface.key).cloned())
+        .flat_map(|class| class.implements.iter().filter(|entry| entry.target == interface.key).cloned())
         .collect();
     let refs = index.refs_of(&interface.key);
     let only_class_implements = !extended.contains(&interface.key)
         && !implements.is_empty()
         && refs.len() == implements.len()
         && refs.iter().all(|reference| reference.kind == RefKind::Implements);
-    let autofix = only_class_implements.then(|| Autofix::DeleteInterface {
-        declaration: interface.decl_extent.clone(),
-        implements,
-        imports: index.import_bindings_of(&interface.key).iter().map(|binding| (*binding).clone()).collect(),
-    });
+    let mut autofix = Vec::new();
+    if only_class_implements {
+        autofix.push(FixOp::DeleteDeclaration(interface.decl_extent.clone()));
+        autofix.extend(implements.into_iter().map(FixOp::RemoveImplements));
+        autofix.extend(
+            index.import_bindings_of(&interface.key).iter().map(|binding| FixOp::RemoveImport((*binding).clone())),
+        );
+    }
     Finding {
         rule: RULE,
         key: key(&interface.key.file, name),
@@ -114,9 +117,9 @@ fn unused_member(index: &Index, interface: &Interface, member: &Member, classes:
         .flat_map(|implemented| index.refs_of(&implemented.key))
         .map(|reference| &reference.at)
         .collect();
-    let mut members = Vec::new();
+    let mut autofix = Vec::new();
     if let Some(decl) = member.decl_extent.clone() {
-        members.push(decl);
+        autofix.push(FixOp::DeleteDeclaration(decl));
     }
     let (used, fix) = if direct.is_empty() {
         for class in classes {
@@ -127,8 +130,8 @@ fn unused_member(index: &Index, interface: &Interface, member: &Member, classes:
                 || class
                     .implements
                     .iter()
-                    .filter(|other| **other != interface.key)
-                    .filter_map(|other| index.interfaces.get(other))
+                    .filter(|other| other.target != interface.key)
+                    .filter_map(|other| index.interfaces.get(&other.target))
                     .any(|other| other.members.iter().any(|other_member| other_member.key.name == *name));
             if other_super_declares {
                 continue;
@@ -139,7 +142,7 @@ fn unused_member(index: &Index, interface: &Interface, member: &Member, classes:
                     && implemented.pure_initializer
                     && let Some(decl) = implemented.decl_extent.clone()
                 {
-                    members.push(decl);
+                    autofix.push(FixOp::DeleteDeclaration(decl));
                 }
             }
         }
@@ -153,7 +156,6 @@ fn unused_member(index: &Index, interface: &Interface, member: &Member, classes:
             format!("remove `{name}` from `{contract}`; the classes keep it"),
         )
     };
-    let autofix = (!members.is_empty()).then_some(Autofix::DeleteMembers { members });
     Finding {
         rule: RULE,
         key: key(&interface.key.file, &format!("{contract}.{name}")),

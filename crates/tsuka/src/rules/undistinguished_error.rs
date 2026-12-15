@@ -40,7 +40,7 @@ pub fn check(index: &Index) -> Vec<Finding> {
                 "code outside the project tells `{name}` apart, for example a client that checks `instanceof`; then \
                  export it from an entry point"
             ),
-            autofix: None,
+            autofix: Vec::new(),
         });
     }
     findings

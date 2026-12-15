@@ -72,17 +72,24 @@ enum Diagnostics {
 /// Reads the project whose `tsconfig.json` is in `root` and describes it as facts.
 pub fn analyze(root: &Path, options: &Options) -> Result<ProgramFacts, Error> {
     let empty = BTreeMap::new();
-    run_on_worker(|| analyze_here(root, options, &empty, Diagnostics::Skip).map(|(facts, _)| facts))
+    analyze_overlay(root, options, &empty)
 }
 
-/// Reads the project with in-memory file overrides (`Some(text)` replaces a file, `None` hides it), returning both
-/// extracted facts and TypeScript compiler errors for the project's own source files.
-pub fn analyze_with_diagnostics(
+/// Reads the project with in-memory file overrides (`Some(text)` replaces a file, `None` hides it) and describes it
+/// as facts.
+pub fn analyze_overlay(
     root: &Path,
     options: &Options,
     overlay: &BTreeMap<String, Option<String>>,
-) -> Result<(ProgramFacts, Vec<TypeError>), Error> {
-    run_on_worker(|| analyze_here(root, options, overlay, Diagnostics::Collect))
+) -> Result<ProgramFacts, Error> {
+    run_on_worker(|| analyze_here(root, options, overlay, Diagnostics::Skip).map(|(facts, _)| facts))
+}
+
+/// Reads the project from disk, returning both extracted facts and TypeScript compiler errors for the project's own
+/// source files.
+pub fn analyze_with_diagnostics(root: &Path, options: &Options) -> Result<(ProgramFacts, Vec<TypeError>), Error> {
+    let empty = BTreeMap::new();
+    run_on_worker(|| analyze_here(root, options, &empty, Diagnostics::Collect))
 }
 
 /// Checks the project with in-memory file overrides and returns TypeScript compiler errors for the project's own
@@ -112,33 +119,25 @@ fn analyze_here(
     overlay: &BTreeMap<String, Option<String>>,
     diagnostics: Diagnostics,
 ) -> Result<(ProgramFacts, Vec<TypeError>), Error> {
-    let LoadedProgram { root, program, ctx, files } = load_own_files(root, options, overlay)?;
-
-    let collected = Mutex::new(Vec::with_capacity(files.len()));
+    let loaded = load_own_files(root, options, overlay)?;
+    let collected = Mutex::new(Vec::with_capacity(loaded.files.len()));
     let errors = Mutex::new(Vec::new());
-    let pooled = program.for_each_checker_group(&ctx, &files, |checker, _, file| {
-        let facts = extract::file_facts(&root, checker, file);
+    run_checkers(&loaded, |checker, file| {
+        let facts = extract::file_facts(&loaded.root, checker, file);
         collected.lock().unwrap_or_else(PoisonError::into_inner).push(facts);
         if diagnostics == Diagnostics::Collect {
-            let file_errors = collect_file_errors(&root, program, &ctx, checker, file);
+            let file_errors = collect_file_errors(&loaded.root, loaded.program, &loaded.ctx, checker, file);
             if !file_errors.is_empty() {
                 errors.lock().unwrap_or_else(PoisonError::into_inner).extend(file_errors);
             }
         }
-    });
-    if !pooled {
-        return Err(Error::Compiler("tsrs created the program without a checker pool".into()));
-    }
+    })?;
     let mut files_facts = collected.into_inner().unwrap_or_else(PoisonError::into_inner);
     files_facts.sort_by(|a, b| a.path.cmp(&b.path));
-
-    let mut type_errors = errors.into_inner().unwrap_or_else(PoisonError::into_inner);
-    type_errors.sort();
-    type_errors.dedup();
-
-    let public = entry::public_declarations(&root, program, &ctx, &files)?;
+    let type_errors = finish_errors(errors);
+    let public = entry::public_declarations(&loaded.root, loaded.program, &loaded.ctx, &loaded.files)?;
     Ok((
-        ProgramFacts { files: files_facts, public, fake_timers_everywhere: fake_timers_everywhere(&root) },
+        ProgramFacts { files: files_facts, public, fake_timers_everywhere: fake_timers_everywhere(&loaded.root) },
         type_errors,
     ))
 }
@@ -148,21 +147,35 @@ fn diagnose_here(
     options: &Options,
     overlay: &BTreeMap<String, Option<String>>,
 ) -> Result<Vec<TypeError>, Error> {
-    let LoadedProgram { root, program, ctx, files } = load_own_files(root, options, overlay)?;
+    let loaded = load_own_files(root, options, overlay)?;
     let errors = Mutex::new(Vec::new());
-    let pooled = program.for_each_checker_group(&ctx, &files, |checker, _, file| {
-        let file_errors = collect_file_errors(&root, program, &ctx, checker, file);
+    run_checkers(&loaded, |checker, file| {
+        let file_errors = collect_file_errors(&loaded.root, loaded.program, &loaded.ctx, checker, file);
         if !file_errors.is_empty() {
             errors.lock().unwrap_or_else(PoisonError::into_inner).extend(file_errors);
         }
+    })?;
+    Ok(finish_errors(errors))
+}
+
+fn run_checkers(
+    loaded: &LoadedProgram,
+    visit: impl Fn(&mut tsrs_checker::Checker, P<SourceFile>) + Sync,
+) -> Result<(), Error> {
+    let pooled = loaded.program.for_each_checker_group(&loaded.ctx, &loaded.files, |checker, _, file| {
+        visit(checker, file);
     });
     if !pooled {
         return Err(Error::Compiler("tsrs created the program without a checker pool".into()));
     }
+    Ok(())
+}
+
+fn finish_errors(errors: Mutex<Vec<TypeError>>) -> Vec<TypeError> {
     let mut type_errors = errors.into_inner().unwrap_or_else(PoisonError::into_inner);
     type_errors.sort();
     type_errors.dedup();
-    Ok(type_errors)
+    type_errors
 }
 
 struct LoadedProgram {

@@ -3,7 +3,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use tsuka::{Finding, Outcome};
+use tsuka::Finding;
 
 const VERSION: u32 = 1;
 
@@ -48,11 +48,4 @@ pub(crate) fn read(path: &Path) -> Result<BTreeSet<String>, String> {
         ));
     }
     Ok(file.findings.into_iter().map(|entry| entry.fingerprint).collect())
-}
-
-/// Drops the findings whose fingerprints are in `accepted`.
-pub(crate) fn hide(outcome: &mut Outcome, accepted: &BTreeSet<String>) {
-    let before = outcome.findings.len();
-    outcome.findings.retain(|finding| !accepted.contains(&finding.fingerprint()));
-    outcome.baselined = before - outcome.findings.len();
 }

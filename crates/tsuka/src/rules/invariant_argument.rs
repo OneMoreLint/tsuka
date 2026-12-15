@@ -4,7 +4,7 @@ use tsuka_semantic::facts::{ArgValue, Call, Function, Param};
 
 use super::{key, list_locations, snippet};
 use crate::Finding;
-use crate::fix::Autofix;
+use crate::fix::FixOp;
 use crate::index::Index;
 
 pub(super) const RULE: &str = "invariant-argument";
@@ -94,7 +94,7 @@ fn classify_param<'a>(
     match first {
         Passed::Absent
             if uniform
-                && (param.optional || param.default.is_some())
+                && (param.question.is_some() || param.default.is_some())
                 && !param.ambient_default
                 && !ignored_placeholder =>
         {
@@ -139,7 +139,7 @@ fn always_same(function: &Function, param: &Param, label: &str, value: &str, pro
         format!("remove {label} and use `{value}` inside `{name}`"),
         function,
         label,
-        None,
+        Vec::new(),
     )
 }
 
@@ -149,12 +149,13 @@ fn never_passed(function: &Function, param: &Param, label: &str, production: &[&
         Some(default) => format!("remove {label} and use its default `{}` inside `{name}`", snippet(default, 40)),
         None => format!("remove {label} and the code that handles it being `undefined`"),
     };
-    finding(param, format!("no call of `{name}` passes {label}"), production, fix, function, label, None)
+    finding(param, format!("no call of `{name}` passes {label}"), production, fix, function, label, Vec::new())
 }
 
 fn default_overridden(function: &Function, param: &Param, label: &str, default: &str, production: &[&Call]) -> Finding {
     let name = &function.key.name;
     let default = snippet(default, 40);
+    let autofix = param.default_tail.clone().map(|tail| vec![FixOp::Replace(tail, String::new())]).unwrap_or_default();
     finding(
         param,
         format!("every call of `{name}` passes {label}, so its default `{default}` is never used"),
@@ -162,7 +163,7 @@ fn default_overridden(function: &Function, param: &Param, label: &str, default: 
         format!("remove the default and make {label} required"),
         function,
         label,
-        param.default_tail.clone().map(Autofix::DeleteSpan),
+        autofix,
     )
 }
 
@@ -173,7 +174,7 @@ fn finding(
     fix: String,
     function: &Function,
     label: &str,
-    autofix: Option<Autofix>,
+    autofix: Vec<FixOp>,
 ) -> Finding {
     let (file, function) = (&function.key.file, &function.key.name);
     Finding {

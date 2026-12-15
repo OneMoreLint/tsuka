@@ -5,7 +5,7 @@ use std::fmt::{self, Write as _};
 use std::path::Path;
 use std::process::Command;
 
-use tsuka_semantic::facts::{ImplementsEntry, ImportBinding, Location, NullCleanup, NullCleanupKind, TypeError};
+use tsuka_semantic::facts::{ImplementsEntry, ImportBinding, Location, TypeError};
 
 use crate::fix::edits::{
     Lines, Sources, Span, TextEdit, apply_edits, delete_code, delete_declaration, has_no_code, map_offset,
@@ -39,24 +39,14 @@ impl std::error::Error for FixError {
     }
 }
 
-/// Structured mechanical edit carried by a fixable finding.
+/// An atomic mechanical edit attached to a fixable finding or unused suppression.
 #[derive(Clone, Debug)]
-pub(crate) enum Autofix {
-    /// Narrow an overwide parameter (`?` removal, non-nullish type text, and dead null cleanups) or an overwide
-    /// return type annotation.
-    Overwide { question: Option<Location>, type_replace: Option<(Location, String)>, cleanups: Vec<NullCleanup> },
-    /// Delete a write-only field or variable declaration and every pure write statement to it.
-    DeleteDeclarationAndStatements { declaration: Location, statements: Vec<Location> },
-    /// Remove an unused member from an interface, and optionally from its implementing classes.
-    DeleteMembers { members: Vec<Location> },
-    /// Remove an unused interface, its `implements` clause entries, and its named imports.
-    DeleteInterface { declaration: Location, implements: Vec<ImplementsEntry>, imports: Vec<ImportBinding> },
-    /// Delete a redundant parameter default (` = "ms"`).
-    DeleteSpan(Location),
-    /// Replace a public pass-through wrapper declaration with a direct re-export and rename same-file references.
-    ReexportWrapper { declaration: Location, replacement: String, same_file_refs: Vec<(Location, String)> },
-    /// Delete internal same-file pass-through wrapper declarations and replace their direct references.
-    InlineSameFileWrapper { declarations: Vec<Location>, refs: Vec<(Location, String)> },
+pub(crate) enum FixOp {
+    Replace(Location, String),
+    DeleteCode(Location),
+    DeleteDeclaration(Location),
+    RemoveImplements(ImplementsEntry),
+    RemoveImport(ImportBinding),
 }
 
 /// Options specific to `tsuka fix`, next to the rule selection `Options` shared with `check`.
@@ -109,11 +99,10 @@ pub fn fix(root: &Path, options: &Options, fixing: &FixOptions) -> Result<Fixed,
     }
 
     let sem_options = tsuka_semantic::Options { checkers: options.checkers };
-    let empty = BTreeMap::new();
     let (facts, baseline_errors) =
-        tsuka_semantic::analyze_with_diagnostics(root, &sem_options, &empty).map_err(FixError::Analysis)?;
+        tsuka_semantic::analyze_with_diagnostics(root, &sem_options).map_err(FixError::Analysis)?;
     let mut before = evaluate(&facts, options);
-    hide_baselined(&mut before, &fixing.baselined);
+    before.hide_baselined(&fixing.baselined);
 
     let mut sources = Sources::new(root);
     let plan = plan(&mut sources, &before.findings, &before.notes).map_err(FixError::Io)?;
@@ -128,36 +117,23 @@ pub fn fix(root: &Path, options: &Options, fixing: &FixOptions) -> Result<Fixed,
     }
 
     let existing = locate_errors(&mut sources, &baseline_errors).map_err(FixError::Io)?;
-    let mut fixer =
-        Fixer { root, sem_options: &sem_options, sources: &mut sources, existing, broken: Vec::new(), last_good: None };
+    let mut fixer = Fixer { root, sem_options: &sem_options, sources: &mut sources, existing, broken: Vec::new() };
     let all_indices: Vec<usize> = (0..plan.changes.len()).collect();
     let kept_indices = fixer.keep(&plan.changes, &all_indices, &[]).map_err(FixError::Io)?;
     let broken_indices = fixer.broken;
-    let cached_good = fixer.last_good;
 
-    let final_draft = if kept_indices.is_empty() {
-        None
-    } else if let Some((cached, draft)) = cached_good
-        && cached == kept_indices
-    {
-        Some(draft)
+    let left = if kept_indices.is_empty() {
+        before
     } else {
-        Some(build_draft(&mut sources, &plan.changes, &kept_indices).map_err(FixError::Io)?)
-    };
-
-    let left = match final_draft {
-        None => before,
-        Some(draft) => {
-            if !fixing.dry_run {
-                sources.write_to_disk(&draft.texts).map_err(FixError::Io)?;
-            }
-            let overlay = if fixing.dry_run { draft.texts } else { BTreeMap::new() };
-            let (after_facts, _) =
-                tsuka_semantic::analyze_with_diagnostics(root, &sem_options, &overlay).map_err(FixError::Analysis)?;
-            let mut after = evaluate(&after_facts, options);
-            hide_baselined(&mut after, &fixing.baselined);
-            after
+        let draft = build_draft(&mut sources, &plan.changes, &kept_indices).map_err(FixError::Io)?;
+        if !fixing.dry_run {
+            sources.write_to_disk(&draft.texts).map_err(FixError::Io)?;
         }
+        let overlay = if fixing.dry_run { draft.texts } else { BTreeMap::new() };
+        let after_facts = tsuka_semantic::analyze_overlay(root, &sem_options, &overlay).map_err(FixError::Analysis)?;
+        let mut after = evaluate(&after_facts, options);
+        after.hide_baselined(&fixing.baselined);
+        after
     };
 
     let mut changes: Vec<Option<Change>> = plan.changes.into_iter().map(Some).collect();
@@ -170,22 +146,13 @@ pub fn fix(root: &Path, options: &Options, fixing: &FixOptions) -> Result<Fixed,
     Ok(Fixed { applied, broken, unmatched: plan.unmatched, left, dry_run: fixing.dry_run })
 }
 
-fn hide_baselined(outcome: &mut Outcome, baselined: &BTreeSet<String>) {
-    if baselined.is_empty() {
-        return;
-    }
-    let before = outcome.findings.len();
-    outcome.findings.retain(|finding| !baselined.contains(&finding.fingerprint()));
-    outcome.baselined = before - outcome.findings.len();
-}
-
 struct Plan {
     changes: Vec<Change>,
     unmatched: Vec<Applied>,
 }
 
 fn plan(sources: &mut Sources, findings: &[Finding], notes: &[Note]) -> Result<Plan, String> {
-    let mut ordered: Vec<&Finding> = findings.iter().filter(|finding| finding.autofix.is_some()).collect();
+    let mut ordered: Vec<&Finding> = findings.iter().filter(|finding| finding.fixable()).collect();
     ordered.sort_by(|a, b| {
         let rank = |rule: &str| FIX_ORDER.iter().position(|&name| name == rule).unwrap_or(FIX_ORDER.len());
         rank(a.rule).cmp(&rank(b.rule)).then_with(|| (&a.at, a.rule, &a.key).cmp(&(&b.at, b.rule, &b.key)))
@@ -197,10 +164,7 @@ fn plan(sources: &mut Sources, findings: &[Finding], notes: &[Note]) -> Result<P
             "{}:{}:{}: {} `{}`",
             finding.at.file, finding.at.line, finding.at.column, finding.rule, finding.key
         );
-        let edits = match &finding.autofix {
-            Some(autofix) => plan_autofix(sources, autofix)?,
-            None => None,
-        };
+        let edits = plan_ops(sources, &finding.autofix)?;
         let files = edits.as_ref().map(|list| list.iter().map(|edit| edit.file.clone()).collect()).unwrap_or_default();
         let info = Applied { rule: Some(finding.rule), at: finding.at.clone(), label, files };
         proposed.push((info, edits));
@@ -211,7 +175,7 @@ fn plan(sources: &mut Sources, findings: &[Finding], notes: &[Note]) -> Result<P
             continue;
         };
         let label = format!("{}:{}:{}: unused suppression", note.at.file, note.at.line, note.at.column);
-        let edits = plan_delete_code(sources, directive)?;
+        let edits = plan_ops(sources, &[FixOp::DeleteCode(directive.clone())])?;
         let files = edits.as_ref().map(|list| list.iter().map(|edit| edit.file.clone()).collect()).unwrap_or_default();
         let info = Applied { rule: None, at: note.at.clone(), label, files };
         proposed.push((info, edits));
@@ -257,154 +221,33 @@ fn choose(proposed: Vec<(Applied, Option<Vec<TextEdit>>)>) -> Plan {
     Plan { changes, unmatched }
 }
 
-fn plan_autofix(sources: &mut Sources, autofix: &Autofix) -> Result<Option<Vec<TextEdit>>, String> {
-    match autofix {
-        Autofix::Overwide { question, type_replace, cleanups } => {
-            let mut edits = Vec::new();
-            if let Some(q) = question {
-                let Some(edit) = span_replace(sources, q, "")? else {
-                    return Ok(None);
-                };
-                edits.push(edit);
+fn plan_ops(sources: &mut Sources, ops: &[FixOp]) -> Result<Option<Vec<TextEdit>>, String> {
+    let mut edits = Vec::with_capacity(ops.len());
+    for op in ops {
+        let edit = match op {
+            FixOp::Replace(loc, replacement) => sources.original(&loc.file)?.and_then(|(text, lines)| {
+                let (start, end) = lines.span(text, loc)?;
+                Some(TextEdit { file: loc.file.clone(), start, end, text: replacement.clone(), lines: false })
+            }),
+            FixOp::DeleteCode(loc) => {
+                sources.original(&loc.file)?.and_then(|(text, lines)| delete_code(&loc.file, text, lines, loc))
             }
-            if let Some((loc, replacement)) = type_replace {
-                let Some(edit) = span_replace(sources, loc, replacement)? else {
-                    return Ok(None);
-                };
-                edits.push(edit);
+            FixOp::DeleteDeclaration(loc) => {
+                sources.original(&loc.file)?.and_then(|(text, lines)| delete_declaration(&loc.file, text, lines, loc))
             }
-            for cleanup in cleanups {
-                if let Some(edit) = plan_null_cleanup(sources, cleanup)? {
-                    edits.push(edit);
-                }
-            }
-            Ok(Some(edits))
-        }
-        Autofix::DeleteDeclarationAndStatements { declaration, statements } => {
-            let mut edits = Vec::new();
-            let Some(decl_edit) = plan_delete_declaration(sources, declaration)? else {
-                return Ok(None);
-            };
-            edits.push(decl_edit);
-            for stmt in statements {
-                let Some(edit) = plan_delete_code_single(sources, stmt)? else {
-                    return Ok(None);
-                };
-                edits.push(edit);
-            }
-            Ok(Some(edits))
-        }
-        Autofix::DeleteMembers { members } => {
-            let mut edits = Vec::new();
-            for member in members {
-                let Some(edit) = plan_delete_declaration(sources, member)? else {
-                    return Ok(None);
-                };
-                edits.push(edit);
-            }
-            Ok(Some(edits))
-        }
-        Autofix::DeleteInterface { declaration, implements, imports } => {
-            let mut edits = Vec::new();
-            let Some(decl_edit) = plan_delete_declaration(sources, declaration)? else {
-                return Ok(None);
-            };
-            edits.push(decl_edit);
-            for entry in implements {
-                let Some(text) = sources.original(&entry.clause.file)? else {
-                    return Ok(None);
-                };
-                let lines = Lines::new(text);
-                let Some(edit) = remove_implements_entry(&entry.clause.file, text, &lines, entry) else {
-                    return Ok(None);
-                };
-                edits.push(edit);
-            }
-            for binding in imports {
-                let Some(text) = sources.original(&binding.statement.file)? else {
-                    return Ok(None);
-                };
-                let lines = Lines::new(text);
-                let Some(edit) = remove_import_binding(&binding.statement.file, text, &lines, binding) else {
-                    return Ok(None);
-                };
-                edits.push(edit);
-            }
-            Ok(Some(edits))
-        }
-        Autofix::DeleteSpan(loc) => Ok(span_replace(sources, loc, "")?.map(|edit| vec![edit])),
-        Autofix::ReexportWrapper { declaration, replacement, same_file_refs } => {
-            let mut edits = Vec::new();
-            let Some(edit) = span_replace(sources, declaration, replacement)? else {
-                return Ok(None);
-            };
-            edits.push(edit);
-            for (loc, target) in same_file_refs {
-                let Some(ref_edit) = span_replace(sources, loc, target)? else {
-                    return Ok(None);
-                };
-                edits.push(ref_edit);
-            }
-            Ok(Some(edits))
-        }
-        Autofix::InlineSameFileWrapper { declarations, refs } => {
-            let mut edits = Vec::new();
-            for decl in declarations {
-                let Some(edit) = plan_delete_declaration(sources, decl)? else {
-                    return Ok(None);
-                };
-                edits.push(edit);
-            }
-            for (loc, target) in refs {
-                let Some(ref_edit) = span_replace(sources, loc, target)? else {
-                    return Ok(None);
-                };
-                edits.push(ref_edit);
-            }
-            Ok(Some(edits))
-        }
+            FixOp::RemoveImplements(entry) => sources
+                .original(&entry.clause.file)?
+                .and_then(|(text, lines)| remove_implements_entry(&entry.clause.file, text, lines, entry)),
+            FixOp::RemoveImport(binding) => sources
+                .original(&binding.statement.file)?
+                .and_then(|(text, lines)| remove_import_binding(&binding.statement.file, text, lines, binding)),
+        };
+        let Some(edit) = edit else {
+            return Ok(None);
+        };
+        edits.push(edit);
     }
-}
-
-fn plan_null_cleanup(sources: &mut Sources, cleanup: &NullCleanup) -> Result<Option<TextEdit>, String> {
-    match cleanup.kind {
-        NullCleanupKind::OptionalDot => span_replace(sources, &cleanup.at, "."),
-        NullCleanupKind::DeleteOptional
-        | NullCleanupKind::DeleteNonNull
-        | NullCleanupKind::DeleteNullishCoalesceTail => span_replace(sources, &cleanup.at, ""),
-        NullCleanupKind::DeleteNullGuard => plan_delete_code_single(sources, &cleanup.at),
-    }
-}
-
-fn span_replace(sources: &mut Sources, loc: &Location, replacement: &str) -> Result<Option<TextEdit>, String> {
-    let Some(text) = sources.original(&loc.file)? else {
-        return Ok(None);
-    };
-    let lines = Lines::new(text);
-    let Some((start, end)) = lines.span(text, loc) else {
-        return Ok(None);
-    };
-    Ok(Some(TextEdit { file: loc.file.clone(), start, end, text: replacement.to_owned(), lines: false }))
-}
-
-fn plan_delete_code(sources: &mut Sources, loc: &Location) -> Result<Option<Vec<TextEdit>>, String> {
-    Ok(plan_delete_code_single(sources, loc)?.map(|edit| vec![edit]))
-}
-
-fn plan_delete_code_single(sources: &mut Sources, loc: &Location) -> Result<Option<TextEdit>, String> {
-    let Some(text) = sources.original(&loc.file)? else {
-        return Ok(None);
-    };
-    let lines = Lines::new(text);
-    Ok(delete_code(&loc.file, text, &lines, loc))
-}
-
-fn plan_delete_declaration(sources: &mut Sources, loc: &Location) -> Result<Option<TextEdit>, String> {
-    let Some(text) = sources.original(&loc.file)? else {
-        return Ok(None);
-    };
-    let lines = Lines::new(text);
-    Ok(delete_declaration(&loc.file, text, &lines, loc))
+    Ok(Some(edits))
 }
 
 struct LocatedError {
@@ -416,11 +259,10 @@ struct LocatedError {
 fn locate_errors(sources: &mut Sources, errors: &[TypeError]) -> Result<Vec<LocatedError>, String> {
     let mut located = Vec::with_capacity(errors.len());
     for err in errors {
-        if let Some(text) = sources.original(&err.at.file)? {
-            let lines = Lines::new(text);
-            if let Some(offset) = lines.offset(text, err.at.line, err.at.column) {
-                located.push(LocatedError { file: err.at.file.clone(), code: err.code, offset });
-            }
+        if let Some((text, lines)) = sources.original(&err.at.file)?
+            && let Some(offset) = lines.offset(text, err.at.line, err.at.column)
+        {
+            located.push(LocatedError { file: err.at.file.clone(), code: err.code, offset });
         }
     }
     Ok(located)
@@ -456,7 +298,7 @@ fn build_draft(sources: &mut Sources, changes: &[Change], chosen: &[usize]) -> R
     let mut texts = BTreeMap::new();
     let mut spans = BTreeMap::new();
     for (file, file_edits) in by_file {
-        let Some(original) = sources.original(file)? else {
+        let Some((original, _)) = sources.original(file)? else {
             continue;
         };
         let edited = apply_edits(original, file_edits);
@@ -473,12 +315,6 @@ struct Fixer<'a> {
     sources: &'a mut Sources,
     existing: Vec<LocatedError>,
     broken: Vec<(usize, String)>,
-    last_good: Option<(Vec<usize>, Draft)>,
-}
-
-enum Verdict {
-    Good(Draft),
-    Bad(String),
 }
 
 impl Fixer<'_> {
@@ -491,11 +327,8 @@ impl Fixer<'_> {
         combined.extend_from_slice(accepted);
         combined.extend_from_slice(candidates);
         match self.verify(changes, &combined)? {
-            Verdict::Good(draft) => {
-                self.last_good = Some((combined, draft));
-                Ok(candidates.to_vec())
-            }
-            Verdict::Bad(reason) => {
+            None => Ok(candidates.to_vec()),
+            Some(reason) => {
                 if let [only] = candidates {
                     self.broken.push((*only, reason));
                     return Ok(Vec::new());
@@ -515,18 +348,20 @@ impl Fixer<'_> {
         }
     }
 
-    fn verify(&mut self, changes: &[Change], chosen: &[usize]) -> Result<Verdict, String> {
+    /// `None` when the candidate set introduces no new TypeScript errors, or `Some(reason)` with the first error.
+    fn verify(&mut self, changes: &[Change], chosen: &[usize]) -> Result<Option<String>, String> {
         let draft = build_draft(self.sources, changes, chosen)?;
         let errors = match tsuka_semantic::diagnose(self.root, self.sem_options, &draft.texts) {
             Ok(errors) => errors,
-            Err(error) => return Ok(Verdict::Bad(error.to_string())),
+            Err(error) => return Ok(Some(error.to_string())),
         };
         if let Some(fresh) = self.first_fresh_error(&errors, &draft)? {
-            let reason =
-                format!("{}:{}:{}: TS{}: {}", fresh.at.file, fresh.at.line, fresh.at.column, fresh.code, fresh.message);
-            return Ok(Verdict::Bad(reason));
+            return Ok(Some(format!(
+                "{}:{}:{}: TS{}: {}",
+                fresh.at.file, fresh.at.line, fresh.at.column, fresh.code, fresh.message
+            )));
         }
-        Ok(Verdict::Good(draft))
+        Ok(None)
     }
 
     fn first_fresh_error<'a>(
@@ -540,17 +375,20 @@ impl Fixer<'_> {
                 *expected.entry((err.file.as_str(), err.code, at)).or_default() += 1;
             }
         }
+        let mut draft_lines: BTreeMap<&str, Lines> = BTreeMap::new();
         for err in errors {
-            let text = match draft.texts.get(&err.at.file) {
-                Some(Some(edited)) => Some(edited.as_str()),
+            let offset = match draft.texts.get(&err.at.file) {
+                Some(Some(edited)) => {
+                    let lines = draft_lines.entry(err.at.file.as_str()).or_insert_with(|| Lines::new(edited));
+                    lines.offset(edited, err.at.line, err.at.column)
+                }
                 Some(None) => None,
-                None => self.sources.original(&err.at.file)?,
+                None => self
+                    .sources
+                    .original(&err.at.file)?
+                    .and_then(|(text, lines)| lines.offset(text, err.at.line, err.at.column)),
             };
-            let Some(text) = text else {
-                return Ok(Some(err));
-            };
-            let lines = Lines::new(text);
-            let Some(offset) = lines.offset(text, err.at.line, err.at.column) else {
+            let Some(offset) = offset else {
                 return Ok(Some(err));
             };
             if let Some(count) = expected.get_mut(&(err.at.file.as_str(), err.code, offset))

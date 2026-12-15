@@ -178,15 +178,15 @@ impl Extractor<'_> {
     fn param(&mut self, param: P<Node>) -> Param {
         let data = param.as_parameter_declaration();
         let question_token = data.question_token();
-        let optional = question_token.is_some();
         let initializer = data.initializer();
         let default = initializer.map(|value| source_text(value).to_string());
         let empty_object_default = default.as_deref().is_some_and(|text| text.trim() == "{}");
         let ambient_default = initializer.is_some_and(|value| !self.is_static_default(value))
-            || ((optional || empty_object_default) && self.is_di_bag(param));
+            || ((question_token.is_some() || empty_object_default) && self.is_di_bag(param));
         let named = param.name().is_some_and(|name| name.kind() == Kind::Identifier);
         let type_node = param.type_node();
-        let non_nullish_type = type_node.and_then(types::strip_nullish_type_text);
+        let non_nullish_type = type_node
+            .and_then(|node| types::strip_nullish_type_text(node).map(|text| (location(self.root, node), text)));
         let default_tail = match (type_node, initializer) {
             (Some(type_node), Some(init)) => {
                 let file = source_file_of(param);
@@ -199,13 +199,11 @@ impl Extractor<'_> {
         Param {
             key: if named { key_of_declaration(self.root, param) } else { None },
             at: location(self.root, param),
-            optional,
             default,
             ambient_default,
             rest: data.dot_dot_dot_token().is_some(),
             nullable: self.nullable_param(param),
             question: question_token.map(|token| location(self.root, token)),
-            type_annotation: type_node.map(|node| location(self.root, node)),
             non_nullish_type,
             default_tail,
         }

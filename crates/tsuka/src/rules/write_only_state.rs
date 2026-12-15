@@ -2,7 +2,7 @@ use tsuka_semantic::facts::{Location, MemberKind, Ref, RefKind, SymbolKey};
 
 use super::{key, list_locations};
 use crate::Finding;
-use crate::fix::Autofix;
+use crate::fix::FixOp;
 use crate::index::Index;
 
 pub(super) const RULE: &str = "write-only-state";
@@ -61,24 +61,25 @@ fn pure_autofix(
     pure_initializer: bool,
     has_mapped: bool,
     writes: &[&Ref],
-) -> Option<Autofix> {
+) -> Vec<FixOp> {
     if !pure_initializer || has_mapped {
-        return None;
+        return Vec::new();
     }
-    let declaration = decl_extent?.clone();
-    let statements: Option<Vec<Location>> = writes.iter().map(|write| write.write_statement.clone()).collect();
-    Some(Autofix::DeleteDeclarationAndStatements { declaration, statements: statements? })
+    let Some(declaration) = decl_extent else {
+        return Vec::new();
+    };
+    let Some(statements): Option<Vec<Location>> = writes.iter().map(|write| write.write_statement.clone()).collect()
+    else {
+        return Vec::new();
+    };
+    let mut ops = Vec::with_capacity(1 + statements.len());
+    ops.push(FixOp::DeleteDeclaration(declaration.clone()));
+    ops.extend(statements.into_iter().map(FixOp::DeleteCode));
+    ops
 }
 
 /// `exported` is what an entry point would have to export for the state to be read outside the project.
-fn report(
-    key: String,
-    name: &str,
-    at: &Location,
-    writes: &[&Ref],
-    exported: &str,
-    autofix: Option<Autofix>,
-) -> Finding {
+fn report(key: String, name: &str, at: &Location, writes: &[&Ref], exported: &str, autofix: Vec<FixOp>) -> Finding {
     Finding {
         rule: RULE,
         key,

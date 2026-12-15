@@ -103,7 +103,7 @@ fn run_check(command: CheckCommand) -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     if let Some(path) = &command.baseline {
-        baseline::hide(&mut outcome, &baseline::read(path)?);
+        outcome.hide_baselined(&baseline::read(path)?);
     }
     let output = match command.format {
         Format::Text => tsuka::report::pretty(root, &outcome, command.color.enabled()),

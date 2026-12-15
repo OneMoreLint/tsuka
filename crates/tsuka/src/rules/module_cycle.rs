@@ -170,6 +170,6 @@ fn report(what: &str, names: &[&str], edges: &Edges, adjacency: &[Vec<usize>], c
             to = names[to],
         ),
         legit_if: "the files are one unit that is always loaded and changed together".into(),
-        autofix: None,
+        autofix: Vec::new(),
     }
 }

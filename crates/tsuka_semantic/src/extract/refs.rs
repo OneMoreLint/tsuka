@@ -233,7 +233,7 @@ impl Extractor<'_> {
         let end = node.end().expect_source("parsed nodes have source positions").max(start);
         self.facts.null_cleanups.push(NullCleanup {
             param,
-            kind: NullCleanupKind::DeleteNonNull,
+            kind: NullCleanupKind::DeleteSpan,
             at: span_location(self.root, file, start, end),
         });
     }
@@ -287,7 +287,7 @@ impl Extractor<'_> {
                 if let Some(qdot) = node.question_dot_token() {
                     self.facts.null_cleanups.push(NullCleanup {
                         param,
-                        kind: NullCleanupKind::DeleteOptional,
+                        kind: NullCleanupKind::DeleteSpan,
                         at: location(self.root, qdot),
                     });
                 }
@@ -300,7 +300,7 @@ impl Extractor<'_> {
                     let end = node.end().expect_source("parsed nodes have source positions").max(start);
                     self.facts.null_cleanups.push(NullCleanup {
                         param,
-                        kind: NullCleanupKind::DeleteNullishCoalesceTail,
+                        kind: NullCleanupKind::DeleteSpan,
                         at: span_location(self.root, file, start, end),
                     });
                 }
@@ -333,14 +333,7 @@ impl Extractor<'_> {
                 (a == b).then_some(a)
             }
             Kind::EqualsEqualsToken | Kind::EqualsEqualsEqualsToken => {
-                let target = if is_nullish(right) {
-                    Some(left)
-                } else if is_nullish(left) {
-                    Some(right)
-                } else {
-                    typeof_undefined(left, right).or_else(|| typeof_undefined(right, left))
-                }?;
-                let target = ast::skip_parentheses(target);
+                let target = ast::skip_parentheses(nullish_compared(left, right)?);
                 (target.kind() == Kind::Identifier).then(|| self.param_key(target))?
             }
             _ => None,
@@ -366,7 +359,7 @@ impl Extractor<'_> {
         match write_expr.kind() {
             Kind::BinaryExpression => {
                 let data = write_expr.as_binary_expression();
-                if data.left != target || !is_assignment_operator(data.operator_token.kind()) {
+                if data.left != target || !ast::is_assignment_operator(data.operator_token.kind()) {
                     return None;
                 }
                 if !self.is_pure_expr(data.right.get()) {
@@ -438,7 +431,7 @@ impl Extractor<'_> {
             Kind::NonNullExpression => self.pure_expr(node.as_non_null_expression().expression(), depth + 1),
             Kind::BinaryExpression => {
                 let data = node.as_binary_expression();
-                !is_assignment_operator(data.operator_token.kind())
+                !ast::is_assignment_operator(data.operator_token.kind())
                     && data.operator_token.kind() != Kind::CommaToken
                     && self.pure_expr(data.left, depth + 1)
                     && self.pure_expr(data.right.get(), depth + 1)
@@ -808,16 +801,18 @@ fn null_checked(node: P<Node>) -> Option<P<Node>> {
     let (left, right) = (data.left, data.right.get());
     match data.operator_token.kind() {
         Kind::QuestionQuestionToken => Some(left),
-        operator if is_equality(operator) => {
-            if is_nullish(right) {
-                Some(left)
-            } else if is_nullish(left) {
-                Some(right)
-            } else {
-                typeof_undefined(left, right).or_else(|| typeof_undefined(right, left))
-            }
-        }
+        operator if is_equality(operator) => nullish_compared(left, right),
         _ => None,
+    }
+}
+
+fn nullish_compared(left: P<Node>, right: P<Node>) -> Option<P<Node>> {
+    if is_nullish(right) {
+        Some(left)
+    } else if is_nullish(left) {
+        Some(right)
+    } else {
+        typeof_undefined(left, right).or_else(|| typeof_undefined(right, left))
     }
 }
 
@@ -860,28 +855,6 @@ fn compared_name(node: P<Node>) -> Option<String> {
 
 fn is_statement_list(node: P<Node>) -> bool {
     matches!(node.kind(), Kind::Block | Kind::SourceFile | Kind::CaseClause | Kind::DefaultClause | Kind::ModuleBlock)
-}
-
-fn is_assignment_operator(kind: Kind) -> bool {
-    matches!(
-        kind,
-        Kind::EqualsToken
-            | Kind::PlusEqualsToken
-            | Kind::MinusEqualsToken
-            | Kind::AsteriskEqualsToken
-            | Kind::AsteriskAsteriskEqualsToken
-            | Kind::SlashEqualsToken
-            | Kind::PercentEqualsToken
-            | Kind::LessThanLessThanEqualsToken
-            | Kind::GreaterThanGreaterThanEqualsToken
-            | Kind::GreaterThanGreaterThanGreaterThanEqualsToken
-            | Kind::AmpersandEqualsToken
-            | Kind::BarEqualsToken
-            | Kind::CaretEqualsToken
-            | Kind::BarBarEqualsToken
-            | Kind::AmpersandAmpersandEqualsToken
-            | Kind::QuestionQuestionEqualsToken
-    )
 }
 
 fn is_equality(operator: Kind) -> bool {

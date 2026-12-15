@@ -93,12 +93,8 @@ pub struct NullCleanup {
 pub enum NullCleanupKind {
     /// Replace `?.` with `.` (for `x?.prop`).
     OptionalDot,
-    /// Delete `?.` (for `x?.[k]` or `x?.()`).
-    DeleteOptional,
-    /// Delete `!` (for `x!`).
-    DeleteNonNull,
-    /// Delete ` ?? fallback` from `x ?? fallback`.
-    DeleteNullishCoalesceTail,
+    /// Delete the span directly (`?.` on `x?.[k]`/`x?.()`, `!` on `x!`, or ` ?? fallback`).
+    DeleteSpan,
     /// Delete an `if (x == null) ...` statement without an `else` branch.
     DeleteNullGuard,
 }
@@ -223,10 +219,8 @@ pub struct Class {
     pub module_level: bool,
     /// The project class it extends.
     pub extends: Option<SymbolKey>,
-    /// The project interfaces and classes it implements.
-    pub implements: Vec<SymbolKey>,
-    /// Source spans of project entries in the class's `implements` clause, for removing unused interfaces.
-    pub implements_entries: Vec<ImplementsEntry>,
+    /// The project interfaces and classes it implements, with source spans for removing unused entries.
+    pub implements: Vec<ImplementsEntry>,
     /// `Error` is among its base types.
     pub error: bool,
     pub decorated: bool,
@@ -322,7 +316,6 @@ pub struct Param {
     /// `None` for a destructuring pattern.
     pub key: Option<SymbolKey>,
     pub at: Location,
-    pub optional: bool,
     pub default: Option<String>,
     /// The default expression computes a runtime value or references an injected/ambient dependency rather than a
     /// static constant.
@@ -330,13 +323,11 @@ pub struct Param {
     pub rest: bool,
     /// Its declared type admits `null` or `undefined`, `?` included.
     pub nullable: bool,
-    /// Exact span of the `?` token on an optional parameter.
+    /// Exact span of the `?` token on an optional parameter (`Some` iff the parameter is optional).
     pub question: Option<Location>,
-    /// Exact span of the explicit type annotation (`: ...`).
-    pub type_annotation: Option<Location>,
     /// When the explicit type annotation contains `null`/`undefined` in a union and has remaining non-nullish
-    /// members, the replacement type text with `null` and `undefined` stripped.
-    pub non_nullish_type: Option<String>,
+    /// members, the annotation span and the replacement type text with `null` and `undefined` stripped.
+    pub non_nullish_type: Option<(Location, String)>,
     /// For a parameter with both an explicit type annotation and a default initializer (`unit: string = "ms"`), the
     /// span from the end of the type annotation to the end of the initializer (` = "ms"`).
     pub default_tail: Option<Location>,

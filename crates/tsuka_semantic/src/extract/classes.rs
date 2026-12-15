@@ -42,9 +42,8 @@ impl Extractor<'_> {
         }
 
         let error = self.extends_error(declared, 0);
-        let extends = self.heritage(class, Kind::ExtendsKeyword).into_iter().next();
-        let implements_entries = self.implements_entries(class);
-        let implements = implements_entries.iter().map(|entry| entry.target.clone()).collect();
+        let extends = self.extends(class).into_iter().next();
+        let implements = self.implements_entries(class);
         self.facts.classes.push(Class {
             at: location(self.root, class.name().unwrap_or(class)),
             key,
@@ -52,7 +51,6 @@ impl Extractor<'_> {
             module_level: class.parent().is_some_and(|parent| parent.kind() == Kind::SourceFile),
             extends,
             implements,
-            implements_entries,
             error,
             decorated: ast::has_decorators(class),
             error_names: if error { assigned_names(class) } else { Vec::new() },
@@ -87,7 +85,7 @@ impl Extractor<'_> {
             };
             members.extend(self.member(member, kind, &supertypes));
         }
-        let extends = self.heritage(interface, Kind::ExtendsKeyword);
+        let extends = self.extends(interface);
         self.facts.interfaces.push(Interface {
             at: location(self.root, interface.name().unwrap_or(interface)),
             decl_extent: location(self.root, interface),
@@ -99,9 +97,9 @@ impl Extractor<'_> {
         });
     }
 
-    /// The project declarations a class or an interface names in its `extends` or `implements` clause.
-    fn heritage(&mut self, declaration: P<Node>, token: Kind) -> Vec<SymbolKey> {
-        let Some(clause) = ast::get_heritage_clause(declaration, token) else {
+    /// The project declarations a class or an interface names in its `extends` clause.
+    fn extends(&mut self, declaration: P<Node>) -> Vec<SymbolKey> {
+        let Some(clause) = ast::get_heritage_clause(declaration, Kind::ExtendsKeyword) else {
             return Vec::new();
         };
         let mut keys = Vec::new();

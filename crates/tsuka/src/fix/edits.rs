@@ -29,7 +29,7 @@ pub(super) struct Sources {
 }
 
 struct Original {
-    text: Option<String>,
+    text: Option<(String, Lines)>,
     crlf: bool,
     bom: bool,
 }
@@ -39,21 +39,23 @@ impl Sources {
         Self { root: root.to_path_buf(), originals: BTreeMap::new() }
     }
 
-    pub(super) fn original(&mut self, file: &str) -> Result<Option<&str>, String> {
+    fn ensure_loaded(&mut self, file: &str) -> Result<(), String> {
         if !self.originals.contains_key(file) {
             let loaded = load_original(&self.root.join(file))?;
             self.originals.insert(file.to_owned(), loaded);
         }
-        Ok(self.originals.get(file).and_then(|orig| orig.text.as_deref()))
+        Ok(())
+    }
+
+    pub(super) fn original(&mut self, file: &str) -> Result<Option<(&str, &Lines)>, String> {
+        self.ensure_loaded(file)?;
+        Ok(self.originals.get(file).and_then(|orig| orig.text.as_ref().map(|(text, lines)| (text.as_str(), lines))))
     }
 
     /// Writes `texts` to disk, deleting files mapped to `None` and preserving original CRLF and BOM.
     pub(super) fn write_to_disk(&mut self, texts: &BTreeMap<String, Option<String>>) -> Result<(), String> {
         for (file, wanted) in texts {
-            if !self.originals.contains_key(file) {
-                let loaded = load_original(&self.root.join(file))?;
-                self.originals.insert(file.clone(), loaded);
-            }
+            self.ensure_loaded(file)?;
             let path = self.root.join(file);
             match wanted {
                 None => {
@@ -100,7 +102,8 @@ fn load_original(path: &Path) -> Result<Original, String> {
     } else {
         stripped.to_owned()
     };
-    Ok(Original { text: Some(text), crlf, bom })
+    let lines = Lines::new(&text);
+    Ok(Original { text: Some((text, lines)), crlf, bom })
 }
 
 /// Line starts of LF-normalized text, turning 1-based lines and UTF-16 columns into UTF-8 byte offsets.

@@ -58,7 +58,7 @@ fn shared_object_leak(index: &Index, shared: &SharedObject) -> Option<Finding> {
             shared.key.file
         ),
         legit_if: "it is a registry that other modules fill in once, at startup".into(),
-        autofix: None,
+        autofix: Vec::new(),
     })
 }
 
@@ -150,7 +150,7 @@ fn class_leaks(index: &Index, class: &Class) -> Vec<Finding> {
                 "the methods of `{owner}` do not rely on `{name}`, or the caller owns the object at that point, for \
                  example while it builds it"
             ),
-            autofix: None,
+            autofix: Vec::new(),
         });
     }
     findings

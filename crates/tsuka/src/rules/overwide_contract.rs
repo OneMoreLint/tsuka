@@ -1,9 +1,9 @@
-use tsuka_semantic::facts::{Call, Function, Location, Param, RefKind, Returns};
+use tsuka_semantic::facts::{Call, Function, Location, NullCleanupKind, Param, RefKind, Returns};
 
 use super::invariant_argument::{self, label};
 use super::{key, list_locations, snippet};
 use crate::Finding;
-use crate::fix::Autofix;
+use crate::fix::FixOp;
 use crate::index::Index;
 
 pub(super) const RULE: &str = "overwide-contract";
@@ -57,7 +57,7 @@ fn param_finding(index: &Index, function: &Function, param: &Param, position: us
         .filter(|reference| reference.kind == RefKind::NullCheck)
         .map(|reference| &reference.at)
         .collect();
-    let (message, mut fix) = if param.optional {
+    let (message, mut fix) = if param.question.is_some() {
         (format!("{label} of `{name}` is optional, but every call passes it"), format!("make {label} required"))
     } else {
         (
@@ -78,19 +78,25 @@ fn param_finding(index: &Index, function: &Function, param: &Param, position: us
         evidence.push(format!("these checks of {label} are then dead: {}", list_locations(checks)));
         fix.push_str(", and remove the checks");
     }
-    let question = param.question.clone();
-    let type_replace = param.type_annotation.clone().zip(param.non_nullish_type.clone());
-    let cleanups = match &param.key {
-        Some(param_key) if index.refs_of(param_key).iter().all(|r| r.kind != RefKind::Write) => {
-            index.null_cleanups_of(param_key).iter().map(|cleanup| (*cleanup).clone()).collect()
+    let mut autofix = Vec::new();
+    if let Some(question) = &param.question {
+        autofix.push(FixOp::Replace(question.clone(), String::new()));
+    }
+    if let Some((loc, replacement)) = &param.non_nullish_type {
+        autofix.push(FixOp::Replace(loc.clone(), replacement.clone()));
+    }
+    if !autofix.is_empty()
+        && let Some(param_key) = &param.key
+        && index.refs_of(param_key).iter().all(|r| r.kind != RefKind::Write)
+    {
+        for cleanup in index.null_cleanups_of(param_key) {
+            autofix.push(match cleanup.kind {
+                NullCleanupKind::OptionalDot => FixOp::Replace(cleanup.at.clone(), ".".to_owned()),
+                NullCleanupKind::DeleteSpan => FixOp::Replace(cleanup.at.clone(), String::new()),
+                NullCleanupKind::DeleteNullGuard => FixOp::DeleteCode(cleanup.at.clone()),
+            });
         }
-        _ => Vec::new(),
-    };
-    let autofix = (question.is_some() || type_replace.is_some()).then_some(Autofix::Overwide {
-        question,
-        type_replace,
-        cleanups,
-    });
+    }
     Finding {
         rule: RULE,
         key: key(&function.key.file, &format!("{name}({})", label.trim_matches('`'))),
@@ -105,11 +111,11 @@ fn param_finding(index: &Index, function: &Function, param: &Param, position: us
 
 fn return_finding(function: &Function, returns: &Returns) -> Finding {
     let name = &function.key.name;
-    let autofix = returns.non_nullish_type.clone().map(|replacement| Autofix::Overwide {
-        question: None,
-        type_replace: Some((returns.at.clone(), replacement)),
-        cleanups: Vec::new(),
-    });
+    let autofix = returns
+        .non_nullish_type
+        .clone()
+        .map(|replacement| vec![FixOp::Replace(returns.at.clone(), replacement)])
+        .unwrap_or_default();
     Finding {
         rule: RULE,
         key: key(&function.key.file, &format!("{name}:return")),

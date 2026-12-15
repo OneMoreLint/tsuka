@@ -25,7 +25,7 @@ pub struct Finding {
     pub evidence: Vec<String>,
     pub fix: String,
     pub legit_if: String,
-    pub(crate) autofix: Option<fix::Autofix>,
+    pub(crate) autofix: Vec<fix::FixOp>,
 }
 
 impl Finding {
@@ -41,7 +41,7 @@ impl Finding {
 
     /// Whether `tsuka fix` carries a mechanical edit for this finding.
     pub(crate) fn fixable(&self) -> bool {
-        self.autofix.is_some()
+        !self.autofix.is_empty()
     }
 }
 
@@ -67,6 +67,18 @@ pub struct Outcome {
     pub suppressed: usize,
     pub baselined: usize,
     pub notes: Vec<Note>,
+}
+
+impl Outcome {
+    /// Drops the findings whose fingerprints are in `accepted` and records how many were hidden.
+    pub fn hide_baselined(&mut self, accepted: &BTreeSet<String>) {
+        if accepted.is_empty() {
+            return;
+        }
+        let before = self.findings.len();
+        self.findings.retain(|finding| !accepted.contains(&finding.fingerprint()));
+        self.baselined = before - self.findings.len();
+    }
 }
 
 #[derive(Debug)]

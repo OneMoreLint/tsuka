@@ -372,7 +372,7 @@ mod tests {
             evidence: vec!["production calls: src/page.ts:4:3".into()],
             fix: "remove `retries` and use `3` inside `fetchUser`".into(),
             legit_if: "callers outside this project need other values".into(),
-            autofix: None,
+            autofix: Vec::new(),
         };
         let note =
             Note { at: at(3, 1, 30), message: "unused tsuka-ignore[pass-through]".into(), unused_directive: None };
