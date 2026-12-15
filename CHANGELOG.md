@@ -6,6 +6,18 @@ All notable changes to `tsuka` are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `tsuka fix` subcommand for deterministic mechanical fixes, with `--dry-run`, `--allow-dirty`, and the same rule-selection and `--baseline` flags as `tsuka check`:
+  - `overwide-contract`: removes `?` and strips `null`/`undefined` from explicit parameter and return type unions, and cleans up dead null checks on un-reassigned parameters (`?.`, `??`, `!`, and `if (x == null) ...` guards without `else`).
+  - `write-only-state`: deletes write-only class fields (other than constructor parameter properties) and single-declarator exported `let`/`var` variables together with their pure write statements.
+  - `unused-contract-member`: removes unused interface members (and unreferenced implementations on classes), and removes unused interfaces referenced only in `implements` clauses along with their `implements` entries, named imports, and emptied files.
+  - `invariant-argument`: removes overridden parameter defaults when the parameter carries an explicit type annotation.
+  - `pass-through`: replaces public wrappers with direct re-exports (`export { target as name };`) and inlines/deletes internal wrappers whose references stay in the same file.
+  - Unused suppressions: removes `tsuka-ignore` and `tsuka-ignore-file` comments that silence nothing when every rule they name ran.
+  - Verifies candidate edits in memory with `tsrs` type-checking, bisecting out any fix that introduces a new TypeScript error while preserving CRLF line endings and UTF-8 BOMs on disk.
+- `fixable` boolean field on every finding in `--format json` output, and a summary hint line in `tsuka check` text output showing how many findings and unused suppressions `tsuka fix` can handle by itself.
+
 ## [0.2.0] - 2026-12-13
 
 ### Added

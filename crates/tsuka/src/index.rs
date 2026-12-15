@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use tsuka_semantic::facts::{
-    Call, Class, FileFacts, Function, Interface, Location, ProgramFacts, Ref, RefKind, SymbolKey,
+    Call, Class, FileFacts, Function, ImportBinding, Interface, Location, NullCleanup, ProgramFacts, Ref, RefKind,
+    SymbolKey,
 };
 
 pub struct Index<'a> {
@@ -12,6 +13,8 @@ pub struct Index<'a> {
     tests: BTreeSet<&'a str>,
     calls: BTreeMap<&'a SymbolKey, Vec<&'a Call>>,
     refs: BTreeMap<&'a SymbolKey, Vec<&'a Ref>>,
+    null_cleanups: BTreeMap<&'a SymbolKey, Vec<&'a NullCleanup>>,
+    import_bindings: BTreeMap<&'a SymbolKey, Vec<&'a ImportBinding>>,
     structural_reads: BTreeSet<&'a str>,
     whole_reads: BTreeSet<&'a SymbolKey>,
     name_compares: BTreeSet<&'a str>,
@@ -27,6 +30,8 @@ impl<'a> Index<'a> {
             tests: BTreeSet::new(),
             calls: BTreeMap::new(),
             refs: BTreeMap::new(),
+            null_cleanups: BTreeMap::new(),
+            import_bindings: BTreeMap::new(),
             structural_reads: BTreeSet::new(),
             whole_reads: BTreeSet::new(),
             name_compares: BTreeSet::new(),
@@ -43,6 +48,12 @@ impl<'a> Index<'a> {
             }
             for reference in &file.refs {
                 index.refs.entry(&reference.to).or_default().push(reference);
+            }
+            for cleanup in &file.null_cleanups {
+                index.null_cleanups.entry(&cleanup.param).or_default().push(cleanup);
+            }
+            for binding in &file.import_bindings {
+                index.import_bindings.entry(&binding.target).or_default().push(binding);
             }
             index.structural_reads.extend(file.structural_reads.iter().map(String::as_str));
             index.whole_reads.extend(&file.whole_reads);
@@ -62,6 +73,14 @@ impl<'a> Index<'a> {
 
     pub fn refs_of(&self, key: &SymbolKey) -> &[&'a Ref] {
         self.refs.get(key).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn null_cleanups_of(&self, key: &SymbolKey) -> &[&'a NullCleanup] {
+        self.null_cleanups.get(key).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn import_bindings_of(&self, key: &SymbolKey) -> &[&'a ImportBinding] {
+        self.import_bindings.get(key).map_or(&[], Vec::as_slice)
     }
 
     pub fn in_test(&self, at: &Location) -> bool {

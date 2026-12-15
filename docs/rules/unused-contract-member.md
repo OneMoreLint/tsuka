@@ -18,6 +18,10 @@ warning[unused-contract-member]: no member of `Plugin` is used through `Plugin`
    = legit if: code outside the project uses the classes through `Plugin`; then export it from an entry point
 ```
 
+## Fixing automatically
+
+`tsuka fix` removes unused members from interfaces (and from implementing classes when nothing uses them directly either). For an interface with no used members that is referenced only in `implements` clauses, it deletes the interface, its `implements` entries, its named imports, and any file left with no code.
+
 ## When it stays silent
 
 Each case has a variant in [`tests/fixtures/unused-contract-member/variants/`](../../tests/fixtures/unused-contract-member/variants/), an edit of the reported fixture that silences the finding:

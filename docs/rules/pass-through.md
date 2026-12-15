@@ -18,6 +18,10 @@ error[pass-through]: `loadUser` only passes its arguments on: loadUser → getUs
    = legit if: callers must not depend on `findUser` directly, for example because it belongs to another layer
 ```
 
+## Fixing automatically
+
+`tsuka fix` turns public pass-through wrappers into direct re-exports (`export { target as name };`), and inlines and deletes internal wrappers whose references all stay in the same file. Cross-file internal wrappers are left for a person.
+
 ## When it stays silent
 
 Each case has a variant in [`tests/fixtures/pass-through/variants/`](../../tests/fixtures/pass-through/variants/), an edit of the reported fixture that silences the finding:

@@ -107,6 +107,7 @@ fn report(index: &Index, abstraction: &SymbolKey, at: &Location, class: &Class) 
             "a second implementation is planned, or code outside the project implements `{name}`; then export it \
              from an entry point"
         ),
+        autofix: None,
     }
 }
 

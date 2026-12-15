@@ -70,5 +70,6 @@ fn report(key: &SymbolKey, at: &Location, param: &str, argument: &str, uses: &[&
         legit_if: format!(
             "code outside the project uses `{name}` with other types; then export it from an entry point"
         ),
+        autofix: None,
     }
 }

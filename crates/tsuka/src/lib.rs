@@ -1,3 +1,4 @@
+pub mod fix;
 mod graph;
 mod index;
 pub mod report;
@@ -9,7 +10,7 @@ use std::path::Path;
 
 pub use rules::{Profile, RULES, Rule, rule};
 pub use tsuka_semantic::Error;
-use tsuka_semantic::facts::Location;
+use tsuka_semantic::facts::{Location, ProgramFacts};
 
 use crate::index::Index;
 
@@ -24,6 +25,7 @@ pub struct Finding {
     pub evidence: Vec<String>,
     pub fix: String,
     pub legit_if: String,
+    pub(crate) autofix: Option<fix::Autofix>,
 }
 
 impl Finding {
@@ -36,6 +38,11 @@ impl Finding {
         }
         format!("{hash:016x}")
     }
+
+    /// Whether `tsuka fix` carries a mechanical edit for this finding.
+    pub(crate) fn fixable(&self) -> bool {
+        self.autofix.is_some()
+    }
 }
 
 /// Something tsuka tells the user that is not a finding and never changes the exit code.
@@ -43,6 +50,15 @@ impl Finding {
 pub struct Note {
     pub at: Location,
     pub message: String,
+    /// The comment span of an unused suppression whose named rules all ran, so `tsuka fix` can remove it.
+    pub(crate) unused_directive: Option<Location>,
+}
+
+impl Note {
+    /// Whether `tsuka fix` can remove the unused suppression this note reports.
+    pub(crate) fn fixable(&self) -> bool {
+        self.unused_directive.is_some()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -71,7 +87,11 @@ impl Default for Options {
 
 pub fn check(root: &Path, options: &Options) -> Result<Outcome, Error> {
     let facts = tsuka_semantic::analyze(root, &tsuka_semantic::Options { checkers: options.checkers })?;
-    let index = Index::new(&facts);
+    Ok(evaluate(&facts, options))
+}
+
+pub(crate) fn evaluate(facts: &ProgramFacts, options: &Options) -> Outcome {
+    let index = Index::new(facts);
     let excluded_path = |path: &str| options.exclude_paths.iter().any(|glob| glob_match(glob, path));
     // Facts from tests, support files and generated code inform the rules, but only the test rules check tests,
     // and nothing checks generated or support code (stories, fixtures, mocks, benchmarks, examples).
@@ -93,7 +113,7 @@ pub fn check(root: &Path, options: &Options) -> Result<Outcome, Error> {
     findings.sort_by(|a, b| (&a.at, a.rule, &a.message).cmp(&(&b.at, b.rule, &b.message)));
     let directives =
         facts.files.iter().filter(|file| !excluded.contains(file.path.as_str())).flat_map(|file| &file.directives);
-    Ok(suppress::apply(findings, directives, &options.rules))
+    suppress::apply(findings, directives, &options.rules)
 }
 
 /// Matches a `/`-separated path against a glob: `*` and `?` stay within one segment, `**` spans any number of them.

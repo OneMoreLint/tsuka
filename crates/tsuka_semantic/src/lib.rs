@@ -1,19 +1,21 @@
 mod entry;
 mod extract;
 pub mod facts;
+mod overlay;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use tsrs_ast::SourceFile;
+use tsrs_ast::{Diagnostic, SourceFile};
 use tsrs_compiler::{Program, ProgramOptions, new_compiler_host, new_program};
 use tsrs_core::context::Context;
 use tsrs_core::{CompilerOptions, P, tspath};
 use tsrs_tsoptions::{ParseConfigHost, get_parsed_command_line_of_config_file};
 use tsrs_vfs::{FS, bundled, osvfs};
 
-use crate::facts::ProgramFacts;
+use crate::facts::{Location, ProgramFacts, TypeError};
 
 #[derive(Debug)]
 pub enum Error {
@@ -61,34 +63,68 @@ pub struct Options {
 /// pool of one checker runs on the calling thread.
 const STACK_SIZE: usize = 512 << 20;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Diagnostics {
+    Skip,
+    Collect,
+}
+
 /// Reads the project whose `tsconfig.json` is in `root` and describes it as facts.
 pub fn analyze(root: &Path, options: &Options) -> Result<ProgramFacts, Error> {
+    let empty = BTreeMap::new();
+    run_on_worker(|| analyze_here(root, options, &empty, Diagnostics::Skip).map(|(facts, _)| facts))
+}
+
+/// Reads the project with in-memory file overrides (`Some(text)` replaces a file, `None` hides it), returning both
+/// extracted facts and TypeScript compiler errors for the project's own source files.
+pub fn analyze_with_diagnostics(
+    root: &Path,
+    options: &Options,
+    overlay: &BTreeMap<String, Option<String>>,
+) -> Result<(ProgramFacts, Vec<TypeError>), Error> {
+    run_on_worker(|| analyze_here(root, options, overlay, Diagnostics::Collect))
+}
+
+/// Checks the project with in-memory file overrides and returns TypeScript compiler errors for the project's own
+/// source files without extracting lint facts.
+pub fn diagnose(
+    root: &Path,
+    options: &Options,
+    overlay: &BTreeMap<String, Option<String>>,
+) -> Result<Vec<TypeError>, Error> {
+    run_on_worker(|| diagnose_here(root, options, overlay))
+}
+
+fn run_on_worker<T: Send>(job: impl FnOnce() -> Result<T, Error> + Send) -> Result<T, Error> {
     std::thread::scope(|scope| {
         let worker = std::thread::Builder::new()
             .name("tsuka".into())
             .stack_size(STACK_SIZE)
-            .spawn_scoped(scope, || analyze_here(root, options))
+            .spawn_scoped(scope, job)
             .map_err(Error::Thread)?;
         worker.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     })
 }
 
-fn analyze_here(root: &Path, options: &Options) -> Result<ProgramFacts, Error> {
-    let canonical =
-        std::fs::canonicalize(root).map_err(|source| Error::Io { path: root.display().to_string(), source })?;
-    let root = normalize_fs_path(&canonical);
-    let program = load(&root, options)?;
-    let ctx = Context::default();
-    let files: Vec<P<SourceFile>> =
-        program.source_files().iter().copied().filter(|file| is_own_source(&root, *file)).collect();
-    if files.is_empty() {
-        return Err(Error::NoSourceFiles { path: tspath::combine_paths(&root, &["tsconfig.json"]) });
-    }
+fn analyze_here(
+    root: &Path,
+    options: &Options,
+    overlay: &BTreeMap<String, Option<String>>,
+    diagnostics: Diagnostics,
+) -> Result<(ProgramFacts, Vec<TypeError>), Error> {
+    let LoadedProgram { root, program, ctx, files } = load_own_files(root, options, overlay)?;
 
     let collected = Mutex::new(Vec::with_capacity(files.len()));
+    let errors = Mutex::new(Vec::new());
     let pooled = program.for_each_checker_group(&ctx, &files, |checker, _, file| {
         let facts = extract::file_facts(&root, checker, file);
         collected.lock().unwrap_or_else(PoisonError::into_inner).push(facts);
+        if diagnostics == Diagnostics::Collect {
+            let file_errors = collect_file_errors(&root, program, &ctx, checker, file);
+            if !file_errors.is_empty() {
+                errors.lock().unwrap_or_else(PoisonError::into_inner).extend(file_errors);
+            }
+        }
     });
     if !pooled {
         return Err(Error::Compiler("tsrs created the program without a checker pool".into()));
@@ -96,8 +132,94 @@ fn analyze_here(root: &Path, options: &Options) -> Result<ProgramFacts, Error> {
     let mut files_facts = collected.into_inner().unwrap_or_else(PoisonError::into_inner);
     files_facts.sort_by(|a, b| a.path.cmp(&b.path));
 
+    let mut type_errors = errors.into_inner().unwrap_or_else(PoisonError::into_inner);
+    type_errors.sort();
+    type_errors.dedup();
+
     let public = entry::public_declarations(&root, program, &ctx, &files)?;
-    Ok(ProgramFacts { files: files_facts, public, fake_timers_everywhere: fake_timers_everywhere(&root) })
+    Ok((
+        ProgramFacts { files: files_facts, public, fake_timers_everywhere: fake_timers_everywhere(&root) },
+        type_errors,
+    ))
+}
+
+fn diagnose_here(
+    root: &Path,
+    options: &Options,
+    overlay: &BTreeMap<String, Option<String>>,
+) -> Result<Vec<TypeError>, Error> {
+    let LoadedProgram { root, program, ctx, files } = load_own_files(root, options, overlay)?;
+    let errors = Mutex::new(Vec::new());
+    let pooled = program.for_each_checker_group(&ctx, &files, |checker, _, file| {
+        let file_errors = collect_file_errors(&root, program, &ctx, checker, file);
+        if !file_errors.is_empty() {
+            errors.lock().unwrap_or_else(PoisonError::into_inner).extend(file_errors);
+        }
+    });
+    if !pooled {
+        return Err(Error::Compiler("tsrs created the program without a checker pool".into()));
+    }
+    let mut type_errors = errors.into_inner().unwrap_or_else(PoisonError::into_inner);
+    type_errors.sort();
+    type_errors.dedup();
+    Ok(type_errors)
+}
+
+struct LoadedProgram {
+    root: String,
+    program: &'static Program,
+    ctx: Context,
+    files: Vec<P<SourceFile>>,
+}
+
+fn load_own_files(
+    root: &Path,
+    options: &Options,
+    overlay: &BTreeMap<String, Option<String>>,
+) -> Result<LoadedProgram, Error> {
+    let canonical =
+        std::fs::canonicalize(root).map_err(|source| Error::Io { path: root.display().to_string(), source })?;
+    let root = normalize_fs_path(&canonical);
+    let program = load(&root, options, overlay)?;
+    let ctx = Context::default();
+    let files: Vec<P<SourceFile>> =
+        program.source_files().iter().copied().filter(|file| is_own_source(&root, *file)).collect();
+    if files.is_empty() {
+        return Err(Error::NoSourceFiles { path: tspath::combine_paths(&root, &["tsconfig.json"]) });
+    }
+    Ok(LoadedProgram { root, program, ctx, files })
+}
+
+fn collect_file_errors(
+    root: &str,
+    program: &'static Program,
+    ctx: &Context,
+    checker: &mut tsrs_checker::Checker,
+    file: P<SourceFile>,
+) -> Vec<TypeError> {
+    let mut diagnostics = program.get_syntactic_diagnostics(ctx, Some(file));
+    diagnostics.extend(program.get_bind_diagnostics(ctx, Some(file)));
+    diagnostics.extend(program.get_semantic_diagnostics_with_checker(ctx, checker, file));
+    diagnostics.into_iter().filter_map(|diagnostic| to_type_error(root, file, diagnostic)).collect()
+}
+
+fn to_type_error(root: &str, fallback: P<SourceFile>, diagnostic: P<Diagnostic>) -> Option<TypeError> {
+    if diagnostic.category().name() != "error" {
+        return None;
+    }
+    let file = diagnostic.file().unwrap_or(fallback);
+    let start = diagnostic.pos().unwrap_or(0);
+    let end = diagnostic.end().unwrap_or(start).max(start);
+    let (line, column) = tsrs_scanner::get_ecma_line_and_utf16_character_of_position(&*file, start);
+    let (end_line, end_column) = tsrs_scanner::get_ecma_line_and_utf16_character_of_position(&*file, end);
+    let at = Location {
+        file: relative(root, file.file_name()),
+        line: line as u32 + 1,
+        column: column + 1,
+        end_line: end_line as u32 + 1,
+        end_column: end_column + 1,
+    };
+    Some(TypeError { at, code: diagnostic.code(), message: diagnostic.message_text().to_owned() })
 }
 
 /// Whether the Jest configuration, in `package.json` or a `jest.config` file, turns fake timers on for every test.
@@ -129,8 +251,12 @@ impl ParseConfigHost for ConfigHost {
     }
 }
 
-fn load(root: &str, options: &Options) -> Result<&'static Program, Error> {
-    let fs: Arc<dyn FS> = Arc::new(bundled::wrap_fs(osvfs::fs()));
+fn load(root: &str, options: &Options, overlay: &BTreeMap<String, Option<String>>) -> Result<&'static Program, Error> {
+    let fs: Arc<dyn FS> = if overlay.is_empty() {
+        Arc::new(bundled::wrap_fs(osvfs::fs()))
+    } else {
+        Arc::new(bundled::wrap_fs(overlay::OverlayFs::new(osvfs::fs(), root, overlay)))
+    };
     let host = ConfigHost { cwd: root.to_string(), fs: Arc::clone(&fs) };
     let tsconfig = tspath::combine_paths(root, &["tsconfig.json"]);
     let overrides = CompilerOptions {

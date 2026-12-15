@@ -18,6 +18,10 @@ error[overwide-contract]: `requireUser` declares `User | undefined`, but never r
    = legit if: a missing result is part of the contract and an implementation that returns one is planned
 ```
 
+## Fixing automatically
+
+`tsuka fix` removes `?` and strips `null` / `undefined` from explicit parameter and return unions, and cleans up dead null handling on un-reassigned parameters (`x?.y` → `x.y`, `x?.[k]` → `x[k]`, `x?.()` → `x()`, `x ?? fallback` → `x`, `x!` → `x`, and `if (x == null) ...` without an `else`). Edits that introduce a TypeScript error are backed out automatically.
+
 ## When it stays silent
 
 Each case has a variant in [`tests/fixtures/overwide-contract/variants/`](../../tests/fixtures/overwide-contract/variants/), an edit of the reported fixture that silences the finding:

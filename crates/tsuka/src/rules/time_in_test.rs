@@ -34,6 +34,7 @@ pub fn check(index: &Index) -> Vec<Finding> {
                     .to_owned(),
                 legit_if: "the test measures real time on purpose, such as a benchmark or a timeout of real I/O"
                     .to_owned(),
+                autofix: None,
             })
         })
         .collect()

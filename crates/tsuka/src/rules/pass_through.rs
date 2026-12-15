@@ -1,9 +1,10 @@
 use std::collections::BTreeSet;
 
-use tsuka_semantic::facts::{Forward, Function, SymbolKey, Target};
+use tsuka_semantic::facts::{Forward, Function, Location, SymbolKey, Target};
 
 use super::{key, list_locations};
 use crate::Finding;
+use crate::fix::Autofix;
 use crate::index::Index;
 
 pub(super) const RULE: &str = "pass-through";
@@ -126,8 +127,73 @@ fn report(index: &Index, head: &Function) -> Option<Finding> {
             "callers must not depend on the library behind `{target_name}`; then give `{head_name}` types of its own"
         ),
     };
+    let autofix = pass_through_autofix(index, head, &chain, last, target);
     let key = key(&head.key.file, head_name);
-    Some(Finding { rule: RULE, key, at: head.at.clone(), message, evidence, fix, legit_if })
+    Some(Finding { rule: RULE, key, at: head.at.clone(), message, evidence, fix, legit_if, autofix })
+}
+
+fn pass_through_autofix(
+    index: &Index,
+    head: &Function,
+    chain: &[&Function],
+    last: &Forward,
+    target: &Target,
+) -> Option<Autofix> {
+    if index.is_public(&head.key) {
+        if chain.len() != 1 || last.construct || !last.plain_identifier || !matches!(target, Target::Workspace(_)) {
+            return None;
+        }
+        let declaration = head.decl_extent.clone()?;
+        let head_name = &head.key.name;
+        let mut same_file_refs = Vec::new();
+        for reference in index.refs_of(&head.key) {
+            if reference.at.file != head.key.file || inside_span(&reference.at, &declaration) {
+                continue;
+            }
+            if !reference.direct_ident {
+                return None;
+            }
+            same_file_refs.push((reference.at.clone(), last.callee_text.clone()));
+        }
+        let replacement = if last.callee_text == *head_name {
+            format!("export {{ {head_name} }};")
+        } else {
+            format!("export {{ {} as {head_name} }};", last.callee_text)
+        };
+        return Some(Autofix::ReexportWrapper { declaration, replacement, same_file_refs });
+    }
+
+    let file = &head.key.file;
+    let mut declarations = Vec::with_capacity(chain.len());
+    for wrapper in chain {
+        if &wrapper.key.file != file {
+            return None;
+        }
+        if index.import_bindings_of(&wrapper.key).iter().any(|binding| &binding.statement.file != file) {
+            return None;
+        }
+        declarations.push(wrapper.decl_extent.clone()?);
+    }
+    let target_expr = if last.construct { format!("new {}", last.callee_text) } else { last.callee_text.clone() };
+    let mut refs = Vec::new();
+    for wrapper in chain {
+        for reference in index.refs_of(&wrapper.key) {
+            if declarations.iter().any(|decl| inside_span(&reference.at, decl)) {
+                continue;
+            }
+            if &reference.at.file != file || !reference.direct_ident {
+                return None;
+            }
+            refs.push((reference.at.clone(), target_expr.clone()));
+        }
+    }
+    Some(Autofix::InlineSameFileWrapper { declarations, refs })
+}
+
+fn inside_span(inner: &Location, outer: &Location) -> bool {
+    inner.file == outer.file
+        && (inner.line, inner.column) >= (outer.line, outer.column)
+        && (inner.end_line, inner.end_column) <= (outer.end_line, outer.end_column)
 }
 
 fn is_test_seam_name(name: &str) -> bool {

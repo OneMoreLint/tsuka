@@ -110,11 +110,38 @@ tsuka check . --format sarif > tsuka.sarif
 tsuka check . --write-baseline tsuka-baseline.json
 tsuka check . --baseline tsuka-baseline.json
 
+# Make the mechanical fixes tsuka can make by itself, then count what is left
+tsuka fix
+tsuka fix --only overwide-contract --dry-run
+
 # Keep ANSI colors when piping to a pager
 tsuka check . --color always | less -R
 ```
 
 `tsuka` exits with **`0`** when clean, **`1`** when findings are reported, and **`2`** on errors — ready for CI and coding-agent loops out of the box.
+
+### 3. Let `tsuka fix` make the mechanical fixes
+
+`tsuka fix` runs the selected rules (with the same `--only`, `--ignore`, `--profile`, `--baseline`, and `tsuka.toml` settings as `check`) and makes the edits their findings ask for where the change is mechanical:
+
+- **`overwide-contract`**: removes `?` and strips `null` / `undefined` from explicit parameter and return unions (`User | null` → `User`), and cleans up the dead null handling on un-reassigned parameters (`x?.y` → `x.y`, `x?.[k]` → `x[k]`, `x?.()` → `x()`, `x ?? fallback` → `x`, `x!` → `x`, and `if (x == null) ...` without an `else`).
+- **`write-only-state`**: removes write-only class fields (not constructor parameter properties) and single-declarator exported `let`/`var` variables together with their write statements, when every initializer and assigned value is pure (no calls or side effects).
+- **`unused-contract-member`**: removes unused members from interfaces (and from implementing classes when nothing uses them directly either), and deletes completely unused interfaces that are referenced only in `implements` clauses along with their `implements` entries, imports, and files left with no code.
+- **`invariant-argument`**: removes redundant parameter defaults (`unit: string = "ms"` → `unit: string`) when every call passes a non-`undefined` value and the parameter has an explicit type annotation.
+- **`pass-through`**: turns public wrappers into direct re-exports (`export { compute as calculate };`), and inlines and removes internal wrappers whose references all stay in the same file.
+- **Unused suppressions**: removes `// tsuka-ignore[...]` and `// tsuka-ignore-file[...]` comments that silence nothing when every rule they name ran.
+
+Every candidate set of edits is type-checked in memory with `tsrs` against the project's `tsconfig.json`. Any fix that introduces a TypeScript error is bisected out and listed with the compiler error, while the remaining fixes are kept. `tsuka fix` refuses to run on uncommitted git changes or untracked directories unless `--allow-dirty` is passed, and `--dry-run` reports what would change without touching any file on disk.
+
+```text
+tsuka: fixed 5 findings in 2 files
+      3  overwide-contract
+      2  write-only-state
+tsuka: removed 1 unused suppression
+tsuka: 2 findings left that tsuka could not fix by itself; `tsuka check` lists them
+      1  pass-through
+      1  write-only-state
+```
 
 ---
 
@@ -193,18 +220,23 @@ Every rule belongs to a profile, and all of them run by default. `--profile slop
 usage: tsuka check [<project>] [--format text|json|sarif] [--color auto|always|never]
                    [--profile <profile>] [--only <rule>,...] [--ignore <rule>,...]
                    [--baseline <file>] [--write-baseline <file>]
+       tsuka fix [<project>] [--dry-run] [--allow-dirty]
+                 [--profile <profile>] [--only <rule>,...] [--ignore <rule>,...]
+                 [--baseline <file>]
        tsuka --help | --version
 ```
 
 | Flag | Values | Default | Notes |
 |---|---|---|---|
-| `--format` | `text`, `json`, `sarif` | `text` | `text` renders source snippets and carets; `json` is the contract below; `sarif` is SARIF 2.1.0 for code scanning |
-| `--color` | `auto`, `always`, `never` | `auto` | `auto` enables ANSI color only in a TTY and respects [`NO_COLOR`](https://no-color.org/) |
+| `--format` | `text`, `json`, `sarif` | `text` | `check` only: `text` renders source snippets and carets; `json` is the contract below; `sarif` is SARIF 2.1.0 for code scanning |
+| `--color` | `auto`, `always`, `never` | `auto` | `check` only: `auto` enables ANSI color only in a TTY and respects [`NO_COLOR`](https://no-color.org/) |
 | `--profile` | `slop`, `architecture`, `experimental`, `all` | `all` | Runs the rules of one profile |
 | `--only` | comma-separated rules | none | Runs exactly these rules, whatever the profile |
 | `--ignore` | comma-separated rules | none | Skips these rules |
-| `--baseline` | file | none | Hides the findings recorded in the file |
-| `--write-baseline` | file | none | Records the current findings in the file and exits with `0` |
+| `--baseline` | file | none | Hides the findings recorded in the file (and leaves them untouched in `fix`) |
+| `--write-baseline` | file | none | `check` only: records the current findings in the file and exits with `0` |
+| `--dry-run` | flag | off | `fix` only: reports what would change without modifying any files on disk |
+| `--allow-dirty` | flag | off | `fix` only: runs even when git reports uncommitted changes or does not track `<project>` |
 
 `--only` and `--ignore` can be repeated. `tsuka --help` lists every rule with its profile.
 
@@ -260,6 +292,7 @@ The comment covers the next line of code (past blank lines, other comments and d
       "message": "`loadUser` only passes its arguments on: loadUser → getUser → findUser",
       "location": { "file": "src/service.ts", "line": 7, "column": 14, "end_line": 7, "end_column": 22 },
       "evidence": ["parameter and return types are identical to those of `findUser`", "callers: src/main.ts:3:1"],
+      "fixable": false,
       "fix": "call `findUser` directly and remove `loadUser`, `getUser`",
       "legit_if": "callers must not depend on `findUser` directly, for example because it belongs to another layer",
       "suppress": "// tsuka-ignore[pass-through]: <reason>",

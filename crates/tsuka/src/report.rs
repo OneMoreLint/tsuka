@@ -71,7 +71,29 @@ pub fn pretty(root: &Path, outcome: &Outcome, color: bool) -> String {
         let file_word = if files == 1 { "file" } else { "files" };
         writeln!(out, "{bold_red}{count} {finding_word}{reset}{bold} in {files} {file_word}{extras}{reset}").unwrap();
     }
+    if let Some(hint) = fix_hint(outcome) {
+        writeln!(out, "{hint}").unwrap();
+    }
     out
+}
+
+/// How many findings and unused suppressions `tsuka fix` can take; `None` when none.
+fn fix_hint(outcome: &Outcome) -> Option<String> {
+    let fixable = outcome.findings.iter().filter(|finding| finding.fixable()).count();
+    let unused = outcome.notes.iter().filter(|note| note.fixable()).count();
+    let mut parts = Vec::new();
+    if fixable > 0 {
+        if fixable == outcome.findings.len() {
+            parts.push("fix all of them".to_owned());
+        } else {
+            parts.push(format!("fix {fixable} of them"));
+        }
+    }
+    if unused > 0 {
+        let word = if unused == 1 { "unused suppression" } else { "unused suppressions" };
+        parts.push(format!("remove {unused} {word}"));
+    }
+    (!parts.is_empty()).then(|| format!("tsuka: `tsuka fix` can {} by itself", parts.join(" and ")))
 }
 
 /// Bump `SCHEMA_VERSION` when a field changes meaning or goes away; new fields keep it.
@@ -104,6 +126,7 @@ struct JsonFinding<'a> {
     message: &'a str,
     location: &'a Location,
     evidence: &'a [String],
+    fixable: bool,
     fix: &'a str,
     legit_if: &'a str,
     suppress: String,
@@ -131,6 +154,7 @@ pub fn json(outcome: &Outcome) -> String {
                 message: &finding.message,
                 location: &finding.at,
                 evidence: &finding.evidence,
+                fixable: finding.fixable(),
                 fix: &finding.fix,
                 legit_if: &finding.legit_if,
                 suppress: rule.suppress(),
@@ -348,8 +372,10 @@ mod tests {
             evidence: vec!["production calls: src/page.ts:4:3".into()],
             fix: "remove `retries` and use `3` inside `fetchUser`".into(),
             legit_if: "callers outside this project need other values".into(),
+            autofix: None,
         };
-        let note = Note { at: at(3, 1, 30), message: "unused tsuka-ignore[pass-through]".into() };
+        let note =
+            Note { at: at(3, 1, 30), message: "unused tsuka-ignore[pass-through]".into(), unused_directive: None };
         Outcome { findings: vec![finding], suppressed: 2, baselined: 0, notes: vec![note] }
     }
 
@@ -391,6 +417,7 @@ mod tests {
         assert_eq!(finding["severity"], "warning");
         assert_eq!(finding["profile"], "experimental");
         assert_eq!(finding["fingerprint"], sample().findings[0].fingerprint());
+        assert_eq!(finding["fixable"], false);
         assert_eq!(finding["location"]["end_column"], 54);
         assert_eq!(finding["suppress"], "// tsuka-ignore[invariant-argument]: <reason>");
         assert_eq!(

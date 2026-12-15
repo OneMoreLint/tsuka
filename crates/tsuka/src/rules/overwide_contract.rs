@@ -3,6 +3,7 @@ use tsuka_semantic::facts::{Call, Function, Location, Param, RefKind, Returns};
 use super::invariant_argument::{self, label};
 use super::{key, list_locations, snippet};
 use crate::Finding;
+use crate::fix::Autofix;
 use crate::index::Index;
 
 pub(super) const RULE: &str = "overwide-contract";
@@ -77,6 +78,19 @@ fn param_finding(index: &Index, function: &Function, param: &Param, position: us
         evidence.push(format!("these checks of {label} are then dead: {}", list_locations(checks)));
         fix.push_str(", and remove the checks");
     }
+    let question = param.question.clone();
+    let type_replace = param.type_annotation.clone().zip(param.non_nullish_type.clone());
+    let cleanups = match &param.key {
+        Some(param_key) if index.refs_of(param_key).iter().all(|r| r.kind != RefKind::Write) => {
+            index.null_cleanups_of(param_key).iter().map(|cleanup| (*cleanup).clone()).collect()
+        }
+        _ => Vec::new(),
+    };
+    let autofix = (question.is_some() || type_replace.is_some()).then_some(Autofix::Overwide {
+        question,
+        type_replace,
+        cleanups,
+    });
     Finding {
         rule: RULE,
         key: key(&function.key.file, &format!("{name}({})", label.trim_matches('`'))),
@@ -85,11 +99,17 @@ fn param_finding(index: &Index, function: &Function, param: &Param, position: us
         evidence,
         fix,
         legit_if: format!("callers outside the project leave it out; then export `{name}` from an entry point"),
+        autofix,
     }
 }
 
 fn return_finding(function: &Function, returns: &Returns) -> Finding {
     let name = &function.key.name;
+    let autofix = returns.non_nullish_type.clone().map(|replacement| Autofix::Overwide {
+        question: None,
+        type_replace: Some((returns.at.clone(), replacement)),
+        cleanups: Vec::new(),
+    });
     Finding {
         rule: RULE,
         key: key(&function.key.file, &format!("{name}:return")),
@@ -108,5 +128,6 @@ fn return_finding(function: &Function, returns: &Returns) -> Finding {
             "remove `null` and `undefined` from the return type of `{name}`, and the checks callers make on its result"
         ),
         legit_if: "a missing result is part of the contract and an implementation that returns one is planned".into(),
+        autofix,
     }
 }

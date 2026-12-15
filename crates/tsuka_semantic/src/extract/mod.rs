@@ -5,7 +5,7 @@ mod directives;
 mod refs;
 mod types;
 
-use tsrs_ast::{self as ast, Kind, Node, NodeFlags, SourceFile, Symbol, SymbolFlags};
+use tsrs_ast::{self as ast, Kind, ModifierFlags, Node, NodeFlags, SourceFile, Symbol, SymbolFlags};
 use tsrs_checker::Checker;
 use tsrs_core::P;
 
@@ -140,6 +140,9 @@ impl Extractor<'_> {
                 self.null_check(node);
                 self.assigned_out(node);
             }
+            Kind::IfStatement => self.null_guard(node),
+            Kind::NonNullExpression => self.non_null_assertion(node),
+            Kind::ImportDeclaration => self.import_declaration(node),
             Kind::CaseClause => self.name_compare(node),
             _ => {}
         }
@@ -161,6 +164,7 @@ impl Extractor<'_> {
         self.body_shape(declaration, function);
         self.facts.functions.push(Function {
             at: location(self.root, declaration.name().unwrap_or(declaration)),
+            decl_extent: function_decl_extent(self.root, declaration),
             key: key.clone(),
             deprecated: ast::is_deprecated_declaration(declaration),
             type_params: self.type_params(function),
@@ -173,13 +177,25 @@ impl Extractor<'_> {
 
     fn param(&mut self, param: P<Node>) -> Param {
         let data = param.as_parameter_declaration();
-        let optional = data.question_token().is_some();
+        let question_token = data.question_token();
+        let optional = question_token.is_some();
         let initializer = data.initializer();
         let default = initializer.map(|value| source_text(value).to_string());
         let empty_object_default = default.as_deref().is_some_and(|text| text.trim() == "{}");
         let ambient_default = initializer.is_some_and(|value| !self.is_static_default(value))
             || ((optional || empty_object_default) && self.is_di_bag(param));
         let named = param.name().is_some_and(|name| name.kind() == Kind::Identifier);
+        let type_node = param.type_node();
+        let non_nullish_type = type_node.and_then(types::strip_nullish_type_text);
+        let default_tail = match (type_node, initializer) {
+            (Some(type_node), Some(init)) => {
+                let file = source_file_of(param);
+                let start = type_node.end().expect_source("parsed nodes have source positions");
+                let end = init.end().expect_source("parsed nodes have source positions").max(start);
+                Some(span_location(self.root, file, start, end))
+            }
+            _ => None,
+        };
         Param {
             key: if named { key_of_declaration(self.root, param) } else { None },
             at: location(self.root, param),
@@ -188,6 +204,10 @@ impl Extractor<'_> {
             ambient_default,
             rest: data.dot_dot_dot_token().is_some(),
             nullable: self.nullable_param(param),
+            question: question_token.map(|token| location(self.root, token)),
+            type_annotation: type_node.map(|node| location(self.root, node)),
+            non_nullish_type,
+            default_tail,
         }
     }
 
@@ -204,11 +224,13 @@ impl Extractor<'_> {
         if !self.names_function(callee) {
             return None;
         }
+        let callee_text = source_text(callee).to_string();
+        let plain_identifier = callee.kind() == Kind::Identifier;
         let target = match self.resolve(callee).and_then(|symbol| self.callable_key(symbol)) {
             Some(key) => Target::Workspace(key),
-            None => Target::External(source_text(callee).to_string()),
+            None => Target::External(callee_text.clone()),
         };
-        Some(Forward { target, construct: call.kind() == Kind::NewExpression })
+        Some(Forward { target, construct: call.kind() == Kind::NewExpression, callee_text, plain_identifier })
     }
 
     /// The call or `new` expression that `function`'s body consists of, if it passes every parameter on,
@@ -569,9 +591,31 @@ fn location(root: &str, node: P<Node>) -> Location {
     let file = source_file_of(node);
     let start = token_pos_in(file, node);
     let end = node.end().expect_source("parsed nodes have source positions").max(start);
+    span_location(root, file, start, end)
+}
+
+fn span_location(root: &str, file: P<SourceFile>, start: u32, end: u32) -> Location {
     let (line, column) = line_and_column(file, start);
     let (end_line, end_column) = line_and_column(file, end);
     Location { file: relative(root, file.file_name()), line, column, end_line, end_column }
+}
+
+/// Full declaration span of a standalone function declaration or single-declarator variable statement.
+fn function_decl_extent(root: &str, declaration: P<Node>) -> Option<Location> {
+    match declaration.kind() {
+        Kind::FunctionDeclaration => {
+            (!ast::has_syntactic_modifier(declaration, ModifierFlags::Default)).then(|| location(root, declaration))
+        }
+        Kind::VariableDeclaration => {
+            let list = declaration.parent().filter(|parent| parent.kind() == Kind::VariableDeclarationList)?;
+            if list.as_variable_declaration_list().declarations.nodes().len() != 1 {
+                return None;
+            }
+            let statement = list.parent().filter(|parent| parent.kind() == Kind::VariableStatement)?;
+            Some(location(root, statement))
+        }
+        _ => None,
+    }
 }
 
 /// The 1-based line and UTF-16 column of `pos`.

@@ -3,8 +3,11 @@ use tsrs_checker::Type;
 use tsrs_checker::types::{ContextFlags, ObjectFlags, TypeFlags};
 use tsrs_core::P;
 
-use super::{Extractor, in_declaration_file, key_of_declaration, location, resolve_alias, string_literal};
-use crate::facts::{Import, Ref, RefKind, SymbolKey};
+use super::{
+    Extractor, in_declaration_file, key_of_declaration, location, resolve_alias, source_file_of, span_location,
+    string_literal,
+};
+use crate::facts::{Import, ImportBinding, Location, NullCleanup, NullCleanupKind, Ref, RefKind, SymbolKey};
 
 /// Methods of the lib collections that change the collection they are called on.
 const MUTATORS: &[&str] = &[
@@ -31,6 +34,8 @@ struct RefMeta {
     receiver: Option<SymbolKey>,
     fresh: bool,
     mapped_receiver: bool,
+    write_statement: Option<Location>,
+    direct_ident: bool,
 }
 
 // korsai-ignore[impl-away-from-type]: this module adds the extractor's methods for one topic
@@ -78,7 +83,11 @@ impl Extractor<'_> {
             let from_class = if member_read { self.class_around(identifier) } else { None };
             RefMeta { from_class, ..RefMeta::default() }
         };
-        self.push_refs(keys, kinds, identifier, RefMeta { import, ..meta });
+        let reference = if member { parent } else { identifier };
+        let write_statement =
+            if kinds == [RefKind::Write] { self.pure_write_statement(reference, member) } else { None };
+        let direct_ident = !member && !shorthand;
+        self.push_refs(keys, kinds, identifier, RefMeta { import, write_statement, direct_ident, ..meta });
     }
 
     /// Whether the reference reaches its target through a static `import` in this file, and whether that import is
@@ -118,6 +127,8 @@ impl Extractor<'_> {
             receiver: self.receiver(object),
             fresh: self.fresh(object),
             mapped_receiver: self.is_mapped_receiver(object),
+            write_statement: None,
+            direct_ident: false,
         }
     }
 
@@ -137,6 +148,8 @@ impl Extractor<'_> {
                     receiver: meta.receiver.clone(),
                     fresh: meta.fresh,
                     mapped_receiver: meta.mapped_receiver,
+                    write_statement: meta.write_statement.clone(),
+                    direct_ident: meta.direct_ident,
                 });
             }
         }
@@ -182,15 +195,287 @@ impl Extractor<'_> {
         else {
             return;
         };
-        let Some(&declaration) =
-            self.checker.get_symbol_at_location_exported(checked).and_then(|symbol| symbol.declarations().first())
-        else {
+        let Some(to) = self.param_key(checked) else {
             return;
         };
-        if declaration.kind() == Kind::Parameter
-            && let Some(to) = key_of_declaration(self.root, declaration)
+        self.push_refs(vec![to.clone()], &[RefKind::NullCheck], node, RefMeta::default());
+        self.record_null_cleanup(node, to);
+    }
+
+    /// `if (x == null) ...` (without an `else`) on a parameter: dead once `x` is non-nullish.
+    pub(super) fn null_guard(&mut self, node: P<Node>) {
+        let data = node.as_if_statement();
+        if data.else_statement.is_some() || !node.parent().is_some_and(is_statement_list) {
+            return;
+        }
+        let Some(param) = self.null_guard_param(data.expression) else {
+            return;
+        };
+        self.facts.null_cleanups.push(NullCleanup {
+            param,
+            kind: NullCleanupKind::DeleteNullGuard,
+            at: location(self.root, node),
+        });
+    }
+
+    /// `x!` directly on a parameter identifier.
+    pub(super) fn non_null_assertion(&mut self, node: P<Node>) {
+        let operand = node.as_non_null_expression().expression();
+        let inner = ast::skip_parentheses(operand);
+        if inner.kind() != Kind::Identifier {
+            return;
+        }
+        let Some(param) = self.param_key(inner) else {
+            return;
+        };
+        let file = source_file_of(node);
+        let start = operand.end().expect_source("parsed nodes have source positions");
+        let end = node.end().expect_source("parsed nodes have source positions").max(start);
+        self.facts.null_cleanups.push(NullCleanup {
+            param,
+            kind: NullCleanupKind::DeleteNonNull,
+            at: span_location(self.root, file, start, end),
+        });
+    }
+
+    /// Named `import { ... }` bindings resolving to project declarations, for cleaning up imports of deleted types.
+    pub(super) fn import_declaration(&mut self, node: P<Node>) {
+        let Some(clause) = node.as_import_declaration().import_clause else {
+            return;
+        };
+        let clause_data = clause.as_import_clause();
+        let Some(named) = clause_data.named_bindings.filter(|bindings| bindings.kind() == Kind::NamedImports) else {
+            return;
+        };
+        let elements = named.as_named_imports().elements().nodes();
+        let sole_in_statement = clause_data.name.is_none() && elements.len() == 1;
+        let statement = location(self.root, node);
+        for &specifier in elements {
+            let Some(name) = specifier.name() else {
+                continue;
+            };
+            let Some(symbol) = self.resolve(name) else {
+                continue;
+            };
+            let Some(&declaration) = symbol.declarations().first() else {
+                continue;
+            };
+            let Some(target) = key_of_declaration(self.root, declaration) else {
+                continue;
+            };
+            self.facts.import_bindings.push(ImportBinding {
+                target,
+                statement: statement.clone(),
+                specifier: location(self.root, specifier),
+                sole_in_statement,
+            });
+        }
+    }
+
+    fn record_null_cleanup(&mut self, node: P<Node>, param: SymbolKey) {
+        match node.kind() {
+            Kind::PropertyAccessExpression => {
+                if let Some(qdot) = node.question_dot_token() {
+                    self.facts.null_cleanups.push(NullCleanup {
+                        param,
+                        kind: NullCleanupKind::OptionalDot,
+                        at: location(self.root, qdot),
+                    });
+                }
+            }
+            Kind::ElementAccessExpression | Kind::CallExpression => {
+                if let Some(qdot) = node.question_dot_token() {
+                    self.facts.null_cleanups.push(NullCleanup {
+                        param,
+                        kind: NullCleanupKind::DeleteOptional,
+                        at: location(self.root, qdot),
+                    });
+                }
+            }
+            Kind::BinaryExpression => {
+                let data = node.as_binary_expression();
+                if data.operator_token.kind() == Kind::QuestionQuestionToken {
+                    let file = source_file_of(node);
+                    let start = data.left.end().expect_source("parsed nodes have source positions");
+                    let end = node.end().expect_source("parsed nodes have source positions").max(start);
+                    self.facts.null_cleanups.push(NullCleanup {
+                        param,
+                        kind: NullCleanupKind::DeleteNullishCoalesceTail,
+                        at: span_location(self.root, file, start, end),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn param_key(&mut self, identifier: P<Node>) -> Option<SymbolKey> {
+        let &declaration = self
+            .checker
+            .get_symbol_at_location_exported(identifier)
+            .and_then(|symbol| symbol.declarations().first())?;
+        (declaration.kind() == Kind::Parameter).then(|| key_of_declaration(self.root, declaration))?
+    }
+
+    /// If `expr` is strictly a nullish test of one parameter (`x == null`, `x === undefined`, `typeof x === "undefined"`,
+    /// or `||` of such tests on the same parameter), returns that parameter's key.
+    fn null_guard_param(&mut self, expr: P<Node>) -> Option<SymbolKey> {
+        let expr = ast::skip_parentheses(expr);
+        if expr.kind() != Kind::BinaryExpression {
+            return None;
+        }
+        let data = expr.as_binary_expression();
+        let (left, right) = (data.left, data.right.get());
+        match data.operator_token.kind() {
+            Kind::BarBarToken => {
+                let a = self.null_guard_param(left)?;
+                let b = self.null_guard_param(right)?;
+                (a == b).then_some(a)
+            }
+            Kind::EqualsEqualsToken | Kind::EqualsEqualsEqualsToken => {
+                let target = if is_nullish(right) {
+                    Some(left)
+                } else if is_nullish(left) {
+                    Some(right)
+                } else {
+                    typeof_undefined(left, right).or_else(|| typeof_undefined(right, left))
+                }?;
+                let target = ast::skip_parentheses(target);
+                (target.kind() == Kind::Identifier).then(|| self.param_key(target))?
+            }
+            _ => None,
+        }
+    }
+
+    /// If `reference` is the target of a standalone pure write statement (`this.count++`, `this.x = 0`, etc.) in a
+    /// statement list, returns the span of that `ExpressionStatement`.
+    fn pure_write_statement(&mut self, reference: P<Node>, member: bool) -> Option<Location> {
+        if member
+            && let Some(receiver) = reference.expression()
+            && !self.is_pure_expr(receiver)
         {
-            self.push_refs(vec![to], &[RefKind::NullCheck], node, RefMeta::default());
+            return None;
+        }
+        let mut target = reference;
+        while let Some(parent) = target.parent()
+            && parent.kind() == Kind::ParenthesizedExpression
+        {
+            target = parent;
+        }
+        let write_expr = target.parent()?;
+        match write_expr.kind() {
+            Kind::BinaryExpression => {
+                let data = write_expr.as_binary_expression();
+                if data.left != target || !is_assignment_operator(data.operator_token.kind()) {
+                    return None;
+                }
+                if !self.is_pure_expr(data.right.get()) {
+                    return None;
+                }
+            }
+            Kind::PrefixUnaryExpression => {
+                let data = write_expr.as_prefix_unary_expression();
+                if !matches!(data.operator, Kind::PlusPlusToken | Kind::MinusMinusToken) {
+                    return None;
+                }
+            }
+            Kind::PostfixUnaryExpression => {
+                let data = write_expr.as_postfix_unary_expression();
+                if !matches!(data.operator, Kind::PlusPlusToken | Kind::MinusMinusToken) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        let stmt = write_expr.parent().filter(|parent| parent.kind() == Kind::ExpressionStatement)?;
+        stmt.parent().is_some_and(is_statement_list).then(|| location(self.root, stmt))
+    }
+
+    /// Whether evaluating `node` has no observable side effects (literals, names, simple non-getter property reads,
+    /// pure containers and operators — never arbitrary calls).
+    pub(super) fn is_pure_expr(&mut self, node: P<Node>) -> bool {
+        self.pure_expr(node, 0)
+    }
+
+    fn pure_expr(&mut self, node: P<Node>, depth: u32) -> bool {
+        const MAX_DEPTH: u32 = 16;
+        if depth > MAX_DEPTH {
+            return false;
+        }
+        let node = ast::skip_parentheses(node);
+        match node.kind() {
+            Kind::StringLiteral
+            | Kind::NoSubstitutionTemplateLiteral
+            | Kind::NumericLiteral
+            | Kind::BigIntLiteral
+            | Kind::TrueKeyword
+            | Kind::FalseKeyword
+            | Kind::NullKeyword
+            | Kind::RegularExpressionLiteral
+            | Kind::ThisKeyword
+            | Kind::Identifier => true,
+            Kind::PropertyAccessExpression => {
+                let Some(object) = node.expression() else {
+                    return false;
+                };
+                if !self.pure_expr(object, depth + 1) {
+                    return false;
+                }
+                let is_getter = node
+                    .name()
+                    .and_then(|name| self.checker.get_symbol_at_location_exported(name))
+                    .is_some_and(|symbol| symbol.flags().contains(SymbolFlags::GetAccessor));
+                !is_getter
+            }
+            Kind::PrefixUnaryExpression => {
+                let data = node.as_prefix_unary_expression();
+                matches!(data.operator, Kind::PlusToken | Kind::MinusToken | Kind::TildeToken | Kind::ExclamationToken)
+                    && self.pure_expr(data.operand, depth + 1)
+            }
+            Kind::TypeOfExpression | Kind::VoidExpression | Kind::AsExpression | Kind::SatisfiesExpression => {
+                node.expression().is_some_and(|expr| self.pure_expr(expr, depth + 1))
+            }
+            Kind::NonNullExpression => self.pure_expr(node.as_non_null_expression().expression(), depth + 1),
+            Kind::BinaryExpression => {
+                let data = node.as_binary_expression();
+                !is_assignment_operator(data.operator_token.kind())
+                    && data.operator_token.kind() != Kind::CommaToken
+                    && self.pure_expr(data.left, depth + 1)
+                    && self.pure_expr(data.right.get(), depth + 1)
+            }
+            Kind::ConditionalExpression => {
+                let data = node.as_conditional_expression();
+                self.pure_expr(data.condition, depth + 1)
+                    && self.pure_expr(data.when_true, depth + 1)
+                    && self.pure_expr(data.when_false, depth + 1)
+            }
+            Kind::ArrayLiteralExpression => node
+                .as_array_literal_expression()
+                .elements
+                .nodes()
+                .iter()
+                .all(|&el| el.kind() != Kind::SpreadElement && self.pure_expr(el, depth + 1)),
+            Kind::ObjectLiteralExpression => {
+                node.as_object_literal_expression().properties.nodes().iter().all(|&prop| match prop.kind() {
+                    Kind::PropertyAssignment => prop.initializer().is_some_and(|v| self.pure_expr(v, depth + 1)),
+                    Kind::ShorthandPropertyAssignment => true,
+                    _ => false,
+                })
+            }
+            Kind::TemplateExpression => node
+                .as_template_expression()
+                .template_spans()
+                .nodes()
+                .iter()
+                .all(|&span| span.expression().is_some_and(|expr| self.pure_expr(expr, depth + 1))),
+            Kind::NewExpression => {
+                node.arguments().is_empty()
+                    && node.expression().map(ast::skip_parentheses).is_some_and(|callee| {
+                        callee.kind() == Kind::Identifier
+                            && matches!(callee.text(), "Map" | "Set" | "WeakMap" | "WeakSet")
+                    })
+            }
+            _ => false,
         }
     }
 
@@ -571,6 +856,32 @@ fn compared_name(node: P<Node>) -> Option<String> {
     } else {
         None
     }
+}
+
+fn is_statement_list(node: P<Node>) -> bool {
+    matches!(node.kind(), Kind::Block | Kind::SourceFile | Kind::CaseClause | Kind::DefaultClause | Kind::ModuleBlock)
+}
+
+fn is_assignment_operator(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::EqualsToken
+            | Kind::PlusEqualsToken
+            | Kind::MinusEqualsToken
+            | Kind::AsteriskEqualsToken
+            | Kind::AsteriskAsteriskEqualsToken
+            | Kind::SlashEqualsToken
+            | Kind::PercentEqualsToken
+            | Kind::LessThanLessThanEqualsToken
+            | Kind::GreaterThanGreaterThanEqualsToken
+            | Kind::GreaterThanGreaterThanGreaterThanEqualsToken
+            | Kind::AmpersandEqualsToken
+            | Kind::BarEqualsToken
+            | Kind::CaretEqualsToken
+            | Kind::BarBarEqualsToken
+            | Kind::AmpersandAmpersandEqualsToken
+            | Kind::QuestionQuestionEqualsToken
+    )
 }
 
 fn is_equality(operator: Kind) -> bool {

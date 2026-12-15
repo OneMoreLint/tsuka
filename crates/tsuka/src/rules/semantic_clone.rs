@@ -50,6 +50,7 @@ pub fn check(index: &Index) -> Vec<Finding> {
                 fix: fix(keeper, copy),
                 legit_if: "the copies are meant to change apart, for example in features owned by different teams"
                     .into(),
+                autofix: None,
             });
         }
     }

@@ -18,6 +18,10 @@ warning[write-only-state]: `Counter.count` is written but never read
    = legit if: code outside the project reads it, then export `Counter` from an entry point; or a serializer or framework reads it without naming it
 ```
 
+## Fixing automatically
+
+`tsuka fix` deletes write-only class fields (other than constructor parameter properties) and single-declarator exported `let`/`var` variables along with their write statements, when every initializer and assigned value is pure (no calls or side effects).
+
 ## When it stays silent
 
 Each case has a variant in [`tests/fixtures/write-only-state/variants/`](../../tests/fixtures/write-only-state/variants/), an edit of the reported fixture that silences the finding:

@@ -4,7 +4,7 @@ use tsrs_core::P;
 
 use super::refs::COLLECTIONS;
 use super::{Extractor, declared_in_libs, key_of_declaration, location, string_literal};
-use crate::facts::{Class, Interface, Member, MemberKind, SharedObject, SymbolKey, Variable};
+use crate::facts::{Class, ImplementsEntry, Interface, Member, MemberKind, SharedObject, SymbolKey, Variable};
 
 // korsai-ignore[impl-away-from-type]: this module adds the extractor's methods for one topic
 impl Extractor<'_> {
@@ -43,7 +43,8 @@ impl Extractor<'_> {
 
         let error = self.extends_error(declared, 0);
         let extends = self.heritage(class, Kind::ExtendsKeyword).into_iter().next();
-        let implements = self.heritage(class, Kind::ImplementsKeyword);
+        let implements_entries = self.implements_entries(class);
+        let implements = implements_entries.iter().map(|entry| entry.target.clone()).collect();
         self.facts.classes.push(Class {
             at: location(self.root, class.name().unwrap_or(class)),
             key,
@@ -51,6 +52,7 @@ impl Extractor<'_> {
             module_level: class.parent().is_some_and(|parent| parent.kind() == Kind::SourceFile),
             extends,
             implements,
+            implements_entries,
             error,
             decorated: ast::has_decorators(class),
             error_names: if error { assigned_names(class) } else { Vec::new() },
@@ -88,6 +90,7 @@ impl Extractor<'_> {
         let extends = self.heritage(interface, Kind::ExtendsKeyword);
         self.facts.interfaces.push(Interface {
             at: location(self.root, interface.name().unwrap_or(interface)),
+            decl_extent: location(self.root, interface),
             key,
             extends,
             callable,
@@ -103,15 +106,40 @@ impl Extractor<'_> {
         };
         let mut keys = Vec::new();
         for &named in clause.as_heritage_clause().types().nodes() {
-            let name = match named.kind() {
-                Kind::TypeReference => Some(named.as_type_reference_node().type_name),
-                _ => named.expression(),
-            };
-            let declared =
-                name.and_then(|name| self.resolve(name)).and_then(|symbol| symbol.declarations().first().copied());
-            keys.extend(declared.and_then(|declared| key_of_declaration(self.root, declared)));
+            keys.extend(self.heritage_target(named));
         }
         keys
+    }
+
+    fn implements_entries(&mut self, declaration: P<Node>) -> Vec<ImplementsEntry> {
+        let Some(clause) = ast::get_heritage_clause(declaration, Kind::ImplementsKeyword) else {
+            return Vec::new();
+        };
+        let clause_loc = location(self.root, clause);
+        let types = clause.as_heritage_clause().types().nodes();
+        let clause_len = types.len();
+        let mut entries = Vec::new();
+        for &named in types {
+            if let Some(target) = self.heritage_target(named) {
+                entries.push(ImplementsEntry {
+                    target,
+                    clause: clause_loc.clone(),
+                    entry: location(self.root, named),
+                    clause_len,
+                });
+            }
+        }
+        entries
+    }
+
+    fn heritage_target(&mut self, named: P<Node>) -> Option<SymbolKey> {
+        let name = match named.kind() {
+            Kind::TypeReference => Some(named.as_type_reference_node().type_name),
+            _ => named.expression(),
+        };
+        let declared =
+            name.and_then(|name| self.resolve(name)).and_then(|symbol| symbol.declarations().first().copied())?;
+        key_of_declaration(self.root, declared)
     }
 
     fn member(&mut self, member: P<Node>, kind: MemberKind, supertypes: &[P<Type>]) -> Option<Member> {
@@ -126,6 +154,9 @@ impl Extractor<'_> {
             MemberKind::Method | MemberKind::Accessor => returns_field(member),
             MemberKind::Field => None,
         };
+        let decl_extent = (member.kind() != Kind::Parameter).then(|| location(self.root, member));
+        let pure_initializer =
+            kind != MemberKind::Field || member.initializer().is_none_or(|init| self.is_pure_expr(init));
         Some(Member {
             key,
             at: location(self.root, name),
@@ -134,6 +165,9 @@ impl Extractor<'_> {
             decorated: ast::has_decorators(member),
             inherited,
             returns_field,
+            decl_extent,
+            pure_initializer,
+            is_override: ast::has_syntactic_modifier(member, ModifierFlags::Override),
         })
     }
 
@@ -164,7 +198,9 @@ impl Extractor<'_> {
             return;
         }
         let list = statement.as_variable_statement().declaration_list.get();
-        for &declaration in list.as_variable_declaration_list().declarations.nodes() {
+        let declarations = list.as_variable_declaration_list().declarations.nodes();
+        let single_decl_extent = (declarations.len() == 1).then(|| location(self.root, statement));
+        for &declaration in declarations {
             let Some(name) = declaration.name().filter(|name| name.kind() == Kind::Identifier) else {
                 continue;
             };
@@ -173,7 +209,13 @@ impl Extractor<'_> {
             };
             let at = location(self.root, name);
             if !ast::get_combined_node_flags(declaration).intersects(NodeFlags::Constant) {
-                self.facts.mutable_exports.push(Variable { key, at });
+                let pure_initializer = declaration.initializer().is_none_or(|init| self.is_pure_expr(init));
+                self.facts.mutable_exports.push(Variable {
+                    key,
+                    at,
+                    decl_extent: single_decl_extent.clone(),
+                    pure_initializer,
+                });
                 continue;
             }
             let Some(value) = declaration.initializer().map(ast::skip_parentheses) else {

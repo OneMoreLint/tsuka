@@ -1,0 +1,532 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use tsuka::Options;
+use tsuka::fix::{FixOptions, fix, render};
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fix-tests").join(name);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src")).unwrap();
+    dir
+}
+
+fn write_files(root: &Path, files: &[(&str, &str)]) {
+    for (rel, content) in files {
+        let path = root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&path, content).unwrap();
+    }
+}
+
+const TSCONFIG: &str = r#"{
+  "compilerOptions": {
+    "strict": true,
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "noEmit": true
+  },
+  "include": ["src"]
+}
+"#;
+
+fn allow_dirty() -> FixOptions {
+    FixOptions { dry_run: false, allow_dirty: true, baselined: BTreeSet::new() }
+}
+
+#[test]
+fn overwide_contract_fixes_params_returns_cleanups_and_preserves_crlf() {
+    let dir = scratch("overwide-contract");
+    write_files(
+        &dir,
+        &[
+            ("tsconfig.json", TSCONFIG),
+            (
+                "src/users.ts",
+                "export interface User {\n\
+                 \x20 id: string;\n\
+                 \x20 name: string;\n\
+                 }\n\
+                 \n\
+                 const users = new Map<string, User>();\n\
+                 \n\
+                 export function requireUser(id: string): User | undefined {\n\
+                 \x20 const user = users.get(id);\n\
+                 \x20 if (!user) throw new Error(`no user ${id}`);\n\
+                 \x20 return user;\n\
+                 }\n\
+                 \n\
+                 export function greet(user: User | null, punctuation?: string): string {\n\
+                 \x20 if (user == null) return \"hi\";\n\
+                 \x20 return `hi ${user?.name}${punctuation ?? \"!\"}`;\n\
+                 }\n\
+                 \n\
+                 export function shout(label: string | null | undefined): string {\n\
+                 \x20 return label!.toUpperCase();\n\
+                 }\n",
+            ),
+            (
+                "src/crlf.ts",
+                "export function badge(name: string | null): string {\r\n  return name ?? \"anon\";\r\n}\r\n",
+            ),
+            (
+                "src/main.ts",
+                "import { greet, requireUser, shout, type User } from \"./users.js\";\n\
+                 import { badge } from \"./crlf.js\";\n\
+                 \n\
+                 const ada: User = { id: \"1\", name: \"Ada\" };\n\
+                 const bob: User = { id: \"2\", name: \"Bob\" };\n\
+                 console.log(greet(ada, \"!\"), greet(bob, \"?\"), requireUser(\"1\"), shout(\"a\"), shout(\"b\"), badge(\"a\"), badge(\"b\"));\n",
+            ),
+        ],
+    );
+
+    let fixed = fix(&dir, &Options::default(), &allow_dirty()).unwrap();
+    assert!(fixed.broken.is_empty(), "broken: {:?}", fixed.broken);
+    assert!(fixed.unmatched.is_empty(), "unmatched: {:?}", fixed.unmatched);
+    assert!(fixed.left.findings.is_empty(), "left: {:?}", fixed.left.findings);
+    assert_eq!(fixed.applied.len(), 5);
+
+    let users = fs::read_to_string(dir.join("src/users.ts")).unwrap();
+    assert!(users.contains("export function requireUser(id: string): User {"));
+    assert!(users.contains("export function greet(user: User, punctuation: string): string {"));
+    assert!(!users.contains("if (user == null)"));
+    assert!(users.contains("return `hi ${user.name}${punctuation}`;"));
+    assert!(users.contains("export function shout(label: string): string {"));
+    assert!(users.contains("return label.toUpperCase();"));
+
+    let crlf = fs::read_to_string(dir.join("src/crlf.ts")).unwrap();
+    assert_eq!(crlf, "export function badge(name: string): string {\r\n  return name;\r\n}\r\n");
+}
+
+#[test]
+fn overwide_contract_bisects_out_a_fix_that_breaks_type_checking() {
+    let dir = scratch("overwide-bisect");
+    write_files(
+        &dir,
+        &[
+            ("tsconfig.json", TSCONFIG),
+            (
+                "src/lib.ts",
+                "export interface User { name: string }\n\
+                 \n\
+                 export function good(user: User | null): string {\n\
+                 \x20 return user?.name ?? \"anon\";\n\
+                 }\n\
+                 \n\
+                 export function breaks(user: User | null): string {\n\
+                 \x20 if (user == null) return \"anon\";\n\
+                 \x20 const name = user.name;\n\
+                 \x20 user = null;\n\
+                 \x20 return name;\n\
+                 }\n",
+            ),
+            (
+                "src/main.ts",
+                "import { good, breaks, type User } from \"./lib.js\";\n\
+                 const ada: User = { name: \"Ada\" };\n\
+                 const bob: User = { name: \"Bob\" };\n\
+                 console.log(good(ada), good(bob), breaks(ada), breaks(bob));\n",
+            ),
+        ],
+    );
+
+    let fixed = fix(&dir, &Options::default(), &allow_dirty()).unwrap();
+    assert_eq!(fixed.applied.len(), 1);
+    assert_eq!(fixed.broken.len(), 1);
+    assert!(fixed.broken[0].1.contains("TS2322"), "unexpected error: {}", fixed.broken[0].1);
+    assert_eq!(fixed.left.findings.len(), 1);
+
+    let lib = fs::read_to_string(dir.join("src/lib.ts")).unwrap();
+    assert!(lib.contains("export function good(user: User): string {"));
+    assert!(lib.contains("export function breaks(user: User | null): string {"));
+    let summary = render(&fixed);
+    assert!(summary.contains("tsuka: fixed 1 finding in 1 file"));
+    assert!(summary.contains("the fix breaks type checking"));
+    assert!(summary.contains("TS2322"));
+}
+
+#[test]
+fn write_only_state_deletes_pure_fields_and_spares_impure_writes() {
+    let dir = scratch("write-only-state");
+    write_files(
+        &dir,
+        &[
+            ("tsconfig.json", TSCONFIG),
+            (
+                "src/counter.ts",
+                "export class Counter {\n\
+                 \x20 /** Counts increments. */\n\
+                 \x20 count = 0;\n\
+                 \x20 total = 0;\n\
+                 \n\
+                 \x20 constructor(public tag: string) {\n\
+                 \x20   this.tag = \"fixed\";\n\
+                 \x20 }\n\
+                 \n\
+                 \x20 increment(): number {\n\
+                 \x20   this.count++;\n\
+                 \x20   this.total += 1;\n\
+                 \x20   return this.total;\n\
+                 \x20 }\n\
+                 }\n\
+                 \n\
+                 export let pureExport = 0;\n\
+                 export let lastRun = 0;\n\
+                 \n\
+                 export function run(): number {\n\
+                 \x20 pureExport += 1;\n\
+                 \x20 lastRun = Date.now();\n\
+                 \x20 return new Counter(\"runs\").increment();\n\
+                 }\n",
+            ),
+        ],
+    );
+
+    let options = Options { rules: BTreeSet::from(["write-only-state"]), ..Options::default() };
+    let fixed = fix(&dir, &options, &allow_dirty()).unwrap();
+    assert!(fixed.broken.is_empty());
+    assert_eq!(fixed.applied.len(), 2);
+    // `Counter.tag` (parameter property) and `lastRun` (`Date.now()`) are not mechanically deleted.
+    assert_eq!(fixed.left.findings.len(), 2);
+
+    let counter = fs::read_to_string(dir.join("src/counter.ts")).unwrap();
+    assert!(!counter.contains("Counts increments"));
+    assert!(!counter.contains("count = 0"));
+    assert!(!counter.contains("this.count++"));
+    assert!(!counter.contains("pureExport"));
+    assert!(counter.contains("export let lastRun = 0;"));
+    assert!(counter.contains("lastRun = Date.now();"));
+    assert!(counter.contains("constructor(public tag: string)"));
+}
+
+#[test]
+fn unused_contract_member_removes_members_and_empty_sole_interface_files() {
+    let dir = scratch("unused-contract-member");
+    write_files(
+        &dir,
+        &[
+            ("tsconfig.json", TSCONFIG),
+            (
+                "src/plugin.ts",
+                "export interface Plugin {\n\
+                 \x20 setup(): void;\n\
+                 }\n",
+            ),
+            (
+                "src/store.ts",
+                "import type { Plugin } from \"./plugin.js\";\n\
+                 \n\
+                 export interface Store {\n\
+                 \x20 get(key: string): string | undefined;\n\
+                 \x20 clear(): void;\n\
+                 \x20 size(): number;\n\
+                 }\n\
+                 \n\
+                 export class MemoryStore implements Plugin, Store {\n\
+                 \x20 private data = new Map<string, string>();\n\
+                 \x20 setup() {}\n\
+                 \x20 get(key: string) {\n\
+                 \x20   return this.data.get(key);\n\
+                 \x20 }\n\
+                 \x20 clear() {\n\
+                 \x20   this.data.clear();\n\
+                 \x20 }\n\
+                 \x20 size() {\n\
+                 \x20   return this.data.size;\n\
+                 \x20 }\n\
+                 }\n\
+                 \n\
+                 export class NoStore implements Plugin, Store {\n\
+                 \x20 setup() {}\n\
+                 \x20 get() {\n\
+                 \x20   return undefined;\n\
+                 \x20 }\n\
+                 \x20 clear() {}\n\
+                 \x20 size() {\n\
+                 \x20   return 0;\n\
+                 \x20 }\n\
+                 }\n",
+            ),
+            (
+                "src/main.ts",
+                "import { MemoryStore, NoStore, type Store } from \"./store.js\";\n\
+                 \n\
+                 function read(store: Store, key: string) {\n\
+                 \x20 return store.get(key);\n\
+                 }\n\
+                 \n\
+                 const m = new MemoryStore();\n\
+                 read(m, \"a\");\n\
+                 read(new NoStore(), \"b\");\n\
+                 m.clear();\n\
+                 m.setup();\n\
+                 new NoStore().setup();\n",
+            ),
+        ],
+    );
+
+    let options = Options { rules: BTreeSet::from(["unused-contract-member"]), ..Options::default() };
+    let fixed = fix(&dir, &options, &allow_dirty()).unwrap();
+    assert!(fixed.broken.is_empty(), "broken: {:?}", fixed.broken);
+    assert!(fixed.left.findings.is_empty(), "left: {:?}", fixed.left.findings);
+    assert_eq!(fixed.applied.len(), 3);
+
+    // `src/plugin.ts` became empty and was deleted; its import and `Plugin, ` entries went too.
+    assert!(!dir.join("src/plugin.ts").exists());
+    let store = fs::read_to_string(dir.join("src/store.ts")).unwrap();
+    assert!(!store.contains("plugin.js"));
+    assert!(store.contains("export class MemoryStore implements Store {"));
+    assert!(store.contains("export class NoStore implements Store {"));
+    // `clear` left `Store` but stayed on the classes; `size` left both `Store` and the classes.
+    assert!(!store.contains("clear(): void;"));
+    assert!(store.contains("clear() {"));
+    assert!(!store.contains("size("));
+}
+
+#[test]
+fn invariant_argument_removes_only_typed_overridden_defaults() {
+    let dir = scratch("invariant-argument");
+    write_files(
+        &dir,
+        &[
+            ("tsconfig.json", TSCONFIG),
+            (
+                "src/api.ts",
+                "export function format(value: number, unit: string = \"ms\"): string {\n\
+                 \x20 return `${value}${unit}`;\n\
+                 }\n\
+                 \n\
+                 export function untyped(value: number, unit = \"ms\"): string {\n\
+                 \x20 return `${value}${unit}`;\n\
+                 }\n\
+                 \n\
+                 export function fixed(id: string, retries: number): string {\n\
+                 \x20 return `${id}:${retries}`;\n\
+                 }\n",
+            ),
+            (
+                "src/main.ts",
+                "import { format, untyped, fixed } from \"./api.js\";\n\
+                 console.log(format(1, \"s\"), format(2, \"ms\"), untyped(1, \"s\"), untyped(2, \"ms\"), fixed(\"a\", 3), fixed(\"b\", 3));\n",
+            ),
+        ],
+    );
+
+    let options = Options { rules: BTreeSet::from(["invariant-argument"]), ..Options::default() };
+    let fixed = fix(&dir, &options, &allow_dirty()).unwrap();
+    assert!(fixed.broken.is_empty());
+    assert_eq!(fixed.applied.len(), 1);
+    assert_eq!(fixed.left.findings.len(), 2);
+
+    let api = fs::read_to_string(dir.join("src/api.ts")).unwrap();
+    assert!(api.contains("export function format(value: number, unit: string): string {"));
+    assert!(api.contains("export function untyped(value: number, unit = \"ms\"): string {"));
+}
+
+#[test]
+fn pass_through_reexports_public_wrappers_and_inlines_same_file_wrappers() {
+    let dir = scratch("pass-through");
+    write_files(
+        &dir,
+        &[
+            ("tsconfig.json", TSCONFIG),
+            ("package.json", r#"{ "name": "demo", "exports": { ".": "./src/index.ts" } }"#),
+            (
+                "src/compute.ts",
+                "export function compute(input: number): number {\n\
+                 \x20 return input * 2;\n\
+                 }\n\
+                 \n\
+                 function localWrap(input: number): number {\n\
+                 \x20 return compute(input);\n\
+                 }\n\
+                 \n\
+                 export function useLocal(n: number): number {\n\
+                 \x20 return localWrap(n) + 1;\n\
+                 }\n",
+            ),
+            (
+                "src/index.ts",
+                "import { compute, useLocal } from \"./compute.js\";\n\
+                 \n\
+                 export function calculate(input: number): number {\n\
+                 \x20 return compute(input);\n\
+                 }\n\
+                 \n\
+                 export { useLocal };\n",
+            ),
+        ],
+    );
+
+    let options = Options { rules: BTreeSet::from(["pass-through"]), ..Options::default() };
+    let fixed = fix(&dir, &options, &allow_dirty()).unwrap();
+    assert!(fixed.broken.is_empty(), "broken: {:?}", fixed.broken);
+    assert!(fixed.left.findings.is_empty(), "left: {:?}", fixed.left.findings);
+    assert_eq!(fixed.applied.len(), 2);
+
+    let index = fs::read_to_string(dir.join("src/index.ts")).unwrap();
+    assert!(index.contains("export { compute as calculate };"));
+    assert!(!index.contains("export function calculate"));
+
+    let compute = fs::read_to_string(dir.join("src/compute.ts")).unwrap();
+    assert!(!compute.contains("localWrap"));
+    assert!(compute.contains("return compute(n) + 1;"));
+}
+
+#[test]
+fn suppressions_removes_unused_comments_and_spares_partial_multi_rule() {
+    let dir = scratch("suppressions");
+    write_files(
+        &dir,
+        &[
+            ("tsconfig.json", TSCONFIG),
+            (
+                "src/app.ts",
+                "// tsuka-ignore-file[pass-through]: no longer needed\n\
+                 \n\
+                 // tsuka-ignore[pass-through]: stale standalone\n\
+                 export function alpha(x: number): number {\n\
+                 \x20 return x + 1;\n\
+                 }\n\
+                 \n\
+                 export const beta = 1; // tsuka-ignore[pass-through]: stale inline\n\
+                 \n\
+                 // tsuka-ignore[pass-through, field-leak]: other rule did not run\n\
+                 export const gamma = 2;\n",
+            ),
+        ],
+    );
+
+    let options = Options { rules: BTreeSet::from(["pass-through"]), ..Options::default() };
+    let fixed = fix(&dir, &options, &allow_dirty()).unwrap();
+    assert!(fixed.broken.is_empty());
+    assert!(fixed.left.findings.is_empty());
+    assert_eq!(fixed.applied.len(), 3);
+
+    let app = fs::read_to_string(dir.join("src/app.ts")).unwrap();
+    assert!(!app.contains("no longer needed"));
+    assert!(!app.contains("stale standalone"));
+    assert!(!app.contains("stale inline"));
+    assert!(app.contains("export const beta = 1;\n"));
+    assert!(app.contains("tsuka-ignore[pass-through, field-leak]: other rule did not run"));
+}
+
+#[test]
+fn cli_supports_dry_run_git_clean_check_baseline_and_check_hints() {
+    let dir = scratch("cli-ux");
+    let source = "export function badge(name: string | null): string {\n  return name ?? \"anon\";\n}\n";
+    write_files(
+        &dir,
+        &[
+            ("tsconfig.json", TSCONFIG),
+            ("src/a.ts", source),
+            ("src/main.ts", "import { badge } from \"./a.js\";\nconsole.log(badge(\"a\"), badge(\"b\"));\n"),
+        ],
+    );
+
+    let bin = env!("CARGO_BIN_EXE_tsuka");
+
+    // `check` prints the fix hint and JSON includes `fixable: true`.
+    let check_text = Command::new(bin).args(["check", "--color", "never"]).arg(&dir).output().unwrap();
+    assert_eq!(check_text.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&check_text.stdout);
+    assert!(stdout.contains("tsuka: `tsuka fix` can fix all of them by itself"), "{stdout}");
+
+    let check_json = Command::new(bin).args(["check", "--format", "json"]).arg(&dir).output().unwrap();
+    assert_eq!(check_json.status.code(), Some(1));
+    let parsed: serde_json::Value = serde_json::from_slice(&check_json.stdout).unwrap();
+    assert_eq!(parsed["findings"][0]["fixable"], true);
+
+    // Without git, `fix` refuses without `--allow-dirty`.
+    let untracked = Command::new(bin).arg("fix").arg(&dir).output().unwrap();
+    assert_eq!(untracked.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&untracked.stderr).contains("--allow-dirty"));
+
+    // `--dry-run --allow-dirty` reports what would change and leaves files untouched.
+    let dry = Command::new(bin).args(["fix", "--dry-run", "--allow-dirty"]).arg(&dir).output().unwrap();
+    assert_eq!(dry.status.code(), Some(0));
+    let dry_out = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry_out.contains("tsuka: would fix 1 finding in 1 file"), "{dry_out}");
+    assert!(dry_out.contains("tsuka: no findings left"), "{dry_out}");
+    assert_eq!(fs::read_to_string(dir.join("src/a.ts")).unwrap(), source);
+
+    // `--baseline` hides the finding from `fix` so nothing is modified.
+    let baseline = dir.join("tsuka-baseline.json");
+    let wrote = Command::new(bin).args(["check", "--write-baseline"]).arg(&baseline).arg(&dir).output().unwrap();
+    assert_eq!(wrote.status.code(), Some(0));
+    let with_baseline =
+        Command::new(bin).args(["fix", "--allow-dirty", "--baseline"]).arg(&baseline).arg(&dir).output().unwrap();
+    assert_eq!(with_baseline.status.code(), Some(0));
+    assert_eq!(fs::read_to_string(dir.join("src/a.ts")).unwrap(), source);
+    let _ = fs::remove_file(&baseline);
+
+    // Initialize a git repo: dirty tree fails without `--allow-dirty`, clean tree succeeds.
+    assert!(Command::new("git").arg("-C").arg(&dir).args(["init", "-q"]).status().unwrap().success());
+    assert!(Command::new("git").arg("-C").arg(&dir).args(["add", "."]).status().unwrap().success());
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "init"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    fs::write(dir.join("src/a.ts"), format!("{source}\n")).unwrap();
+    let dirty = Command::new(bin).arg("fix").arg(&dir).output().unwrap();
+    assert_eq!(dirty.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&dirty.stderr).contains("uncommitted changes"));
+
+    fs::write(dir.join("src/a.ts"), source).unwrap();
+    let clean = Command::new(bin).arg("fix").arg(&dir).output().unwrap();
+    assert_eq!(clean.status.code(), Some(0));
+    let clean_out = String::from_utf8_lossy(&clean.stdout);
+    assert!(clean_out.contains("tsuka: fixed 1 finding in 1 file"), "{clean_out}");
+    assert!(fs::read_to_string(dir.join("src/a.ts")).unwrap().contains("badge(name: string): string"));
+}
+
+#[test]
+fn preserves_clean_fixes_alongside_preexisting_ts_error_and_rejects_ts1016() {
+    let dir = scratch("preexisting-and-ts1016");
+    write_files(
+        &dir,
+        &[
+            ("tsconfig.json", TSCONFIG),
+            ("src/broken_unrelated.ts", "export const bad: number = \"not a number\";\n"),
+            (
+                "src/api.ts",
+                "export function greet(name: string | null): string {\n\
+                 \x20 return name ?? \"anon\";\n\
+                 }\n\
+                 \n\
+                 export function format(prefix?: string, suffix?: string): string {\n\
+                 \x20 return `${prefix ?? \"\"}${suffix ?? \"\"}`;\n\
+                 }\n",
+            ),
+            (
+                "src/main.ts",
+                "import { greet, format } from \"./api.js\";\n\
+                 console.log(greet(\"a\"), greet(\"b\"), format(undefined, \"!\"), format(\"hi\", \"?\"));\n",
+            ),
+        ],
+    );
+
+    let options = Options { rules: BTreeSet::from(["overwide-contract"]), ..Options::default() };
+    let fixed = fix(&dir, &options, &allow_dirty()).unwrap();
+    // `greet(name)` fixes cleanly despite the unrelated TS error in `broken_unrelated.ts`;
+    // `format(suffix)` would violate TS1016 (required parameter after optional `prefix?`) and is bisected out.
+    assert_eq!(fixed.applied.len(), 1);
+    assert_eq!(fixed.broken.len(), 1);
+    assert!(fixed.broken[0].1.contains("TS1016"), "unexpected error: {}", fixed.broken[0].1);
+
+    let api = fs::read_to_string(dir.join("src/api.ts")).unwrap();
+    assert!(api.contains("export function greet(name: string): string {"));
+    assert!(api.contains("export function format(prefix?: string, suffix?: string): string {"));
+}

@@ -67,6 +67,65 @@ pub struct FileFacts {
     /// In a test file: a call of `it` or `test`, so the file holds test cases rather than only setup.
     pub test_cases: bool,
     pub directives: Vec<Directive>,
+    /// Dead null-handling sites on parameters (`x?.y`, `x ?? fallback`, `x!`, `if (x == null) ...`).
+    pub null_cleanups: Vec<NullCleanup>,
+    /// Named `import { ... }` specifiers pointing to project declarations.
+    pub import_bindings: Vec<ImportBinding>,
+}
+
+/// A compiler error reported by TypeScript (`tsrs`) for a project source file.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TypeError {
+    pub at: Location,
+    pub code: i32,
+    pub message: String,
+}
+
+/// A null-handling expression or guard on a parameter that becomes dead if the parameter is non-nullish.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NullCleanup {
+    pub param: SymbolKey,
+    pub kind: NullCleanupKind,
+    pub at: Location,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NullCleanupKind {
+    /// Replace `?.` with `.` (for `x?.prop`).
+    OptionalDot,
+    /// Delete `?.` (for `x?.[k]` or `x?.()`).
+    DeleteOptional,
+    /// Delete `!` (for `x!`).
+    DeleteNonNull,
+    /// Delete ` ?? fallback` from `x ?? fallback`.
+    DeleteNullishCoalesceTail,
+    /// Delete an `if (x == null) ...` statement without an `else` branch.
+    DeleteNullGuard,
+}
+
+/// A named `import { ... }` specifier that resolves to a project declaration.
+#[derive(Clone, Debug)]
+pub struct ImportBinding {
+    pub target: SymbolKey,
+    /// The full `import ...;` statement.
+    pub statement: Location,
+    /// The `ImportSpecifier` itself (`Foo`, `type Foo`, or `Foo as Bar`).
+    pub specifier: Location,
+    /// True when this specifier is the only binding in the import statement (no default import and no other named
+    /// specifiers).
+    pub sole_in_statement: bool,
+}
+
+/// One entry in a class's `implements` clause that targets a project interface.
+#[derive(Clone, Debug)]
+pub struct ImplementsEntry {
+    pub target: SymbolKey,
+    /// The full `implements ...` heritage clause.
+    pub clause: Location,
+    /// This specific entry (`Plugin` or `Plugin<T>`).
+    pub entry: Location,
+    /// How many entries the `implements` clause holds in total.
+    pub clause_len: usize,
 }
 
 /// A `// tsuka-ignore[<rule>,...]: <reason>` comment, or `tsuka-ignore-file` for the whole file.
@@ -109,6 +168,11 @@ pub struct Ref {
     /// A member is written or changed on a value whose type is a mapped type (such as `Partial<T>`, `Pick<T, ...>`,
     /// or `{ [K in keyof T]: ... }`), which borrows property declarations from `T` without being an instance of it.
     pub mapped_receiver: bool,
+    /// For a standalone `RefKind::Write` expression statement whose receiver and assigned value are pure (effect-free),
+    /// the span of the entire statement.
+    pub write_statement: Option<Location>,
+    /// True when the reference is written as a plain identifier (`foo`), not as a member access (`ns.foo`).
+    pub direct_ident: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -161,6 +225,8 @@ pub struct Class {
     pub extends: Option<SymbolKey>,
     /// The project interfaces and classes it implements.
     pub implements: Vec<SymbolKey>,
+    /// Source spans of project entries in the class's `implements` clause, for removing unused interfaces.
+    pub implements_entries: Vec<ImplementsEntry>,
     /// `Error` is among its base types.
     pub error: bool,
     pub decorated: bool,
@@ -181,6 +247,12 @@ pub struct Member {
     pub inherited: bool,
     /// For a single-statement `return this.field` method or getter, the name of that field.
     pub returns_field: Option<String>,
+    /// Full span of the member declaration, or `None` for constructor parameter properties.
+    pub decl_extent: Option<Location>,
+    /// True when a field has no initializer or a pure (effect-free) initializer (always true for methods/accessors).
+    pub pure_initializer: bool,
+    /// True when the member carries the `override` modifier.
+    pub is_override: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,6 +267,8 @@ pub enum MemberKind {
 pub struct Interface {
     pub key: SymbolKey,
     pub at: Location,
+    /// Full span of the `interface` declaration.
+    pub decl_extent: Location,
     /// The project interfaces it extends.
     pub extends: Vec<SymbolKey>,
     /// Has a call, construct or index signature, so functions or dictionaries implement it rather than classes.
@@ -215,12 +289,19 @@ pub struct SharedObject {
 pub struct Variable {
     pub key: SymbolKey,
     pub at: Location,
+    /// Full span of a single-declarator `export let`/`var` statement, or `None` if multi-declarator.
+    pub decl_extent: Option<Location>,
+    /// True when the initializer is absent or pure (effect-free).
+    pub pure_initializer: bool,
 }
 
 #[derive(Debug)]
 pub struct Function {
     pub key: SymbolKey,
     pub at: Location,
+    /// Full span of a standalone `function` declaration or single-declarator `const` variable statement, or `None`
+    /// for `export default` or multi-declarator statements.
+    pub decl_extent: Option<Location>,
     /// Marked `@deprecated` in JSDoc.
     pub deprecated: bool,
     pub type_params: Vec<TypeParam>,
@@ -249,6 +330,16 @@ pub struct Param {
     pub rest: bool,
     /// Its declared type admits `null` or `undefined`, `?` included.
     pub nullable: bool,
+    /// Exact span of the `?` token on an optional parameter.
+    pub question: Option<Location>,
+    /// Exact span of the explicit type annotation (`: ...`).
+    pub type_annotation: Option<Location>,
+    /// When the explicit type annotation contains `null`/`undefined` in a union and has remaining non-nullish
+    /// members, the replacement type text with `null` and `undefined` stripped.
+    pub non_nullish_type: Option<String>,
+    /// For a parameter with both an explicit type annotation and a default initializer (`unit: string = "ms"`), the
+    /// span from the end of the type annotation to the end of the initializer (` = "ms"`).
+    pub default_tail: Option<Location>,
 }
 
 /// A return type that the function declares and that admits `null` or `undefined`.
@@ -257,6 +348,8 @@ pub struct Returns {
     /// The annotation as written.
     pub declared: String,
     pub at: Location,
+    /// Replacement type text with `null` and `undefined` stripped, if any non-nullish union members remain.
+    pub non_nullish_type: Option<String>,
     /// A `return` may give `null` or `undefined`, or the end of the body is reachable.
     pub nullish: bool,
 }
@@ -299,6 +392,10 @@ pub struct Forward {
     pub target: Target,
     /// The call is a `new` expression.
     pub construct: bool,
+    /// Exact source text of the forwarded callee expression (e.g. `findUser`, `console.log`, `Cache`).
+    pub callee_text: String,
+    /// True when the callee expression is a plain identifier (`findUser`), not a namespace property (`ns.findUser`).
+    pub plain_identifier: bool,
 }
 
 #[derive(Debug)]

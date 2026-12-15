@@ -18,6 +18,10 @@ warning[invariant-argument]: every call of `fetchUser` passes `3` as `retries`
    = legit if: callers outside this project need other values; then export `fetchUser` from an entry point
 ```
 
+## Fixing automatically
+
+`tsuka fix` removes redundant parameter defaults (`unit: string = "ms"` → `unit: string`) when every call passes a non-`undefined` value and the parameter has an explicit type annotation. Invariant constant and never-passed parameters are left for a person.
+
 ## When it stays silent
 
 Each case has a variant in [`tests/fixtures/invariant-argument/variants/`](../../tests/fixtures/invariant-argument/variants/), an edit of the reported fixture that silences the finding:

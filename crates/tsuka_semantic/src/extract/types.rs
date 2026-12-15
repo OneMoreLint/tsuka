@@ -133,7 +133,12 @@ impl Extractor<'_> {
         } else {
             self.may_be_nullish(body)
         };
-        Some(Returns { declared: source_text(annotation).to_string(), at: location(self.root, annotation), nullish })
+        Some(Returns {
+            declared: source_text(annotation).to_string(),
+            at: location(self.root, annotation),
+            non_nullish_type: strip_nullish_type_text(annotation),
+            nullish,
+        })
     }
 
     /// Records the type arguments of a call, a `new` or a type reference to a project generic, unless the use is
@@ -238,11 +243,38 @@ impl Extractor<'_> {
     }
 }
 
-fn explicit_nullish_annotation(annotation: P<Node>) -> bool {
+pub(super) fn explicit_nullish_annotation(annotation: P<Node>) -> bool {
     let annotation = ast::skip_type_parentheses(annotation);
     is_nullish_type_node(annotation)
         || (annotation.kind() == Kind::UnionType
             && annotation.as_union_type_node().types().nodes().iter().any(|&member| is_nullish_type_node(member)))
+}
+
+/// If `annotation` explicitly names `null` or `undefined` in a union and has at least one non-nullish member left,
+/// returns the source text of the remaining members joined by ` | `.
+pub(super) fn strip_nullish_type_text(annotation: P<Node>) -> Option<String> {
+    if !explicit_nullish_annotation(annotation) {
+        return None;
+    }
+    let mut kept = Vec::new();
+    collect_non_nullish_members(annotation, &mut kept);
+    (!kept.is_empty()).then(|| kept.join(" | "))
+}
+
+fn collect_non_nullish_members(node: P<Node>, kept: &mut Vec<&'static str>) {
+    let inner = ast::skip_type_parentheses(node);
+    if is_nullish_type_node(inner) {
+        return;
+    }
+    if inner.kind() == Kind::UnionType {
+        for &member in inner.as_union_type_node().types().nodes() {
+            collect_non_nullish_members(member, kept);
+        }
+        return;
+    }
+    // Keep outer parentheses on e.g. `(() => void)` when it sits inside a union, or unwrap only if the whole
+    // annotation was parenthesized around a single non-union type.
+    kept.push(source_text(node));
 }
 
 fn is_nullish_type_node(node: P<Node>) -> bool {
