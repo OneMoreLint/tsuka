@@ -1,0 +1,23 @@
+Switching to the async equivalent does not block the event loop.
+
+--- src/templates.ts
+import { readFileSync } from "node:fs";
+
+export function loadTemplate(name: string): string {
+  return readFileSync(name, "utf8");
+}
++++
+import { promises } from "node:fs";
+
+export async function loadTemplate(name: string): Promise<string> {
+  return promises.readFile(name, "utf8");
+}
+
+--- src/server.ts
+export async function handleRequest(id: string): Promise<string> {
+  return loadTemplate(id).trim();
+}
++++
+export async function handleRequest(id: string): Promise<string> {
+  return (await loadTemplate(id)).trim();
+}

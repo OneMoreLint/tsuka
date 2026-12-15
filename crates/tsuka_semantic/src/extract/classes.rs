@@ -4,7 +4,9 @@ use tsrs_core::P;
 
 use super::refs::COLLECTIONS;
 use super::{Extractor, declared_in_libs, key_of_declaration, location, string_literal};
-use crate::facts::{Class, ImplementsEntry, Interface, Member, MemberKind, SharedObject, SymbolKey, Variable};
+use crate::facts::{
+    Class, ImplementsEntry, Interface, Member, MemberKind, MethodForward, SharedObject, SymbolKey, Variable,
+};
 
 // korsai-ignore[impl-away-from-type]: this module adds the extractor's methods for one topic
 impl Extractor<'_> {
@@ -31,14 +33,14 @@ impl Extractor<'_> {
                 Kind::Constructor => {
                     for &param in member.parameters() {
                         if ast::is_parameter_property_declaration(param, member) {
-                            members.extend(self.member(param, MemberKind::Field, &supertypes));
+                            members.extend(self.member(param, MemberKind::Field, &supertypes, Some((class, &key))));
                         }
                     }
                     continue;
                 }
                 _ => continue,
             };
-            members.extend(self.member(member, kind, &supertypes));
+            members.extend(self.member(member, kind, &supertypes, Some((class, &key))));
         }
 
         let error = self.extends_error(declared, 0);
@@ -83,7 +85,7 @@ impl Extractor<'_> {
                     continue;
                 }
             };
-            members.extend(self.member(member, kind, &supertypes));
+            members.extend(self.member(member, kind, &supertypes, None));
         }
         let extends = self.extends(interface);
         self.facts.interfaces.push(Interface {
@@ -140,17 +142,43 @@ impl Extractor<'_> {
         key_of_declaration(self.root, declared)
     }
 
-    fn member(&mut self, member: P<Node>, kind: MemberKind, supertypes: &[P<Type>]) -> Option<Member> {
+    fn member(
+        &mut self,
+        member: P<Node>,
+        kind: MemberKind,
+        supertypes: &[P<Type>],
+        owner_class: Option<(P<Node>, &SymbolKey)>,
+    ) -> Option<Member> {
         let name = member.name().filter(|name| name.kind() != Kind::ComputedPropertyName)?;
         let key = key_of_declaration(self.root, member)?;
         let is_private =
             name.kind() == Kind::PrivateIdentifier || ast::has_syntactic_modifier(member, ModifierFlags::Private);
+        let is_protected = ast::has_syntactic_modifier(member, ModifierFlags::Protected);
+        let is_static = ast::has_syntactic_modifier(member, ModifierFlags::Static);
+        let decorated = ast::has_decorators(member);
         let text = ast::get_property_name_for_property_name_node(name);
         let inherited =
             supertypes.iter().any(|&supertype| self.checker.get_property_of_type_exported(supertype, &text).is_some());
         let returns_field = match kind {
             MemberKind::Method | MemberKind::Accessor => returns_field(member),
             MemberKind::Field => None,
+        };
+        if kind == MemberKind::Method
+            && let Some((cls, cls_key)) = owner_class
+        {
+            self.stub(member, member, super::stubs::StubOwner::Method { class: cls, key: cls_key.clone(), inherited });
+        }
+        let delegates_to = if kind == MemberKind::Method
+            && !is_private
+            && !is_protected
+            && !is_static
+            && !decorated
+            && !ast::has_syntactic_modifier(member, ModifierFlags::Abstract)
+            && let Some((_, cls_key)) = owner_class
+        {
+            self.method_forward(cls_key, member)
+        } else {
+            None
         };
         let decl_extent = (member.kind() != Kind::Parameter).then(|| location(self.root, member));
         let pure_initializer =
@@ -160,12 +188,56 @@ impl Extractor<'_> {
             at: location(self.root, name),
             kind,
             is_private,
-            decorated: ast::has_decorators(member),
+            is_protected,
+            is_static,
+            decorated,
             inherited,
             returns_field,
+            delegates_to,
             decl_extent,
             pure_initializer,
             is_override: ast::has_syntactic_modifier(member, ModifierFlags::Override),
+        })
+    }
+
+    /// Detects a class method whose body is a single call `this.<field>.<method>(...params)` forwarding every
+    /// parameter unchanged with identical signature to a method of a project class or interface.
+    fn method_forward(&mut self, class_key: &SymbolKey, method: P<Node>) -> Option<MethodForward> {
+        let call = self.single_forwarded_call(method)?;
+        if call.kind() != Kind::CallExpression {
+            return None;
+        }
+        let callee = ast::skip_parentheses(call.expression()?);
+        if callee.kind() != Kind::PropertyAccessExpression {
+            return None;
+        }
+        let target_method_node = callee.name()?;
+        let field_access = ast::skip_parentheses(callee.expression()?);
+        if field_access.kind() != Kind::PropertyAccessExpression
+            || !field_access.expression().is_some_and(|obj| ast::skip_parentheses(obj).kind() == Kind::ThisKeyword)
+        {
+            return None;
+        }
+        let field_name = field_access.name()?;
+        let field_decl = self.resolve(field_name)?.declarations().first().copied()?;
+        let field_owner = ast::get_containing_class(field_decl).and_then(|c| key_of_declaration(self.root, c))?;
+        if &field_owner != class_key {
+            return None;
+        }
+        let field = key_of_declaration(self.root, field_decl)?;
+        let target_decl = self.resolve(target_method_node)?.declarations().first().copied()?;
+        let owner_node = target_decl
+            .parent()
+            .filter(|parent| matches!(parent.kind(), Kind::ClassDeclaration | Kind::InterfaceDeclaration))?;
+        let target_owner = key_of_declaration(self.root, owner_node)?;
+        let field_type = self.checker.get_type_at_location(field_access);
+        let field_type = self.checker.get_non_nullable_type(field_type);
+        let specializes_owner = self.reference_arguments(field_type).iter().any(|&arg| !self.opaque(arg, 0));
+        Some(MethodForward {
+            field,
+            target_owner,
+            target_method: target_method_node.text().to_owned(),
+            specializes_owner,
         })
     }
 

@@ -1,15 +1,21 @@
+mod blocking;
 mod classes;
 mod clock;
 mod clones;
+mod config;
 mod directives;
+mod errors;
 mod refs;
+mod stubs;
 mod types;
 
-use tsrs_ast::{self as ast, Kind, ModifierFlags, Node, NodeFlags, SourceFile, Symbol, SymbolFlags};
+use tsrs_ast::{self as ast, FunctionFlags, Kind, ModifierFlags, Node, NodeFlags, SourceFile, Symbol, SymbolFlags};
 use tsrs_checker::Checker;
 use tsrs_core::P;
 
-use crate::facts::{Arg, ArgValue, Call, FileFacts, Forward, Function, Location, Param, SymbolKey, Target};
+use crate::facts::{
+    Arg, ArgValue, AsyncCallable, Call, CallEdge, FileFacts, Forward, Function, Location, Param, SymbolKey, Target,
+};
 use crate::{is_own_source, relative};
 
 pub(crate) fn file_facts(root: &str, checker: &mut Checker, file: P<SourceFile>) -> FileFacts {
@@ -30,6 +36,8 @@ pub(crate) fn file_facts(root: &str, checker: &mut Checker, file: P<SourceFile>)
             ..FileFacts::default()
         },
         enclosing: None,
+        enclosing_at: None,
+        in_async: false,
     };
     file.as_node().for_each_child(&mut |child| {
         extractor.visit(child);
@@ -100,29 +108,72 @@ struct Extractor<'a> {
     checker: &'a mut Checker,
     facts: FileFacts,
     enclosing: Option<SymbolKey>,
+    enclosing_at: Option<Location>,
+    in_async: bool,
 }
 
 impl Extractor<'_> {
     fn visit(&mut self, node: P<Node>) {
-        let mut entered = None;
+        let mut entered: Option<(SymbolKey, Location)> = None;
+        let mut entered_async: Option<bool> = None;
         match node.kind() {
-            Kind::FunctionDeclaration if node.body().is_some() => entered = self.function(node, node),
+            Kind::FunctionDeclaration if node.body().is_some() => {
+                entered = self.function(node, node).map(|key| (key, location(self.root, node.name().unwrap_or(node))));
+                entered_async = Some(is_async_fn(node));
+            }
             Kind::VariableDeclaration => {
+                self.config_zod_schema(node);
                 if let Some(function) = callee_function(node) {
-                    entered = self.function(node, function);
+                    entered = self
+                        .function(node, function)
+                        .map(|key| (key, location(self.root, node.name().unwrap_or(node))));
+                    entered_async = Some(is_async_fn(function));
+                }
+            }
+            Kind::ArrowFunction | Kind::FunctionExpression => {
+                // Only update async state for anonymous callbacks/closures not already entered via VariableDeclaration.
+                let is_var_init = node.parent().is_some_and(|parent| {
+                    parent.kind() == Kind::VariableDeclaration && parent.initializer() == Some(node)
+                });
+                if !is_var_init {
+                    entered_async = Some(is_async_fn(node));
                 }
             }
             Kind::CallExpression => {
                 self.call(node);
+                self.blocking_call(node);
+                self.config_load_call(node);
+                self.promise_reject_call(node);
+                self.dot_catch_call(node);
                 self.null_check(node);
                 self.test_call(node);
             }
             Kind::NewExpression => self.new_expression(node),
-            Kind::MethodDeclaration => self.body_shape(node, node),
+            Kind::MethodDeclaration => {
+                self.body_shape(node, node);
+                if node.body().is_some()
+                    && let Some(key) = key_of_declaration(self.root, node)
+                {
+                    let is_async = is_async_fn(node);
+                    if is_async && !self.facts.test && !self.facts.support && !self.facts.generated {
+                        self.record_async_callable(&key, node);
+                    }
+                    entered = Some((key, location(self.root, node.name().unwrap_or(node))));
+                    entered_async = Some(is_async);
+                }
+            }
             Kind::PropertyAccessExpression => self.null_check(node),
             Kind::Identifier | Kind::PrivateIdentifier => self.reference(node),
-            Kind::ClassDeclaration => self.class(node),
-            Kind::InterfaceDeclaration => self.interface(node),
+            Kind::ClassDeclaration => {
+                self.class(node);
+                self.config_class(node);
+            }
+            Kind::InterfaceDeclaration => {
+                self.interface(node);
+                self.config_interface(node);
+            }
+            Kind::TypeAliasDeclaration => self.config_type_alias(node),
+            Kind::AsExpression | Kind::TypeAssertionExpression => self.config_load_assertion(node),
             Kind::ObjectLiteralExpression => self.contextually_typed(node),
             Kind::VariableStatement => self.exported_variables(node),
             Kind::SpreadAssignment | Kind::SpreadElement | Kind::ForInStatement => {
@@ -143,17 +194,34 @@ impl Extractor<'_> {
             Kind::IfStatement => self.null_guard(node),
             Kind::NonNullExpression => self.non_null_assertion(node),
             Kind::ImportDeclaration => self.import_declaration(node),
+            Kind::ThrowStatement => self.throw_statement(node),
+            Kind::TryStatement => self.try_statement(node),
             Kind::CaseClause => self.name_compare(node),
             _ => {}
         }
-        let outer = entered.map(|key| self.enclosing.replace(key));
+        let outer = entered.map(|(key, at)| (self.enclosing.replace(key), self.enclosing_at.replace(at)));
+        let outer_async = entered_async.map(|flag| std::mem::replace(&mut self.in_async, flag));
         node.for_each_child(&mut |child| {
             self.visit(child);
             false
         });
-        if let Some(outer) = outer {
-            self.enclosing = outer;
+        if let Some((outer_key, outer_at)) = outer {
+            self.enclosing = outer_key;
+            self.enclosing_at = outer_at;
         }
+        if let Some(outer_async) = outer_async {
+            self.in_async = outer_async;
+        }
+    }
+
+    fn record_async_callable(&mut self, key: &SymbolKey, declaration: P<Node>) {
+        let lower = key.name.to_ascii_lowercase();
+        let is_startup_name = matches!(lower.as_str(), "main" | "bootstrap" | "init" | "start" | "run");
+        self.facts.async_callables.push(AsyncCallable {
+            key: key.clone(),
+            at: location(self.root, declaration.name().unwrap_or(declaration)),
+            is_startup_name,
+        });
     }
 
     fn function(&mut self, declaration: P<Node>, function: P<Node>) -> Option<SymbolKey> {
@@ -162,6 +230,10 @@ impl Extractor<'_> {
         let forward = self.forward(declaration, function);
         let returns = self.returns(function);
         self.body_shape(declaration, function);
+        self.stub(declaration, function, stubs::StubOwner::Free);
+        if is_async_fn(function) && !self.facts.test && !self.facts.support && !self.facts.generated {
+            self.record_async_callable(&key, declaration);
+        }
         self.facts.functions.push(Function {
             at: location(self.root, declaration.name().unwrap_or(declaration)),
             decl_extent: function_decl_extent(self.root, declaration),
@@ -217,7 +289,7 @@ impl Extractor<'_> {
         {
             return None;
         }
-        let call = self.forwarded_call(function)?;
+        let call = self.single_forwarded_call(function)?;
         let callee = ast::skip_parentheses(call.expression()?);
         if !self.names_function(callee) {
             return None;
@@ -231,9 +303,9 @@ impl Extractor<'_> {
         Some(Forward { target, construct: call.kind() == Kind::NewExpression, callee_text, plain_identifier })
     }
 
-    /// The call or `new` expression that `function`'s body consists of, if it passes every parameter on,
-    /// unchanged and in order, to a callee with the same parameter and return types.
-    fn forwarded_call(&mut self, function: P<Node>) -> Option<P<Node>> {
+    /// The single call or `new` expression that `function`'s body consists of (unwrapping `return` and `await`),
+    /// if every parameter is passed unchanged and in order and the callee has an identical signature.
+    pub(super) fn single_forwarded_call(&mut self, function: P<Node>) -> Option<P<Node>> {
         let body = function.body()?;
         let returned = if body.kind() == Kind::Block {
             let [statement] = body.statements() else {
@@ -253,22 +325,31 @@ impl Extractor<'_> {
         if !matches!(call.kind(), Kind::CallExpression | Kind::NewExpression) {
             return None;
         }
+        if !self.params_match_args(function, call) {
+            return None;
+        }
+        (self.same_signature(function, call) && !self.specializes(call)).then_some(call)
+    }
 
-        let params = function.parameters();
+    fn params_match_args(&mut self, function: P<Node>, call: P<Node>) -> bool {
+        let params = own_params(function);
         let args = call.arguments();
         if params.len() != args.len() {
-            return None;
+            return false;
         }
         for (&param, &arg) in params.iter().zip(args) {
             let data = param.as_parameter_declaration();
             if data.initializer().is_some() || param.name().is_none_or(|name| name.kind() != Kind::Identifier) {
-                return None;
+                return false;
             }
             let passed = if data.dot_dot_dot_token().is_some() {
                 if arg.kind() != Kind::SpreadElement {
-                    return None;
+                    return false;
                 }
-                arg.expression()?
+                let Some(inner) = arg.expression() else {
+                    return false;
+                };
+                inner
             } else {
                 arg
             };
@@ -276,15 +357,15 @@ impl Extractor<'_> {
             if passed.kind() != Kind::Identifier
                 || self.checker.get_symbol_at_location_exported(passed) != param.symbol()
             {
-                return None;
+                return false;
             }
         }
-        (self.same_signature(function, call) && !self.specializes(call)).then_some(call)
+        true
     }
 
     /// Whether the call fixes a type argument of a generic callee to a concrete type, as typed hooks such as
     /// `useAppDispatch = () => useDispatch<AppDispatch>()` do: a direct call of the callee would not get that type.
-    fn specializes(&mut self, call: P<Node>) -> bool {
+    pub(super) fn specializes(&mut self, call: P<Node>) -> bool {
         let signature = self.checker.get_resolved_signature_exported(call);
         let arguments = self.checker.get_type_arguments_for_resolved_signature(signature);
         arguments.into_iter().any(|argument| !self.opaque(argument, 0))
@@ -330,6 +411,24 @@ impl Extractor<'_> {
             return;
         };
         self.mutation(callee);
+        let target_node = if callee.kind() == Kind::PropertyAccessExpression { callee.name() } else { Some(callee) };
+        if let Some(from) = self.enclosing.clone()
+            && !self.facts.test
+            && !self.facts.support
+            && !self.facts.generated
+            && let Some(target_node) = target_node
+            && let Some(sym) = self.resolve(target_node)
+            && let Some(to) = self.callable_or_method_key(sym)
+        {
+            let to_async = implementation(sym).and_then(callee_function_or_method).is_some_and(is_async_fn);
+            self.facts.call_edges.push(CallEdge {
+                from,
+                to,
+                at: location(self.root, call),
+                from_async: self.in_async,
+                to_async,
+            });
+        }
         let resolved = self.resolve(callee).and_then(|symbol| Some((symbol, self.callable_key(symbol)?)));
         let Some((symbol, key)) = resolved else {
             self.pass_out(call);
@@ -454,6 +553,15 @@ impl Extractor<'_> {
         if callable { key_of_declaration(self.root, declaration) } else { None }
     }
 
+    /// The key of a project function, class, or class/interface method.
+    pub(super) fn callable_or_method_key(&self, symbol: P<Symbol>) -> Option<SymbolKey> {
+        let &declaration = symbol.declarations().first()?;
+        let callable =
+            matches!(declaration.kind(), Kind::ClassDeclaration | Kind::MethodDeclaration | Kind::MethodSignature)
+                || callee_function(declaration).is_some();
+        if callable { key_of_declaration(self.root, declaration) } else { None }
+    }
+
     /// The key of an enum member or of a module-level `const` that holds a literal. A `const` that holds an
     /// object is a dependency passed in, not a value.
     fn constant_key(&self, symbol: P<Symbol>) -> Option<SymbolKey> {
@@ -506,6 +614,14 @@ fn callee_function(declaration: P<Node>) -> Option<P<Node>> {
             .filter(|value| matches!(value.kind(), Kind::ArrowFunction | Kind::FunctionExpression)),
         _ => None,
     }
+}
+
+fn callee_function_or_method(declaration: P<Node>) -> Option<P<Node>> {
+    if declaration.kind() == Kind::MethodDeclaration { Some(declaration) } else { callee_function(declaration) }
+}
+
+fn is_async_fn(node: P<Node>) -> bool {
+    ast::get_function_flags(Some(node)).contains(FunctionFlags::Async)
 }
 
 /// A string, number, bigint, boolean or `null` literal, in canonical form.

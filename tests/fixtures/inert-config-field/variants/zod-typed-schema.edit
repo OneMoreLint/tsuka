@@ -1,0 +1,22 @@
+A Zod schema with an explicit ZodType<T> annotation checks T's fields instead of the schema object literal.
+
+--- src/config.ts
+export const EnvConfigSchema = z.object({
+  port: z.number(),
+  idleTimeoutMs: z.number(),
+});
++++
+export interface EnvConfig {
+  port: number;
+  idleTimeoutMs: number;
+}
+
+export const EnvConfigSchema: import("zod").ZodType<EnvConfig> = z.object({
+  port: z.number(),
+  idleTimeoutMs: z.number(),
+});
+
+--- src/load.ts
+  return `${cfg.host}:${env.port}`;
++++
+  return `${cfg.host}:${env.port}:${env.idleTimeoutMs}`;

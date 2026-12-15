@@ -1,0 +1,7 @@
+A @deprecated field is already scheduled for removal.
+
+--- src/config.ts
+  retryBudget: number;
++++
+  /** @deprecated removed in v2 */
+  retryBudget: number;

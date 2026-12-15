@@ -1,0 +1,11 @@
+A CLI package that uses ws as a client WebSocket dependency is still treated as CLI-only.
+
+--- package.json
++++
+{
+  "name": "my-browser-cli",
+  "bin": "./src/server.js",
+  "dependencies": {
+    "ws": "^8.0.0"
+  }
+}

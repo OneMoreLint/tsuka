@@ -1,0 +1,20 @@
+Fewer than 70% of public methods forward unchanged.
+
+--- src/service.ts
+  remove(id: string): boolean {
+    return this.repo.remove(id);
+  }
+}
++++
+  remove(id: string): boolean {
+    return this.repo.remove(id);
+  }
+
+  has(id: string): boolean {
+    return this.repo.get(id).length > 0;
+  }
+
+  describe(id: string): string {
+    return `user:${this.repo.get(id)}`;
+  }
+}

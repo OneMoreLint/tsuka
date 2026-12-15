@@ -1,0 +1,19 @@
+Classes with fewer than 3 public instance methods are too small to be a forwarding layer.
+
+--- src/service.ts
+  save(id: string, name: string): void {
+    this.repo.save(id, name);
+  }
+
+  remove(id: string): boolean {
+    return this.repo.remove(id);
+  }
++++
+  save(id: string, name: string): void {
+    this.repo.save(id, name);
+  }
+
+--- src/main.ts
+  return first.length > 0 && second.length > 0 && service.remove(a) && service.remove(b);
++++
+  return first.length > 0 && second.length > 0;

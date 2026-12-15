@@ -1,0 +1,18 @@
+An unreferenced stub is not reachable in production.
+
+--- src/main.ts
+import { BillingClient, chargeCard } from "./billing.js";
+
+export async function checkout(cardId: string, amount: number, txId: string): Promise<boolean> {
+  const charge = chargeCard(cardId, amount);
+  const client = new BillingClient();
+  const refunded = await client.refund(txId);
+  return charge.ok && refunded;
+}
++++
+import { BillingClient } from "./billing.js";
+
+export async function checkout(txId: string): Promise<boolean> {
+  const client = new BillingClient();
+  return client.refund(txId);
+}

@@ -36,6 +36,7 @@ struct RefMeta {
     mapped_receiver: bool,
     write_statement: Option<Location>,
     direct_ident: bool,
+    safe_keys: bool,
 }
 
 // korsai-ignore[impl-away-from-type]: this module adds the extractor's methods for one topic
@@ -50,8 +51,11 @@ impl Extractor<'_> {
         }
         let member = parent.kind() == Kind::PropertyAccessExpression && parent.name() == Some(identifier);
         let mut kinds = ref_kinds(identifier, if member { parent } else { identifier });
+        let mut safe_keys = false;
         if kinds == [RefKind::Type] {
-            kinds = self.type_use(identifier);
+            let (refined, safe) = self.type_use(identifier);
+            kinds = refined;
+            safe_keys = safe;
         }
         let raw_symbol = if shorthand {
             self.checker.get_shorthand_assignment_value_symbol(Some(parent))
@@ -87,7 +91,7 @@ impl Extractor<'_> {
         let write_statement =
             if kinds == [RefKind::Write] { self.pure_write_statement(reference, member) } else { None };
         let direct_ident = !member && !shorthand;
-        self.push_refs(keys, kinds, identifier, RefMeta { import, write_statement, direct_ident, ..meta });
+        self.push_refs(keys, kinds, identifier, RefMeta { import, write_statement, direct_ident, safe_keys, ..meta });
     }
 
     /// Whether the reference reaches its target through a static `import` in this file, and whether that import is
@@ -129,6 +133,7 @@ impl Extractor<'_> {
             mapped_receiver: self.is_mapped_receiver(object),
             write_statement: None,
             direct_ident: false,
+            safe_keys: false,
         }
     }
 
@@ -150,6 +155,7 @@ impl Extractor<'_> {
                     mapped_receiver: meta.mapped_receiver,
                     write_statement: meta.write_statement.clone(),
                     direct_ident: meta.direct_ident,
+                    safe_keys: meta.safe_keys,
                 });
             }
         }
@@ -238,9 +244,13 @@ impl Extractor<'_> {
         });
     }
 
-    /// Named `import { ... }` bindings resolving to project declarations, for cleaning up imports of deleted types.
+    /// Named `import { ... }` bindings resolving to project declarations, for cleaning up imports of deleted types,
+    /// plus detection of Node `worker_threads` worker entry files (`parentPort` / `workerData`).
     pub(super) fn import_declaration(&mut self, node: P<Node>) {
-        let Some(clause) = node.as_import_declaration().import_clause else {
+        let import_data = node.as_import_declaration();
+        let is_worker_module = string_literal(import_data.module_specifier)
+            .is_some_and(|spec| matches!(spec.as_str(), "worker_threads" | "node:worker_threads"));
+        let Some(clause) = import_data.import_clause else {
             return;
         };
         let clause_data = clause.as_import_clause();
@@ -248,6 +258,13 @@ impl Extractor<'_> {
             return;
         };
         let elements = named.as_named_imports().elements().nodes();
+        if is_worker_module
+            && elements
+                .iter()
+                .any(|&spec| spec.name().is_some_and(|name| matches!(name.text(), "parentPort" | "workerData")))
+        {
+            self.facts.is_worker_thread = true;
+        }
         let sole_in_statement = clause_data.name.is_none() && elements.len() == 1;
         let statement = location(self.root, node);
         for &specifier in elements {
@@ -539,7 +556,9 @@ impl Extractor<'_> {
     }
 
     /// Refines a use in a type position: whether it reads the type's member names or makes an object of the type.
-    fn type_use(&mut self, identifier: P<Node>) -> &'static [RefKind] {
+    /// The second tuple element is `true` when `RefKind::Keys` comes from a safe wrapper (`Partial`, `Readonly`,
+    /// `Required`) that keeps individual field reads distinct.
+    fn type_use(&mut self, identifier: P<Node>) -> (&'static [RefKind], bool) {
         let mut named = identifier;
         while let Some(parent) = named.parent()
             && parent.kind() == Kind::QualifiedName
@@ -547,7 +566,7 @@ impl Extractor<'_> {
             named = parent;
         }
         let Some(reference) = named.parent().filter(|parent| parent.kind() == Kind::TypeReference) else {
-            return &[RefKind::Type];
+            return (&[RefKind::Type], false);
         };
         let mut outer = reference;
         while let Some(parent) = outer.parent()
@@ -556,21 +575,25 @@ impl Extractor<'_> {
             outer = parent;
         }
         let Some(context) = outer.parent() else {
-            return &[RefKind::Type];
+            return (&[RefKind::Type], false);
         };
-        let keys = match context.kind() {
-            Kind::TypeOperator => context.as_type_operator_node().operator == Kind::KeyOfKeyword,
-            Kind::IndexedAccessType => context.as_indexed_access_type_node().object_type == outer,
+        let (keys, safe_keys) = match context.kind() {
+            Kind::TypeOperator => (context.as_type_operator_node().operator == Kind::KeyOfKeyword, false),
+            Kind::IndexedAccessType => (context.as_indexed_access_type_node().object_type == outer, false),
             Kind::TypeReference => {
                 let alias = context.as_type_reference_node().type_name;
-                self.checker
-                    .get_symbol_at_location_exported(alias)
-                    .is_some_and(|symbol| symbol.flags().contains(SymbolFlags::TypeAlias))
+                let sym = self.checker.get_symbol_at_location_exported(alias);
+                let is_alias = sym.is_some_and(|symbol| symbol.flags().contains(SymbolFlags::TypeAlias));
+                let safe = is_alias
+                    && sym.is_some_and(|symbol| {
+                        matches!(symbol.name(), "Partial" | "Readonly" | "Required") && super::declared_in_libs(symbol)
+                    });
+                (is_alias, safe)
             }
-            _ => false,
+            _ => (false, false),
         };
         if keys {
-            return &[RefKind::Keys];
+            return (&[RefKind::Keys], safe_keys);
         }
         let made = match context.kind() {
             Kind::AsExpression | Kind::TypeAssertionExpression => context
@@ -579,7 +602,7 @@ impl Extractor<'_> {
             Kind::CallExpression | Kind::NewExpression => context.type_arguments().contains(&outer),
             _ => false,
         };
-        if made { &[RefKind::Implements] } else { &[RefKind::Type] }
+        (if made { &[RefKind::Implements] } else { &[RefKind::Type] }, false)
     }
 
     /// An object literal that its context types with a project interface or class implements that type.
@@ -651,21 +674,34 @@ impl Extractor<'_> {
     }
 
     pub(super) fn destructured(&mut self, element: P<Node>) {
-        if element.parent().is_none_or(|pattern| pattern.kind() != Kind::ObjectBindingPattern) {
+        let Some(pattern) = element.parent().filter(|pattern| pattern.kind() == Kind::ObjectBindingPattern) else {
             return;
-        }
+        };
         let data = element.as_binding_element();
         if let Some(name) = data.property_name().or(data.name())
             && matches!(name.kind(), Kind::Identifier | Kind::StringLiteral)
         {
-            self.facts.structural_reads.push(name.text().to_string());
+            let text = name.text();
+            self.facts.structural_reads.push(text.to_string());
+            let container = self.checker.get_type_at_location(pattern);
+            let container = self.checker.get_non_nullable_type(container);
+            if let Some(prop) = self.checker.get_property_of_type_exported(container, text) {
+                let keys = self.keys(prop);
+                self.push_refs(keys, &[RefKind::Read], name, RefMeta::default());
+            }
         }
     }
 
     pub(super) fn element_access(&mut self, access: P<Node>) {
         let data = access.as_element_access_expression();
         if let Some(name) = string_literal(data.argument_expression) {
-            self.facts.structural_reads.push(name);
+            self.facts.structural_reads.push(name.clone());
+            let container = self.checker.get_type_at_location(data.expression);
+            let container = self.checker.get_non_nullable_type(container);
+            if let Some(prop) = self.checker.get_property_of_type_exported(container, &name) {
+                let keys = self.keys(prop);
+                self.push_refs(keys, &[RefKind::Read], data.argument_expression, RefMeta::default());
+            }
         } else {
             self.whole_read(data.expression);
         }
@@ -769,12 +805,33 @@ impl Extractor<'_> {
     }
 
     fn whole_read_type(&mut self, t: P<Type>) {
+        if let Some(alias) = t.alias().and_then(|alias| alias.symbol())
+            && let Some(&declaration) = alias.declarations().first()
+            && let Some(key) = key_of_declaration(self.root, declaration)
+        {
+            self.facts.whole_reads.push(key);
+        }
         let declared = t
             .symbol()
             .filter(|symbol| symbol.flags().intersects(SymbolFlags::Class | SymbolFlags::Interface))
             .and_then(|symbol| symbol.declarations().first().copied())
             .and_then(|declaration| key_of_declaration(self.root, declaration));
         self.facts.whole_reads.extend(declared);
+        // For inferred Zod schema output types (`z.infer<typeof ConfigSchema>`), properties carry the
+        // `PropertyAssignment` declarations inside the schema's object literal; mark the enclosing schema variable
+        // as read whole when the parsed config object escapes to external code or is spread.
+        if t.flags().contains(TypeFlags::Object) {
+            for prop in self.checker.get_properties_of_type_exported(t) {
+                if let Some(&decl) = prop.declarations().first()
+                    && decl.kind() == Kind::PropertyAssignment
+                    && let Some(var_decl) = enclosing_top_level_var(decl)
+                    && let Some(key) = key_of_declaration(self.root, var_decl)
+                {
+                    self.facts.whole_reads.push(key);
+                    break;
+                }
+            }
+        }
     }
 
     pub(super) fn name_compare(&mut self, node: P<Node>) {
@@ -851,6 +908,21 @@ fn compared_name(node: P<Node>) -> Option<String> {
     } else {
         None
     }
+}
+
+fn enclosing_top_level_var(mut node: P<Node>) -> Option<P<Node>> {
+    while let Some(parent) = node.parent() {
+        if parent.kind() == Kind::VariableDeclaration {
+            let is_top = parent
+                .parent()
+                .and_then(|list| list.parent())
+                .and_then(|stmt| stmt.parent())
+                .is_some_and(|scope| scope.kind() == Kind::SourceFile);
+            return is_top.then_some(parent);
+        }
+        node = parent;
+    }
+    None
 }
 
 fn is_statement_list(node: P<Node>) -> bool {

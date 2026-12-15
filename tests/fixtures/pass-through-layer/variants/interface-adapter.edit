@@ -1,0 +1,31 @@
+Implementing an interface adapts a contract rather than adding a hollow layer.
+
+--- src/service.ts
+export class UserService {
++++
+export interface UserPort {
+  get(id: string): string;
+  save(id: string, name: string): void;
+  remove(id: string): boolean;
+}
+
+export class MemoryUserPort implements UserPort {
+  get(id: string): string {
+    return id;
+  }
+  save(_id: string, _name: string): void {}
+  remove(_id: string): boolean {
+    return false;
+  }
+}
+
+export class UserService implements UserPort {
+
+--- src/main.ts
+export function run(a: string, b: string): boolean {
+  const service = new UserService(new UserRepo());
++++
+import { MemoryUserPort, type UserPort } from "./service.js";
+
+export function run(a: string, b: string): boolean {
+  const service: UserPort = a.length > 0 ? new UserService(new UserRepo()) : new MemoryUserPort();

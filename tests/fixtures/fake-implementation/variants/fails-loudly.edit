@@ -1,0 +1,10 @@
+Throwing an error makes an unimplemented stub fail loudly.
+
+--- src/billing.ts
+export function chargeCard(cardId: string, amount: number): { ok: boolean } {
+  return { ok: true };
+}
++++
+export function chargeCard(cardId: string, amount: number): { ok: boolean } {
+  throw new Error(`chargeCard not implemented for ${cardId} (${amount})`);
+}

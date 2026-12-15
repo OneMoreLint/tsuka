@@ -1,0 +1,7 @@
+Reading a field through destructuring counts as a read.
+
+--- src/load.ts
+  return `${cfg.host}:${env.port}`;
++++
+  const { retryBudget } = cfg;
+  return `${cfg.host}:${env.port}:${retryBudget}`;

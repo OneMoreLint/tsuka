@@ -17,6 +17,12 @@ All notable changes to `tsuka` are documented here. The format follows
   - Unused suppressions: removes `tsuka-ignore` and `tsuka-ignore-file` comments that silence nothing when every rule they name ran.
   - Verifies candidate edits in memory with `tsrs` type-checking, bisecting out any fix that introduces a new TypeScript error while preserving CRLF line endings and UTF-8 BOMs on disk.
 - `fixable` boolean field on every finding in `--format json` output, and a summary hint line in `tsuka check` text output showing how many findings and unused suppressions `tsuka fix` can handle by itself.
+- Five new whole-program rules in the `experimental` profile:
+  - `pass-through-layer`: reports concrete, undecorated classes where at least 70% of public instance methods (`>= 3`) forward every argument unchanged to a single internal dependency field.
+  - `fake-implementation`: reports reachable production functions and methods whose entire body is empty or returns a trivial constant under a placeholder comment (`TODO`, `FIXME`, `placeholder`, `in a real implementation`, etc.).
+  - `inert-config-field`: reports fields on loaded internal configuration types (interfaces, object type aliases, classes, and `z.object(...)` schemas, plus nested config types) that no production code reads directly, via destructuring, via bracket access, or whole.
+  - `stringly-matched-error`: reports production `catch` / `.catch(...)` branches that distinguish project-thrown errors by matching `err.message` text (`.includes`, `.startsWith`, `.endsWith`, `===`, `/regex/.test`) when a reachable project `throw` (up to 6 hops) produces matching text.
+  - `blocking-in-async`: reports `async` functions calling blocking Node.js/runtime APIs (`fs.readFileSync`, `child_process.execSync`, `crypto.pbkdf2Sync`, `zlib.*Sync`, `Atomics.wait`, etc.) directly, and groups transitive calls through synchronous helpers across files (up to 4 hops) by the blocking leaf helper.
 
 ## [0.2.0] - 2026-12-13
 

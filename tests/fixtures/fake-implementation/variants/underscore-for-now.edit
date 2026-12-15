@@ -1,0 +1,8 @@
+Soft "for now" prose with all parameters explicitly prefixed with _ is treated as an intentional constant return.
+
+--- src/billing.ts
+// TODO: call Stripe in a real implementation
+export function chargeCard(cardId: string, amount: number): { ok: boolean } {
++++
+// Free tier is the only billing mode supported for now.
+export function chargeCard(_cardId: string, _amount: number): { ok: boolean } {

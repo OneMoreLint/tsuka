@@ -1,0 +1,14 @@
+error[fake-implementation]: `chargeCard` ignores `cardId`, `amount` and always returns `{ ok: true }`
+  --> src/billing.ts:2:17
+   = evidence: its comment calls it a placeholder: "TODO: call Stripe in a real implementation"
+   = evidence: production code reaches it
+   = fix: implement `chargeCard` so it uses `cardId`, `amount`; until then, throw an error so the placeholder fails loudly
+   = legit if: the constant or empty body is the intended behavior, such as a deliberate no-op; then reword the comment to say so instead of calling it a placeholder
+
+error[fake-implementation]: `BillingClient.refund` ignores `txId` and always returns `Promise.resolve(true)`
+  --> src/billing.ts:8:3
+   = evidence: its comment calls it a placeholder: "Placeholder for now"
+   = evidence: production code reaches it
+   = fix: implement `BillingClient.refund` so it uses `txId`; until then, throw an error so the placeholder fails loudly
+   = legit if: the constant or empty body is the intended behavior, such as a deliberate no-op; then reword the comment to say so instead of calling it a placeholder
+

@@ -1,0 +1,8 @@
+A public API class hiding an internal dependency is an intentional facade.
+
+--- package.json
++++
+{
+  "name": "facade-pkg",
+  "exports": "./src/service.ts"
+}

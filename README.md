@@ -18,7 +18,7 @@
 <p align="center">
   <a href="#install--usage">Install &amp; Usage</a> &nbsp;·&nbsp;
   <a href="#why-tsuka">Why tsuka?</a> &nbsp;·&nbsp;
-  <a href="#rules">Rules (12)</a> &nbsp;·&nbsp;
+  <a href="#rules">Rules (17)</a> &nbsp;·&nbsp;
   <a href="#using-with-coding-agents">Coding Agents</a> &nbsp;·&nbsp;
   <a href="#development">Development</a>
 </p>
@@ -178,23 +178,28 @@ If a check can be written per-file without cross-file types or a closed world, `
 
 ## Rules
 
-All 12 rules were tuned and validated across **41 real-world TypeScript repositories** (well-known open-source libraries alongside large agent-written codebases). Rules that produced noise on real TypeScript were retired rather than shipped.
+All 17 rules cover whole-program structural and semantic issues (with the 12 core rules validated across **41 real-world TypeScript repositories** and the newest checks starting in `experimental` for corpus tuning). Rules that produced noise on real TypeScript were retired rather than shipped.
 
 Every rule belongs to a profile, and all of them run by default. `--profile slop` runs only the four rules with the highest precision on agent-written code. `architecture` covers module and state structure, which is sometimes disputable on idiomatic code, and `experimental` holds the rules still being tuned. Each rule has a page under [`docs/rules/`](docs/rules/) with an example and the cases it leaves alone.
 
 | Category | Rule | Profile | What it catches |
 |---|---|---|---|
 | **Hollow layers** | [`pass-through`](docs/rules/pass-through.md) | slop | Module-level functions that forward all parameters unchanged to another function with identical types (`A → B → C` reported once). |
+| | [`pass-through-layer`](docs/rules/pass-through-layer.md) | experimental | Concrete classes where `>= 70%` of public instance methods (`>= 3`) just forward unchanged to a single internal dependency field. |
+| | [`fake-implementation`](docs/rules/fake-implementation.md) | experimental | Reachable production functions or methods that return a constant or do nothing under a placeholder comment (`TODO`, `for now`, `in a real implementation`, etc.). |
 | | [`single-impl-abstraction`](docs/rules/single-impl-abstraction.md) | architecture | Internal interfaces or abstract classes with one implementation, no test doubles/mocks, and no dependency-inversion cycle. |
 | **Overwide interfaces** | [`invariant-argument`](docs/rules/invariant-argument.md) | experimental | Parameters given the same constant in every call (`>= 2`), optional/defaulted parameters never passed (`>= 2`), or defaults overridden by every call. |
 | | [`overwide-contract`](docs/rules/overwide-contract.md) | slop | Explicit `?` / `\| null` / `\| undefined` parameters never passed nullish (with dead checks listed), or nullable return types that never return nullish. |
 | | [`speculative-generic`](docs/rules/speculative-generic.md) | experimental | Constrained, defaulted, or explicitly instantiated type parameters resolved to the same type everywhere (`>= 3` uses). |
 | | [`unused-contract-member`](docs/rules/unused-contract-member.md) | experimental | Interface members never accessed through the interface (or a union of its implementers). |
 | | [`undistinguished-error`](docs/rules/undistinguished-error.md) | slop | Internal `Error` subclasses never distinguished via `instanceof`, `name`, type references, or read fields (own or inherited). |
+| | [`stringly-matched-error`](docs/rules/stringly-matched-error.md) | experimental | Production `catch` / `.catch` branches that distinguish errors thrown by project code by matching `err.message` text instead of error classes or codes. |
 | **Duplication** | [`semantic-clone`](docs/rules/semantic-clone.md) | slop | Functions or methods with identical normalized bodies after alpha-renaming locals and resolving free names to their real declarations. |
 | **State & layers** | [`field-leak`](docs/rules/field-leak.md) | architecture | Class fields mutated from another module (directly or via an exposed collection getter), or exported mutable objects changed across modules. Reading is never a leak. |
 | | [`write-only-state`](docs/rules/write-only-state.md) | experimental | Class fields or exported module variables written but never read. |
+| | [`inert-config-field`](docs/rules/inert-config-field.md) | experimental | Fields on loaded internal configuration types (interfaces, type aliases, classes, or `z.object` schemas) that no production code ever reads. |
 | | [`module-cycle`](docs/rules/module-cycle.md) | architecture | Static runtime import cycles between files or sibling directories (seeing through barrels; ignoring `import type`, dynamic `import()`, and instance accesses). |
+| **Async safety** | [`blocking-in-async`](docs/rules/blocking-in-async.md) | experimental | `async` functions or methods that call blocking Node.js APIs (`readFileSync`, `execSync`, `pbkdf2Sync`, `zlib.*Sync`, `Atomics.wait`) directly or through synchronous helpers across files. |
 | **Tests** | [`time-in-test`](docs/rules/time-in-test.md) | experimental | Unit tests using real sleeps (`setTimeout` / `setInterval` with delay > 0) or wall-clock checks (`Date.now()`, `process.hrtime()`) without fake timers. |
 
 <details>
@@ -205,6 +210,11 @@ Every rule belongs to a profile, and all of them run by default. `--profile slop
 - **`invariant-argument`:** Skips `default-never-used` when any call passes a `T | undefined` value or the default is `{}`/`[]`; skips runtime/ambient DI defaults (`Date.now()`, `process.env`, service singletons, optional/`= {}` DI bags with function/module fields); skips `_`-prefixed placeholders in `never-passed`.
 - **`overwide-contract`:** Accounts for unchecked index access (`map[k]`), non-tuple array destructuring (`const [row] = await db.select()`), optional chains, and `as` assertions when `noUncheckedIndexedAccess` is off; ignores named aliases like `ReactNode`; requires `>= 1` production call.
 - **`pass-through`:** Skips nested local closures (`useEffect`, DOM event listeners), deprecated wrappers, `new` factories passed as callback values, typed specializations of generic functions (`useAppDispatch = () => useDispatch<AppDispatch>()`), and `*ForTesting` seams called only in tests.
+- **`pass-through-layer`:** Skips abstract/decorated classes, external dependency wrappers, public facades over internal targets, interface/base-class adapters (`inherited`/`override`), generic specializations, and methods passing extra context arguments.
+- **`fake-implementation`:** Requires both a trivial constant/empty body and a placeholder comment; skips deliberate no-op comments, stand-in names (`Fake*`, `Mock*`, `Stub*`, `Noop*`, `InMemory*`), functions that throw, and uncalled or test-only stubs.
+- **`inert-config-field`:** Only flags types loaded in production (strong config parsers or config-named types); skips public exports, whole-read/serialized objects, destructured and string-literal bracket reads, `@deprecated` fields, and `_`/`$`-prefixed fields.
+- **`stringly-matched-error`:** Only fires when a reachable project `throw` (up to 6 hops) actually produces text matching the checked literal; skips external library errors, `instanceof`/`code`/`name` checks, logging-only handlers, and test files.
+- **`blocking-in-async`:** Only checks known blocking `.d.ts` Node/runtime APIs (excluding `existsSync` and user `*Sync` functions); skips CLI-only packages (`"bin"` without server deps), `scripts/`/`bin/`/`cli/`/`*.config.*` paths, `worker_threads`, and sync-only functions.
 - **`speculative-generic`:** Leaves unconstrained, non-defaulted inferred utilities (`withLock<T>`, `mapIterable<T, U>`) alone; requires `>= 1` production use.
 - **`semantic-clone`:** Hashes `TypePredicate` target types so distinct type guards (`x is A` vs `x is B`) never collide; prefers exported keepers and tailors fix advice for class/object methods.
 - **`field-leak`:** Treats a module file as the encapsulation boundary (companion classes and factories in the same file are allowed), requires the class to read the field, and allows `_`-prefixed friend fields written within the same directory.
@@ -365,7 +375,7 @@ Validated across **41 real-world TypeScript repositories** — clean reference l
 Two crates:
 
 - `crates/tsuka_semantic` — the only crate that imports `tsrs_*`. Loads `tsconfig.json` and workspace `package.json` manifests, extracts facts in parallel on the `tsrs` checker pool, and emits deterministic, pointer-free `ProgramFacts`.
-- `crates/tsuka` — builds a deterministic index (`BTreeMap`/`BTreeSet` only; `HashMap`/`HashSet` are denied via Clippy), runs the 12 rules, and renders reports.
+- `crates/tsuka` — builds a deterministic index (`BTreeMap`/`BTreeSet` only; `HashMap`/`HashSet` are denied via Clippy), runs the 17 rules, and renders reports.
 
 Every rule has a fixture project under `tests/fixtures/<rule>/reported/` plus `variants/*.edit` files proving each guard silences its target finding:
 

@@ -1,0 +1,12 @@
+Logging err.message without branching on its text is not control flow.
+
+--- src/handler.ts
+  } catch (err) {
+    if (err instanceof Error && err.message.includes("rate limited")) {
+      return "retry";
+    }
++++
+  } catch (err) {
+    if (err instanceof Error) {
+      console.error(err.message);
+    }

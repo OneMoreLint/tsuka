@@ -1,0 +1,21 @@
+Matching text that originates from an external library stays silent.
+
+--- src/vendor.d.ts
++++
+declare module "vendor-session" {
+  export function openExternalSession(token: string): string;
+}
+
+--- src/handler.ts
+import { fetchSession, openSession } from "./session.js";
+
+export function handleSync(token: string): string {
+  try {
+    return openSession(token);
++++
+import { openExternalSession } from "vendor-session";
+import { fetchSession } from "./session.js";
+
+export function handleSync(token: string): string {
+  try {
+    return openExternalSession(token);

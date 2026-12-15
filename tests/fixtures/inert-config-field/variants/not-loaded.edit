@@ -1,0 +1,13 @@
+A configuration type that is never loaded in production is not flagged.
+
+--- src/load.ts
+export function start(rawJson: string, rawEnv: unknown): string {
+  const cfg = JSON.parse(rawJson) as AppConfig;
+  const env = EnvConfigSchema.parse(rawEnv);
+  return `${cfg.host}:${env.port}`;
+}
++++
+export function start(cfg: AppConfig, rawEnv: unknown): string {
+  const env = EnvConfigSchema.parse(rawEnv);
+  return `${cfg.host}:${env.port}`;
+}

@@ -1,0 +1,17 @@
+A type not named as configuration and parsed only from generic JSON is treated as a DTO.
+
+--- src/config.ts
+export interface AppConfig {
++++
+export interface UserPayload {
+
+--- src/load.ts
+import { type AppConfig, EnvConfigSchema } from "./config.js";
+
+export function start(rawJson: string, rawEnv: unknown): string {
+  const cfg = JSON.parse(rawJson) as AppConfig;
++++
+import { type UserPayload, EnvConfigSchema } from "./config.js";
+
+export function start(rawJson: string, rawEnv: unknown): string {
+  const cfg = JSON.parse(rawJson) as UserPayload;

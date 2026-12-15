@@ -1,0 +1,6 @@
+Passing the whole config object to serialization counts as reading all its fields.
+
+--- src/load.ts
+  return `${cfg.host}:${env.port}`;
++++
+  return `${JSON.stringify(cfg)}:${env.port}`;

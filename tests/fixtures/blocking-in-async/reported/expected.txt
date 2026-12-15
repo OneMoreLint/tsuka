@@ -1,0 +1,14 @@
+error[blocking-in-async]: async `runDiagnostic` calls blocking API directly: `child_process.execSync`
+  --> src/server.ts:8:23
+   = evidence: src/server.ts:9:10: `child_process.execSync` blocks the Node.js event loop
+   = fix: in `runDiagnostic`, switch to the async equivalents (`child_process.execSync` → `promisify(exec)`)
+   = legit if: this runs once during startup or in a short-lived CLI script where blocking the event loop is fine
+
+error[blocking-in-async]: sync `loadTemplate` blocks the event loop via `fs.readFileSync` when called from async code
+  --> src/templates.ts:3:17
+   = evidence: reached from async callers: `handleRequest`
+   = evidence: call chain: handleRequest → loadTemplate
+   = evidence: src/templates.ts:4:10: `fs.readFileSync`
+   = fix: make `loadTemplate` async and use the async equivalents (`fs.readFileSync` → `fs/promises.readFile`)
+   = legit if: this runs once during startup or in a short-lived CLI script where blocking the event loop is fine
+

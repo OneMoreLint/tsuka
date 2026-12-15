@@ -1,0 +1,12 @@
+Matching on err.name is structured rather than prose matching.
+
+--- src/handler.ts
+  } catch (err) {
+    if (err instanceof Error && err.message.includes("rate limited")) {
+      return "retry";
+    }
++++
+  } catch (err) {
+    if (err instanceof Error && err.name === "RateLimitError") {
+      return "retry";
+    }

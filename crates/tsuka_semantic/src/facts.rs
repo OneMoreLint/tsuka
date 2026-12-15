@@ -27,6 +27,9 @@ pub struct ProgramFacts {
     pub public: BTreeSet<SymbolKey>,
     /// The Jest configuration turns fake timers on for every test.
     pub fake_timers_everywhere: bool,
+    /// Relative directory paths of packages whose `package.json` declares `"bin"` and has no server/HTTP/realtime
+    /// dependencies (`""` for the project root).
+    pub cli_only_packages: BTreeSet<String>,
 }
 
 #[derive(Debug, Default)]
@@ -71,6 +74,148 @@ pub struct FileFacts {
     pub null_cleanups: Vec<NullCleanup>,
     /// Named `import { ... }` specifiers pointing to project declarations.
     pub import_bindings: Vec<ImportBinding>,
+    /// File imports `parentPort` or `workerData` from `worker_threads` / `node:worker_threads`.
+    pub is_worker_thread: bool,
+    /// Direct calls from a project function or class method to another project function or class method.
+    pub call_edges: Vec<CallEdge>,
+    /// Async functions and async methods in this file.
+    pub async_callables: Vec<AsyncCallable>,
+    /// Blocking Node.js / lib synchronous calls (`fs.readFileSync`, `execSync`, etc.).
+    pub blocking_calls: Vec<BlockingCall>,
+    /// Functions or methods whose body returns a constant/empty stub and carries nearby comments.
+    pub stubs: Vec<Stub>,
+    /// Configuration interfaces, type aliases, classes, and Zod schemas.
+    pub config_types: Vec<ConfigType>,
+    /// Production sites that parse or load a configuration type.
+    pub config_loads: Vec<ConfigLoad>,
+    /// `throw` and `Promise.reject` sites with static string message chunks.
+    pub thrown_errors: Vec<ThrownError>,
+    /// `catch` / `.catch` branches matching an error's message text against a string literal.
+    pub error_text_checks: Vec<ErrorTextCheck>,
+}
+
+/// A call edge between two project callables (functions or class methods).
+#[derive(Clone, Debug)]
+pub struct CallEdge {
+    pub from: SymbolKey,
+    pub to: SymbolKey,
+    pub at: Location,
+    pub from_async: bool,
+    /// True when `to` is declared `async`.
+    pub to_async: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct AsyncCallable {
+    pub key: SymbolKey,
+    pub at: Location,
+    /// Function/method named `main`, `bootstrap`, `init`, or `start`.
+    pub is_startup_name: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct BlockingCall {
+    pub from: Option<SymbolKey>,
+    pub from_at: Option<Location>,
+    pub in_async: bool,
+    pub call: &'static str,
+    pub async_alt: &'static str,
+    pub at: Location,
+}
+
+#[derive(Clone, Debug)]
+pub struct Stub {
+    pub key: SymbolKey,
+    pub at: Location,
+    pub owner_class: Option<SymbolKey>,
+    pub inherited: bool,
+    /// Short summary of the constant returned, or empty for a bare `void` body.
+    pub returns: String,
+    pub unused_params: Vec<String>,
+    pub param_count: usize,
+    pub comments: Vec<String>,
+    pub class_comments: Vec<String>,
+    pub is_default_or_route_export: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigKind {
+    ZodSchema,
+    Interface,
+    TypeAlias,
+    Class,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConfigType {
+    pub key: SymbolKey,
+    pub at: Location,
+    pub kind: ConfigKind,
+    /// True when the type's name carries a configuration suffix (`*Config`, `*Settings`, `*Options`, etc.).
+    pub config_named: bool,
+    pub fields: Vec<ConfigField>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConfigField {
+    pub key: SymbolKey,
+    pub at: Location,
+    pub deprecated: bool,
+    /// Nested config types referenced by this field's type.
+    pub nested: Vec<SymbolKey>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConfigLoad {
+    pub target: SymbolKey,
+    pub at: Location,
+    /// Loaded from a dedicated config/env source (e.g., Zod `.parse(process.env)`, `toml.parse`, `cosmiconfig`).
+    pub strong_source: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ThrownError {
+    pub from: Option<SymbolKey>,
+    pub at: Location,
+    /// Set when the thrown message is a single static string literal.
+    pub exact_message: Option<String>,
+    /// Static literal chunks of the message (single element for string literal, multiple for template literals).
+    pub message_parts: Vec<String>,
+    pub error_class: Option<SymbolKey>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextMatchMethod {
+    Includes,
+    StartsWith,
+    EndsWith,
+    Equals,
+    RegexTest,
+}
+
+impl TextMatchMethod {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Includes => "includes",
+            Self::StartsWith => "startsWith",
+            Self::EndsWith => "endsWith",
+            Self::Equals => "===",
+            Self::RegexTest => "RegExp.test",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ErrorTextCheck {
+    pub at: Location,
+    pub method: TextMatchMethod,
+    pub needle: String,
+    pub case_insensitive: bool,
+    /// Project functions/methods called in the `try` block or `.catch` promise chain.
+    pub try_callees: Vec<SymbolKey>,
+    /// Direct `throw` statements written inside the `try` block itself.
+    pub inline_throws: Vec<ThrownError>,
+    pub holder: Option<SymbolKey>,
 }
 
 /// A compiler error reported by TypeScript (`tsrs`) for a project source file.
@@ -169,6 +314,9 @@ pub struct Ref {
     pub write_statement: Option<Location>,
     /// True when the reference is written as a plain identifier (`foo`), not as a member access (`ns.foo`).
     pub direct_ident: bool,
+    /// For `RefKind::Keys`: true when the wrapper is a safe utility like `Partial<T>`, `Readonly<T>`, or `Required<T>`
+    /// that preserves individual property reads rather than iterating all keys.
+    pub safe_keys: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -236,17 +384,30 @@ pub struct Member {
     pub at: Location,
     pub kind: MemberKind,
     pub is_private: bool,
+    pub is_protected: bool,
+    pub is_static: bool,
     pub decorated: bool,
     /// A base type declares a member with the same name, so the member can be read through that type.
     pub inherited: bool,
     /// For a single-statement `return this.field` method or getter, the name of that field.
     pub returns_field: Option<String>,
+    /// For a single-call method forwarding every parameter unchanged to `this.<field>.<method>(...)` on a project type.
+    pub delegates_to: Option<MethodForward>,
     /// Full span of the member declaration, or `None` for constructor parameter properties.
     pub decl_extent: Option<Location>,
     /// True when a field has no initializer or a pure (effect-free) initializer (always true for methods/accessors).
     pub pure_initializer: bool,
     /// True when the member carries the `override` modifier.
     pub is_override: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct MethodForward {
+    pub field: SymbolKey,
+    pub target_owner: SymbolKey,
+    pub target_method: String,
+    /// True when the field's type specializes a generic `target_owner` with concrete type arguments (`Repo<User>`).
+    pub specializes_owner: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

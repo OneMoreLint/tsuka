@@ -1,0 +1,66 @@
+Fixing a generic parameter of the wrapped dependency gives callers a narrower type.
+
+--- src/repo.ts
+export class UserRepo {
+  private readonly store = new Map<string, string>();
+
+  get(id: string): string {
+    return this.store.get(id) ?? "";
+  }
+
+  save(id: string, name: string): void {
+    this.store.set(id, name);
+  }
+
+  remove(id: string): boolean {
+    return this.store.delete(id);
+  }
+}
++++
+export class UserRepo<V> {
+  private readonly store = new Map<string, V>();
+
+  get(id: string): V | undefined {
+    return this.store.get(id);
+  }
+
+  save(id: string, value: V): void {
+    this.store.set(id, value);
+  }
+
+  remove(id: string): boolean {
+    return this.store.delete(id);
+  }
+}
+
+--- src/service.ts
+export class UserService {
+  constructor(private readonly repo: UserRepo) {}
+
+  get(id: string): string {
+    return this.repo.get(id);
+  }
++++
+export class UserService {
+  constructor(private readonly repo: UserRepo<string>) {}
+
+  get(id: string): string | undefined {
+    return this.repo.get(id);
+  }
+
+--- src/main.ts
+  const service = new UserService(new UserRepo());
+  service.save(a, b);
+  service.save(b, a);
+  const first = service.get(a);
+  const second = service.get(b);
+  return first.length > 0 && second.length > 0 && service.remove(a) && service.remove(b);
++++
+  const service = new UserService(new UserRepo<string>());
+  service.save(a, b);
+  service.save(b, a);
+  const first = service.get(a) ?? "";
+  const second = service.get(b) ?? "";
+  const nums = new UserRepo<number>();
+  nums.save(a, 1);
+  return first.length > 0 && second.length > 0 && service.remove(a) && service.remove(b) && nums.get(a) === 1;

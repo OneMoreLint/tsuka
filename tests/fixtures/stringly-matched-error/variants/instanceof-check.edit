@@ -1,0 +1,39 @@
+Checking instanceof on a dedicated error class does not depend on message wording.
+
+--- src/session.ts
+export function openSession(token: string): string {
+  if (token === "busy") {
+    throw new Error(`session rate limited for ${token}`);
+  }
+  return `ok:${token}`;
+}
++++
+export class RateLimitError extends Error {}
+
+export function openSession(token: string): string {
+  if (token === "busy") {
+    throw new RateLimitError(`session rate limited for ${token}`);
+  }
+  return `ok:${token}`;
+}
+
+--- src/handler.ts
+import { fetchSession, openSession } from "./session.js";
+
+export function handleSync(token: string): string {
+  try {
+    return openSession(token);
+  } catch (err) {
+    if (err instanceof Error && err.message.includes("rate limited")) {
+      return "retry";
+    }
++++
+import { RateLimitError, fetchSession, openSession } from "./session.js";
+
+export function handleSync(token: string): string {
+  try {
+    return openSession(token);
+  } catch (err) {
+    if (err instanceof RateLimitError) {
+      return "retry";
+    }

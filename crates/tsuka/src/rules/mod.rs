@@ -1,11 +1,18 @@
+// korsai-ignore-file[wide-directory]: one independent module per rule
+
+mod blocking_in_async;
+mod fake_implementation;
 mod field_leak;
+mod inert_config_field;
 mod invariant_argument;
 mod module_cycle;
 mod overwide_contract;
 mod pass_through;
+mod pass_through_layer;
 mod semantic_clone;
 mod single_impl_abstraction;
 mod speculative_generic;
+mod stringly_matched_error;
 mod time_in_test;
 mod undistinguished_error;
 mod unused_contract_member;
@@ -91,11 +98,32 @@ const STATE: &str = "State & layers";
 /// Every rule, in the order they run.
 pub const RULES: &[Rule] = &[
     Rule {
+        name: blocking_in_async::RULE,
+        profile: Profile::Experimental,
+        category: "Async safety",
+        summary: "Async functions that call blocking Node.js APIs directly or through synchronous helpers.",
+        check: blocking_in_async::check,
+    },
+    Rule {
+        name: fake_implementation::RULE,
+        profile: Profile::Experimental,
+        category: HOLLOW,
+        summary: "Reachable production functions that return a constant or do nothing under a placeholder comment.",
+        check: fake_implementation::check,
+    },
+    Rule {
         name: field_leak::RULE,
         profile: Profile::Architecture,
         category: STATE,
         summary: "Class fields and exported objects that other modules change.",
         check: field_leak::check,
+    },
+    Rule {
+        name: inert_config_field::RULE,
+        profile: Profile::Experimental,
+        category: STATE,
+        summary: "Configuration fields loaded in production that no production code ever reads.",
+        check: inert_config_field::check,
     },
     Rule {
         name: invariant_argument::RULE,
@@ -128,6 +156,13 @@ pub const RULES: &[Rule] = &[
         check: pass_through::check,
     },
     Rule {
+        name: pass_through_layer::RULE,
+        profile: Profile::Experimental,
+        category: HOLLOW,
+        summary: "Classes where most public methods just forward unchanged to a single internal dependency.",
+        check: pass_through_layer::check,
+    },
+    Rule {
         name: semantic_clone::RULE,
         profile: Profile::Slop,
         category: "Duplication",
@@ -147,6 +182,14 @@ pub const RULES: &[Rule] = &[
         category: OVERWIDE,
         summary: "Type parameters that every use sets to the same type.",
         check: speculative_generic::check,
+    },
+    Rule {
+        name: stringly_matched_error::RULE,
+        profile: Profile::Experimental,
+        category: OVERWIDE,
+        summary: "Catch branches that distinguish project errors by matching message text instead of error types or \
+                  codes.",
+        check: stringly_matched_error::check,
     },
     Rule {
         name: time_in_test::RULE,

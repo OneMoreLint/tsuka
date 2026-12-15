@@ -1,0 +1,11 @@
+A decorated class may exist for framework wiring.
+
+--- src/service.ts
+export class UserService {
++++
+function Injectable() {
+  return (_target: unknown) => {};
+}
+
+@Injectable()
+export class UserService {

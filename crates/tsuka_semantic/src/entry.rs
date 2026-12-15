@@ -21,24 +21,44 @@ const ASSET_EXTENSIONS: &[&str] = &[
 const SOURCE_EXTENSIONS: &[&str] = &[".ts", ".tsx", ".mts", ".cts"];
 const EMIT_PREFIXES: &[&str] = &["dist/", "lib/", "build/", "out/"];
 
+const SERVER_DEPS: &[&str] = &[
+    "express",
+    "fastify",
+    "koa",
+    "hono",
+    "@nestjs/core",
+    "next",
+    "nuxt",
+    "@sveltejs/kit",
+    "socket.io",
+    "@trpc/server",
+    "graphql",
+    "apollo-server",
+    "@apollo/server",
+    "elysia",
+];
+
+pub(crate) struct PackageSurface {
+    pub(crate) public: BTreeSet<SymbolKey>,
+    pub(crate) cli_only_packages: BTreeSet<String>,
+}
+
 /// The declarations that code outside the package (or outside a workspace package in a monorepo) can reach through
-/// entry points in `package.json`. A package without `package.json` or without entry fields is an application, and
-/// none of its code is public. A pattern export, or an export group that matches no source file, makes every module
-/// export of that package public, since its public surface is then unknown. The exception is a missing file in a
-/// private package: nobody installs the package, so such an entry is a leftover.
+/// entry points in `package.json`, plus packages that declare `"bin"` without any server/HTTP/realtime dependency.
 pub(crate) fn public_declarations(
     root: &str,
     program: &'static Program,
     ctx: &Context,
     files: &[P<SourceFile>],
-) -> Result<BTreeSet<SymbolKey>, Error> {
+) -> Result<PackageSurface, Error> {
     let packages = group_by_package(root, files);
     if packages.is_empty() {
-        return Ok(BTreeSet::new());
+        return Ok(PackageSurface { public: BTreeSet::new(), cli_only_packages: BTreeSet::new() });
     }
 
     let by_output = files_by_output_path(program, files);
     let mut entries = Vec::new();
+    let mut cli_only_packages = BTreeSet::new();
     for (pkg_dir, pkg_files) in &packages {
         let manifest_path = tspath::combine_paths(pkg_dir, &["package.json"]);
         let text = match std::fs::read_to_string(&manifest_path) {
@@ -48,6 +68,14 @@ pub(crate) fn public_declarations(
         };
         let manifest =
             serde_json::from_str::<Value>(&text).map_err(|source| Error::Manifest { path: manifest_path, source })?;
+        if is_cli_only_manifest(&manifest) {
+            let rel = if pkg_dir == root {
+                String::new()
+            } else {
+                pkg_dir.strip_prefix(root).and_then(|rest| rest.strip_prefix('/')).unwrap_or(pkg_dir).to_owned()
+            };
+            cli_only_packages.insert(rel);
+        }
         let private = manifest.get("private") == Some(&Value::Bool(true));
         if pkg_dir != root && private {
             continue;
@@ -65,7 +93,20 @@ pub(crate) fn public_declarations(
             collect_exports(root, &mut checker, module, &mut visited, &mut public);
         }
     }
-    Ok(public)
+    Ok(PackageSurface { public, cli_only_packages })
+}
+
+fn is_cli_only_manifest(manifest: &Value) -> bool {
+    if manifest.get("bin").is_none() {
+        return false;
+    }
+    let has_server_dep = ["dependencies", "peerDependencies", "optionalDependencies"].iter().any(|section| {
+        manifest
+            .get(*section)
+            .and_then(Value::as_object)
+            .is_some_and(|deps| deps.keys().any(|dep| SERVER_DEPS.contains(&dep.as_str())))
+    });
+    !has_server_dep
 }
 
 /// Groups each source file under the nearest ancestor directory (up to `root`) that contains a `package.json`.

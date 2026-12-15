@@ -1,0 +1,14 @@
+error[inert-config-field]: config field `AppConfig.retryBudget` is loaded in production but never read
+  --> src/config.ts:5:3
+   = evidence: `AppConfig` is loaded in production at src/load.ts:4:15
+   = evidence: no production or test code reads `AppConfig.retryBudget`, and `AppConfig` is not read whole or exported from an entry point
+   = fix: read `AppConfig.retryBudget` where the setting should take effect, or remove `retryBudget` from `AppConfig` and its config docs
+   = legit if: `retryBudget` is accepted only for backwards compatibility with older config files, or read by another process after serialization
+
+error[inert-config-field]: config field `EnvConfigSchema.idleTimeoutMs` is loaded in production but never read
+  --> src/config.ts:10:3
+   = evidence: `EnvConfigSchema` is loaded in production at src/load.ts:5:15
+   = evidence: no production or test code reads `EnvConfigSchema.idleTimeoutMs`, and `EnvConfigSchema` is not read whole or exported from an entry point
+   = fix: read `EnvConfigSchema.idleTimeoutMs` where the setting should take effect, or remove `idleTimeoutMs` from `EnvConfigSchema` and its config docs
+   = legit if: `idleTimeoutMs` is accepted only for backwards compatibility with older config files, or read by another process after serialization
+

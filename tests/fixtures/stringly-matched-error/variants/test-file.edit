@@ -1,0 +1,30 @@
+Matching error text in a test file is never flagged.
+
+--- src/handler.ts
+export function handleSync(token: string): string {
+  try {
+    return openSession(token);
+  } catch (err) {
+    if (err instanceof Error && err.message.includes("rate limited")) {
+      return "retry";
+    }
+    throw err;
+  }
+}
++++
+export function handleSync(token: string): string {
+  return openSession(token).trim();
+}
+
+--- test/handler.test.ts
++++
+import { openSession } from "../src/session.js";
+
+export function testSession(token: string): boolean {
+  try {
+    openSession(token);
+    return false;
+  } catch (err) {
+    return err instanceof Error && err.message.includes("rate limited");
+  }
+}

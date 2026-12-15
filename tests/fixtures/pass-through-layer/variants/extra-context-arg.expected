@@ -1,0 +1,1 @@
+- error[pass-through-layer]: `UserService` is a pass-through layer over `UserRepo`

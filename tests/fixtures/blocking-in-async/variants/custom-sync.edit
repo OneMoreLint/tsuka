@@ -1,0 +1,11 @@
+User-defined functions ending in Sync are not treated as blocking runtime APIs.
+
+--- src/server.ts
+import { execSync } from "node:child_process";
+import { loadTemplate } from "./templates.js";
++++
+import { loadTemplate } from "./templates.js";
+
+function execSync(cmd: string): string {
+  return `dry-run:${cmd}`;
+}

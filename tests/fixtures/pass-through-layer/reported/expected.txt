@@ -1,0 +1,7 @@
+error[pass-through-layer]: `UserService` is a pass-through layer over `UserRepo`
+  --> src/service.ts:3:14
+   = evidence: 3 of its 3 public methods only forward to `UserRepo`, passing their arguments unchanged
+   = evidence: forwards `get` → `UserRepo.get`, `save` → `UserRepo.save`, `remove` → `UserRepo.remove`
+   = fix: have callers use `UserRepo` directly and remove `UserService`, or give `UserService` real work such as validation, caching or error mapping
+   = legit if: `UserService` is an intentional architectural boundary callers must go through instead of `UserRepo`
+

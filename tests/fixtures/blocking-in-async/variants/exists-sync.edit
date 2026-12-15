@@ -1,0 +1,14 @@
+Cheap metadata checks like fs.existsSync are excluded from the blocking list.
+
+--- src/templates.ts
+import { readFileSync } from "node:fs";
+
+export function loadTemplate(name: string): string {
+  return readFileSync(name, "utf8");
+}
++++
+import { existsSync } from "node:fs";
+
+export function loadTemplate(name: string): string {
+  return existsSync(name) ? "present" : "missing";
+}

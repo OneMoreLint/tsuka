@@ -1,0 +1,10 @@
+Synchronous functions never called from an async function are not flagged.
+
+--- src/server.ts
+export async function handleRequest(id: string): Promise<string> {
+  return loadTemplate(id).trim();
+}
++++
+export function handleRequest(id: string): string {
+  return loadTemplate(id).trim();
+}

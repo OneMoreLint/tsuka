@@ -1,0 +1,35 @@
+Wrapping an external library class is an intentional anti-corruption layer.
+
+--- src/external.d.ts
++++
+declare module "vendor-repo" {
+  export class ExternalRepo {
+    get(id: string): string;
+    save(id: string, name: string): void;
+    remove(id: string): boolean;
+  }
+}
+
+--- src/service.ts
+import { UserRepo } from "./repo.js";
+
+export class UserService {
+  constructor(private readonly repo: UserRepo) {}
++++
+import { ExternalRepo } from "vendor-repo";
+
+export class UserService {
+  constructor(private readonly repo: ExternalRepo) {}
+
+--- src/main.ts
+import { UserRepo } from "./repo.js";
+import { UserService } from "./service.js";
+
+export function run(a: string, b: string): boolean {
+  const service = new UserService(new UserRepo());
++++
+import { ExternalRepo } from "vendor-repo";
+import { UserService } from "./service.js";
+
+export function run(a: string, b: string): boolean {
+  const service = new UserService(new ExternalRepo());

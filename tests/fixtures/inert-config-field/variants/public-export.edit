@@ -1,0 +1,8 @@
+A configuration type exported from a package entry point is part of the public API.
+
+--- package.json
++++
+{
+  "name": "cfg-pkg",
+  "exports": "./src/config.ts"
+}

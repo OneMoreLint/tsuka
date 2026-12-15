@@ -1,0 +1,12 @@
+Matching on a structured err.code property is resilient to message edits.
+
+--- src/handler.ts
+  } catch (err) {
+    if (err instanceof Error && err.message.includes("rate limited")) {
+      return "retry";
+    }
++++
+  } catch (err) {
+    if (err instanceof Error && (err as { code?: string }).code === "RATE_LIMITED") {
+      return "retry";
+    }

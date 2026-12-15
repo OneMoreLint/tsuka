@@ -1,0 +1,6 @@
+A project throw whose message does not match the checked substring does not trigger the rule.
+
+--- src/session.ts
+    throw new Error(`session rate limited for ${token}`);
++++
+    throw new Error(`session expired for ${token}`);

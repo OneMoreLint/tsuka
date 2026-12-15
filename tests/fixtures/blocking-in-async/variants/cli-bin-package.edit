@@ -1,0 +1,8 @@
+CLI-only packages with a bin field and no server dependency are skipped.
+
+--- package.json
++++
+{
+  "name": "my-cli",
+  "bin": "./src/server.js"
+}

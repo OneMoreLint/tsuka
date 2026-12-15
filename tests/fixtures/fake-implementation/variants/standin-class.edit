@@ -1,0 +1,19 @@
+A class named as a stand-in is expected to return canned values.
+
+--- src/billing.ts
+export class BillingClient {
++++
+export class MockBillingClient {
+
+--- src/main.ts
+import { BillingClient, chargeCard } from "./billing.js";
+
+export async function checkout(cardId: string, amount: number, txId: string): Promise<boolean> {
+  const charge = chargeCard(cardId, amount);
+  const client = new BillingClient();
++++
+import { MockBillingClient, chargeCard } from "./billing.js";
+
+export async function checkout(cardId: string, amount: number, txId: string): Promise<boolean> {
+  const charge = chargeCard(cardId, amount);
+  const client = new MockBillingClient();

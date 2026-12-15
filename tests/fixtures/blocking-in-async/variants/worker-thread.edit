@@ -1,0 +1,11 @@
+Files importing worker_threads run off the main event loop.
+
+--- src/server.ts
+import { execSync } from "node:child_process";
+import { loadTemplate } from "./templates.js";
++++
+import { execSync } from "node:child_process";
+import { parentPort } from "node:worker_threads";
+import { loadTemplate } from "./templates.js";
+
+export const hasWorkerPort = parentPort !== null;

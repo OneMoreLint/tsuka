@@ -1,0 +1,18 @@
+A generic call that is not a config loader (such as React.useMemo<AppConfig>) does not mark a type as loaded.
+
+--- src/load.ts
+export function start(rawJson: string, rawEnv: unknown): string {
+  const cfg = JSON.parse(rawJson) as AppConfig;
+  const env = EnvConfigSchema.parse(rawEnv);
+  return `${cfg.host}:${env.port}`;
+}
++++
+function memoize<T>(factory: () => T): T {
+  return factory();
+}
+
+export function start(rawHost: string, rawEnv: unknown): string {
+  const cfg = memoize<AppConfig>(() => ({ host: rawHost, retryBudget: 3 }));
+  const env = EnvConfigSchema.parse(rawEnv);
+  return `${cfg.host}:${env.port}`;
+}

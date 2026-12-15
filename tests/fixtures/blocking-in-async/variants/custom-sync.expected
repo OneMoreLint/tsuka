@@ -1,0 +1,1 @@
+- error[blocking-in-async]: async `runDiagnostic` calls blocking API directly: `child_process.execSync`

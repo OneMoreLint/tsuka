@@ -135,9 +135,14 @@ fn analyze_here(
     let mut files_facts = collected.into_inner().unwrap_or_else(PoisonError::into_inner);
     files_facts.sort_by(|a, b| a.path.cmp(&b.path));
     let type_errors = finish_errors(errors);
-    let public = entry::public_declarations(&loaded.root, loaded.program, &loaded.ctx, &loaded.files)?;
+    let surface = entry::public_declarations(&loaded.root, loaded.program, &loaded.ctx, &loaded.files)?;
     Ok((
-        ProgramFacts { files: files_facts, public, fake_timers_everywhere: fake_timers_everywhere(&loaded.root) },
+        ProgramFacts {
+            files: files_facts,
+            public: surface.public,
+            fake_timers_everywhere: fake_timers_everywhere(&loaded.root),
+            cli_only_packages: surface.cli_only_packages,
+        },
         type_errors,
     ))
 }

@@ -1,0 +1,6 @@
+Reading a field directly counts as a read.
+
+--- src/load.ts
+  return `${cfg.host}:${env.port}`;
++++
+  return `${cfg.host}:${env.port}:${cfg.retryBudget}`;

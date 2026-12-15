@@ -1,0 +1,10 @@
+A body that uses a parameter is not a pure constant stub.
+
+--- src/billing.ts
+export function chargeCard(cardId: string, amount: number): { ok: boolean } {
+  return { ok: true };
+}
++++
+export function chargeCard(cardId: string, amount: number): { ok: boolean } {
+  return { ok: cardId.length > 0 && amount > 0 };
+}

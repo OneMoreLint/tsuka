@@ -1,0 +1,24 @@
+A Zod schema chained with .passthrough() preserves arbitrary extra keys and is left alone.
+
+--- src/zod.d.ts
+  export interface ZodType<T> {
+    parse(input: unknown): T;
+  }
++++
+  export interface ZodType<T> {
+    parse(input: unknown): T;
+    passthrough(): ZodType<T>;
+  }
+
+--- src/config.ts
+export const EnvConfigSchema = z.object({
+  port: z.number(),
+  idleTimeoutMs: z.number(),
+});
++++
+export const EnvConfigSchema = z
+  .object({
+    port: z.number(),
+    idleTimeoutMs: z.number(),
+  })
+  .passthrough();

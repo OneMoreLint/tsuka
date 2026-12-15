@@ -1,0 +1,41 @@
+Forwarding methods that add extra context are doing real work.
+
+--- src/repo.ts
+  get(id: string): string {
+    return this.store.get(id) ?? "";
+  }
+
+  save(id: string, name: string): void {
+    this.store.set(id, name);
+  }
++++
+  get(tenant: string, id: string): string {
+    return this.store.get(`${tenant}:${id}`) ?? "";
+  }
+
+  save(tenant: string, id: string, name: string): void {
+    this.store.set(`${tenant}:${id}`, name);
+  }
+
+--- src/service.ts
+  constructor(private readonly repo: UserRepo) {}
+
+  get(id: string): string {
+    return this.repo.get(id);
+  }
+
+  save(id: string, name: string): void {
+    this.repo.save(id, name);
+  }
++++
+  private readonly tenant = "acme";
+
+  constructor(private readonly repo: UserRepo) {}
+
+  get(id: string): string {
+    return this.repo.get(this.tenant, id);
+  }
+
+  save(id: string, name: string): void {
+    this.repo.save(this.tenant, id, name);
+  }
