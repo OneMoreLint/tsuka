@@ -11,6 +11,7 @@ pub(super) enum StubOwner {
     Method { class: P<Node>, key: SymbolKey, inherited: bool },
 }
 
+// korsai-ignore[impl-away-from-type]: this module adds the extractor's methods for one topic
 impl Extractor<'_> {
     /// Records functions and class methods whose whole body is an empty or constant stub and that carry comments
     /// nearby (the rule decides whether any comment calls it a placeholder).
