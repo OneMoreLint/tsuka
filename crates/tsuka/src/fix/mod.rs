@@ -5,7 +5,7 @@ use std::fmt::{self, Write as _};
 use std::path::Path;
 use std::process::Command;
 
-use tsuka_semantic::facts::{ImplementsEntry, ImportBinding, Location, TypeError};
+use tsuka_semantic::facts::{ImplementsEntry, ImportBinding, Location, ProgramFacts, TypeError};
 
 use crate::fix::edits::{
     Lines, Sources, Span, TextEdit, apply_edits, delete_code, delete_declaration, has_no_code, map_offset,
@@ -117,20 +117,33 @@ pub fn fix(root: &Path, options: &Options, fixing: &FixOptions) -> Result<Fixed,
     }
 
     let existing = locate_errors(&mut sources, &baseline_errors).map_err(FixError::Io)?;
-    let mut fixer = Fixer { root, sem_options: &sem_options, sources: &mut sources, existing, broken: Vec::new() };
+    let mut fixer =
+        Fixer { root, sem_options: &sem_options, sources: &mut sources, existing, broken: Vec::new(), verified: None };
     let all_indices: Vec<usize> = (0..plan.changes.len()).collect();
     let kept_indices = fixer.keep(&plan.changes, &all_indices, &[]).map_err(FixError::Io)?;
     let broken_indices = fixer.broken;
+    let verified = fixer.verified;
 
     let left = if kept_indices.is_empty() {
         before
     } else {
-        let draft = build_draft(&mut sources, &plan.changes, &kept_indices).map_err(FixError::Io)?;
+        let (texts, verified_facts) = match verified.filter(|verified| verified.chosen == kept_indices) {
+            Some(verified) => (verified.texts, Some(verified.facts)),
+            None => {
+                let draft = build_draft(&mut sources, &plan.changes, &kept_indices).map_err(FixError::Io)?;
+                (draft.texts, None)
+            }
+        };
         if !fixing.dry_run {
-            sources.write_to_disk(&draft.texts).map_err(FixError::Io)?;
+            sources.write_to_disk(&texts).map_err(FixError::Io)?;
         }
-        let overlay = if fixing.dry_run { draft.texts } else { BTreeMap::new() };
-        let after_facts = tsuka_semantic::analyze_overlay(root, &sem_options, &overlay).map_err(FixError::Analysis)?;
+        let after_facts = match verified_facts {
+            Some(facts) => facts,
+            None => {
+                let overlay = if fixing.dry_run { texts } else { BTreeMap::new() };
+                tsuka_semantic::analyze_overlay(root, &sem_options, &overlay).map_err(FixError::Analysis)?
+            }
+        };
         let mut after = evaluate(&after_facts, options);
         after.hide_baselined(&fixing.baselined);
         after
@@ -309,12 +322,19 @@ fn build_draft(sources: &mut Sources, changes: &[Change], chosen: &[usize]) -> R
     Ok(Draft { texts, spans })
 }
 
+struct Verified {
+    chosen: Vec<usize>,
+    texts: BTreeMap<String, Option<String>>,
+    facts: ProgramFacts,
+}
+
 struct Fixer<'a> {
     root: &'a Path,
     sem_options: &'a tsuka_semantic::Options,
     sources: &'a mut Sources,
     existing: Vec<LocatedError>,
     broken: Vec<(usize, String)>,
+    verified: Option<Verified>,
 }
 
 impl Fixer<'_> {
@@ -326,7 +346,8 @@ impl Fixer<'_> {
         let mut combined = Vec::with_capacity(accepted.len() + candidates.len());
         combined.extend_from_slice(accepted);
         combined.extend_from_slice(candidates);
-        match self.verify(changes, &combined)? {
+        let want_facts = accepted.is_empty() && candidates.len() == changes.len();
+        match self.verify(changes, &combined, want_facts)? {
             None => Ok(candidates.to_vec()),
             Some(reason) => {
                 if let [only] = candidates {
@@ -349,17 +370,27 @@ impl Fixer<'_> {
     }
 
     /// `None` when the candidate set introduces no new TypeScript errors, or `Some(reason)` with the first error.
-    fn verify(&mut self, changes: &[Change], chosen: &[usize]) -> Result<Option<String>, String> {
+    fn verify(&mut self, changes: &[Change], chosen: &[usize], want_facts: bool) -> Result<Option<String>, String> {
         let draft = build_draft(self.sources, changes, chosen)?;
-        let errors = match tsuka_semantic::diagnose(self.root, self.sem_options, &draft.texts) {
-            Ok(errors) => errors,
-            Err(error) => return Ok(Some(error.to_string())),
+        let (facts, errors) = if want_facts {
+            match tsuka_semantic::analyze_overlay_with_diagnostics(self.root, self.sem_options, &draft.texts) {
+                Ok((facts, errors)) => (Some(facts), errors),
+                Err(error) => return Ok(Some(error.to_string())),
+            }
+        } else {
+            match tsuka_semantic::diagnose(self.root, self.sem_options, &draft.texts) {
+                Ok(errors) => (None, errors),
+                Err(error) => return Ok(Some(error.to_string())),
+            }
         };
         if let Some(fresh) = self.first_fresh_error(&errors, &draft)? {
             return Ok(Some(format!(
                 "{}:{}:{}: TS{}: {}",
                 fresh.at.file, fresh.at.line, fresh.at.column, fresh.code, fresh.message
             )));
+        }
+        if let Some(facts) = facts {
+            self.verified = Some(Verified { chosen: chosen.to_vec(), texts: draft.texts, facts });
         }
         Ok(None)
     }

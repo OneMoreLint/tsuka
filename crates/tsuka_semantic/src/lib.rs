@@ -6,7 +6,7 @@ mod overlay;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, Once, PoisonError};
 
 use tsrs_ast::{Diagnostic, SourceFile};
 use tsrs_compiler::{Program, ProgramOptions, new_compiler_host, new_program};
@@ -89,7 +89,17 @@ pub fn analyze_overlay(
 /// source files.
 pub fn analyze_with_diagnostics(root: &Path, options: &Options) -> Result<(ProgramFacts, Vec<TypeError>), Error> {
     let empty = BTreeMap::new();
-    run_on_worker(|| analyze_here(root, options, &empty, Diagnostics::Collect))
+    analyze_overlay_with_diagnostics(root, options, &empty)
+}
+
+/// Reads the project with in-memory file overrides, returning both extracted facts and TypeScript compiler errors for
+/// the project's own source files.
+pub fn analyze_overlay_with_diagnostics(
+    root: &Path,
+    options: &Options,
+    overlay: &BTreeMap<String, Option<String>>,
+) -> Result<(ProgramFacts, Vec<TypeError>), Error> {
+    run_on_worker(|| analyze_here(root, options, overlay, Diagnostics::Collect))
 }
 
 /// Checks the project with in-memory file overrides and returns TypeScript compiler errors for the project's own
@@ -120,10 +130,11 @@ fn analyze_here(
     diagnostics: Diagnostics,
 ) -> Result<(ProgramFacts, Vec<TypeError>), Error> {
     let loaded = load_own_files(root, options, overlay)?;
+    let surface = entry::public_declarations(&loaded.root, loaded.program, &loaded.ctx, &loaded.files)?;
     let collected = Mutex::new(Vec::with_capacity(loaded.files.len()));
     let errors = Mutex::new(Vec::new());
     run_checkers(&loaded, |checker, file| {
-        let facts = extract::file_facts(&loaded.root, checker, file);
+        let facts = extract::file_facts(&loaded.root, checker, file, &surface.public);
         collected.lock().unwrap_or_else(PoisonError::into_inner).push(facts);
         if diagnostics == Diagnostics::Collect {
             let file_errors = collect_file_errors(&loaded.root, loaded.program, &loaded.ctx, checker, file);
@@ -135,7 +146,6 @@ fn analyze_here(
     let mut files_facts = collected.into_inner().unwrap_or_else(PoisonError::into_inner);
     files_facts.sort_by(|a, b| a.path.cmp(&b.path));
     let type_errors = finish_errors(errors);
-    let surface = entry::public_declarations(&loaded.root, loaded.program, &loaded.ctx, &loaded.files)?;
     Ok((
         ProgramFacts {
             files: files_facts,
@@ -270,6 +280,11 @@ impl ParseConfigHost for ConfigHost {
 }
 
 fn load(root: &str, options: &Options, overlay: &BTreeMap<String, Option<String>>) -> Result<&'static Program, Error> {
+    static TSRS_INIT: Once = Once::new();
+    TSRS_INIT.call_once(|| {
+        tsrs_core::fast::set_enabled(true);
+        tsrs_compiler::enable_lazy_dts();
+    });
     let fs: Arc<dyn FS> = if overlay.is_empty() {
         Arc::new(bundled::wrap_fs(osvfs::fs()))
     } else {
@@ -279,6 +294,7 @@ fn load(root: &str, options: &Options, overlay: &BTreeMap<String, Option<String>
     let tsconfig = tspath::combine_paths(root, &["tsconfig.json"]);
     let overrides = CompilerOptions {
         checkers: options.checkers.map(|checkers| i64::try_from(checkers).unwrap_or(i64::MAX)),
+        skip_lib_check: tsrs_core::Tristate::True,
         ..CompilerOptions::default()
     };
     let (config, errors) = get_parsed_command_line_of_config_file(&tsconfig, Some(&overrides), None, &host, None);

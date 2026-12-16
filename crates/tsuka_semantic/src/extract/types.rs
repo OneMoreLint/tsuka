@@ -3,7 +3,7 @@ use tsrs_checker::Type;
 use tsrs_checker::types::{ObjectFlags, SignatureKind, TypeFlags, TypeFormatFlags};
 use tsrs_core::P;
 
-use super::{Extractor, callee_function, key_of_declaration, location, source_text};
+use super::{Extractor, callee_function, source_text};
 use crate::facts::{Instantiation, Returns, TypeName, TypeParam};
 
 // korsai-ignore[impl-away-from-type]: this module adds the extractor's methods for one topic
@@ -11,14 +11,18 @@ impl Extractor<'_> {
     /// Whether a parameter is optional or explicitly annotated with a type that admits `null` or `undefined`.
     /// Named aliases such as `ReactNode` or `JsonValue` are left out: callers cannot strip `null` from them.
     pub(super) fn nullable_param(&mut self, param: P<Node>) -> bool {
-        if param.as_parameter_declaration().question_token().is_some() {
-            return true;
-        }
-        let Some(annotation) = param.type_node().filter(|&annotation| explicit_nullish_annotation(annotation)) else {
-            return false;
-        };
-        let declared = self.checker.get_type_from_type_node_exported(annotation);
-        admits_nullish(declared)
+        let checker = &mut *self.checker;
+        self.cache.nullable_param(param, || {
+            if param.as_parameter_declaration().question_token().is_some() {
+                return true;
+            }
+            let Some(annotation) = param.type_node().filter(|&annotation| explicit_nullish_annotation(annotation))
+            else {
+                return false;
+            };
+            let declared = checker.get_type_from_type_node_exported(annotation);
+            admits_nullish(declared)
+        })
     }
 
     /// Whether an expression may give `null` or `undefined`, by its type or by a value the type hides: an element
@@ -135,7 +139,7 @@ impl Extractor<'_> {
         };
         Some(Returns {
             declared: source_text(annotation).to_string(),
-            at: location(self.root, annotation),
+            at: self.loc(annotation),
             non_nullish_type: strip_nullish_type_text(annotation),
             nullish,
         })
@@ -154,24 +158,30 @@ impl Extractor<'_> {
         if ast::is_node_descendant_of(used, generic) {
             return;
         }
-        let Some(target) = key_of_declaration(self.root, declaration) else {
+        let Some(target) = self.decl_key(declaration) else {
             return;
         };
         let explicit = !used.type_arguments().is_empty();
         let count = generic.type_parameters().len();
         let args = arguments.into_iter().take(count).map(|argument| self.type_name(argument)).collect();
-        self.facts.instantiations.push(Instantiation { target, at: location(self.root, used), explicit, args });
+        self.facts.instantiations.push(Instantiation { target, at: self.loc(used), explicit, args });
     }
 
     fn type_name(&mut self, t: P<Type>) -> Option<TypeName> {
-        if self.opaque(t, 0) {
-            return None;
+        if let Some(cached) = self.cache.get_type_name(t) {
+            return cached;
         }
-        let flags = TypeFormatFlags::UseFullyQualifiedType | TypeFormatFlags::NoTruncation;
-        Some(TypeName {
-            qualified: self.checker.type_to_string_ex_exported(t, None, flags, None),
-            shown: self.checker.type_to_string_exported(t),
-        })
+        let result = if self.opaque(t, 0) {
+            None
+        } else {
+            let flags = TypeFormatFlags::UseFullyQualifiedType | TypeFormatFlags::NoTruncation;
+            Some(TypeName {
+                qualified: self.checker.type_to_string_ex_exported(t, None, flags, None),
+                shown: self.checker.type_to_string_exported(t),
+            })
+        };
+        self.cache.insert_type_name(t, result.clone());
+        result
     }
 
     /// Whether a type says nothing definite: it involves a type parameter, `any` or `unknown`, also as a type

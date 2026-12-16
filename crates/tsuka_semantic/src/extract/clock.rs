@@ -1,7 +1,7 @@
 use tsrs_ast::{self as ast, Kind, Node, Symbol};
 use tsrs_core::P;
 
-use super::{Extractor, declared_in_libs, location, string_literal};
+use super::{Extractor, declared_in_libs, string_literal};
 use crate::facts::ClockRead;
 
 const WIDE_MARGIN_MS: f64 = 10_000.0;
@@ -29,6 +29,9 @@ impl Extractor<'_> {
         if matches!(root_name(callee), Some("it" | "test")) {
             self.facts.test_cases = true;
         }
+        if !self.has_aliased_import && !matches!(name.text(), "now" | "hrtime" | "setTimeout" | "setInterval") {
+            return;
+        }
         let Some(symbol) = self.resolve(name).filter(|&symbol| declared_in_libs(symbol)) else {
             return;
         };
@@ -38,7 +41,7 @@ impl Extractor<'_> {
             timer @ ("setTimeout" | "setInterval") if waits(call, timer, symbol) => timer,
             _ => return,
         };
-        self.facts.clock_reads.push(ClockRead { call: call_name, at: location(self.root, call) });
+        self.facts.clock_reads.push(ClockRead { call: call_name, at: self.loc(call) });
     }
 }
 

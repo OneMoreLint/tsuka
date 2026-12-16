@@ -113,10 +113,9 @@ pub(crate) fn evaluate(facts: &ProgramFacts, options: &Options) -> Outcome {
         .filter(|file| file.generated || file.support || excluded_path(&file.path))
         .map(|file| file.path.as_str())
         .collect();
-    let mut findings: Vec<Finding> = RULES
-        .iter()
-        .filter(|rule| options.rules.contains(rule.name))
-        .flat_map(|rule| (rule.check)(&index))
+    let active: Vec<&Rule> = RULES.iter().filter(|rule| options.rules.contains(rule.name)).collect();
+    let mut findings: Vec<Finding> = run_rules(&active, &index)
+        .into_iter()
         .filter(|finding| {
             !excluded.contains(finding.at.file.as_str())
                 && (!index.in_test(&finding.at) || rules::TEST_RULES.contains(&finding.rule))
@@ -126,6 +125,21 @@ pub(crate) fn evaluate(facts: &ProgramFacts, options: &Options) -> Outcome {
     let directives =
         facts.files.iter().filter(|file| !excluded.contains(file.path.as_str())).flat_map(|file| &file.directives);
     suppress::apply(findings, directives, &options.rules)
+}
+
+fn run_rules(active: &[&Rule], index: &Index<'_>) -> Vec<Finding> {
+    match active {
+        [] => Vec::new(),
+        [only] => (only.check)(index),
+        [first, rest @ ..] => std::thread::scope(|scope| {
+            let handles: Vec<_> = rest.iter().map(|rule| scope.spawn(move || (rule.check)(index))).collect();
+            let mut findings = (first.check)(index);
+            for handle in handles {
+                findings.extend(handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
+            }
+            findings
+        }),
+    }
 }
 
 /// Matches a `/`-separated path against a glob: `*` and `?` stay within one segment, `**` spans any number of them.

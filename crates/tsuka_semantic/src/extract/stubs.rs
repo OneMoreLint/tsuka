@@ -1,7 +1,7 @@
 use tsrs_ast::{self as ast, Kind, ModifierFlags, Node};
 use tsrs_core::P;
 
-use super::{Extractor, key_of_declaration, literal, location, own_params, source_file_of, source_text};
+use super::{Extractor, literal, own_params, source_file_of, source_text};
 use crate::facts::{Stub, SymbolKey};
 
 const ROUTE_EXPORTS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
@@ -29,7 +29,7 @@ impl Extractor<'_> {
         let Some(returns) = self.constant_stub_return(body) else {
             return;
         };
-        let Some(key) = key_of_declaration(self.root, declaration) else {
+        let Some(key) = self.decl_key(declaration) else {
             return;
         };
         let comment_anchor = comment_anchor(declaration);
@@ -53,7 +53,7 @@ impl Extractor<'_> {
                 && ROUTE_EXPORTS.contains(&key.name.as_str()));
         self.facts.stubs.push(Stub {
             key,
-            at: location(self.root, declaration.name().unwrap_or(declaration)),
+            at: self.loc(declaration.name().unwrap_or(declaration)),
             owner_class,
             inherited,
             returns,
