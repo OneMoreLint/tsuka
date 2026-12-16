@@ -8,7 +8,7 @@ edition = "2024"
 rust-version = "1.100"
 description = "Deterministic TypeScript linter against AI slop — whole-program semantic checks in Rust for coding agents and teams."
 license = "MIT"
-repository = "https://github.com/OneMoreLint/tsuka"
+repository = "https://github.com/PfauLabs/tsuka"
 publish = false
 
 [workspace.dependencies]

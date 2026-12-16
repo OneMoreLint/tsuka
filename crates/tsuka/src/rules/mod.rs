@@ -87,7 +87,7 @@ impl Rule {
     }
 
     pub(crate) fn docs_url(&self) -> String {
-        format!("https://github.com/OneMoreLint/tsuka/blob/main/docs/rules/{}.md", self.name)
+        format!("https://github.com/PfauLabs/tsuka/blob/main/docs/rules/{}.md", self.name)
     }
 }
 

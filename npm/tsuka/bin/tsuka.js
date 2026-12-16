@@ -35,7 +35,7 @@ function resolveBinary() {
     console.error(
       `tsuka: unsupported platform ${process.platform}/${process.arch}.\n` +
         "Install from source with Cargo instead:\n" +
-        "  cargo install --git https://github.com/OneMoreLint/tsuka tsuka"
+        "  cargo install --git https://github.com/PfauLabs/tsuka tsuka"
     );
     process.exit(2);
   }
@@ -44,7 +44,7 @@ function resolveBinary() {
     console.error(
       `tsuka: prebuilt Linux binaries currently require glibc (detected musl on ${process.arch}).\n` +
         "Install from source with Cargo instead:\n" +
-        "  cargo install --git https://github.com/OneMoreLint/tsuka tsuka"
+        "  cargo install --git https://github.com/PfauLabs/tsuka tsuka"
     );
     process.exit(2);
   }
@@ -56,7 +56,7 @@ function resolveBinary() {
       `tsuka: could not find native binary package ${entry.pkg}.\n` +
         "This usually happens if optional dependencies were skipped (e.g. --omit=optional / --no-optional).\n" +
         "Reinstall @onemorelint/tsuka with optional dependencies enabled, or install via Cargo:\n" +
-        "  cargo install --git https://github.com/OneMoreLint/tsuka tsuka"
+        "  cargo install --git https://github.com/PfauLabs/tsuka tsuka"
     );
     process.exit(2);
   }

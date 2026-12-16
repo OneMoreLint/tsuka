@@ -5,12 +5,12 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/OneMoreLint/tsuka.git",
+    "url": "git+https://github.com/PfauLabs/tsuka.git",
     "directory": "npm/tsuka"
   },
-  "homepage": "https://github.com/OneMoreLint/tsuka#readme",
+  "homepage": "https://github.com/PfauLabs/tsuka#readme",
   "bugs": {
-    "url": "https://github.com/OneMoreLint/tsuka/issues"
+    "url": "https://github.com/PfauLabs/tsuka/issues"
   },
   "keywords": [
     "typescript",
