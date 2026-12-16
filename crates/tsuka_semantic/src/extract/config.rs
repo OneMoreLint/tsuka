@@ -139,9 +139,6 @@ impl Extractor<'_> {
     /// Records production calls that load or parse a configuration type (`ConfigSchema.parse(...)`,
     /// `loadConfig<AppConfig>()`, `toml.parse(...)`, `envalid.cleanEnv(...)`, etc.).
     pub(super) fn config_load_call(&mut self, call: P<Node>) {
-        if !self.is_production() {
-            return;
-        }
         let Some(callee) = call.expression().map(ast::skip_parentheses) else {
             return;
         };
@@ -176,9 +173,6 @@ impl Extractor<'_> {
 
     /// Records `JSON.parse(...) as AppConfig` / `yaml.parse(...) as AppConfig` assertions in production code.
     pub(super) fn config_load_assertion(&mut self, node: P<Node>) {
-        if !self.is_production() {
-            return;
-        }
         let Some(expr) = node.expression().map(ast::skip_parentheses) else {
             return;
         };

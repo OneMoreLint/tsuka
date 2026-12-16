@@ -4,7 +4,7 @@ use tsrs_checker::types::{ObjectFlags, SignatureKind, TypeFlags, TypeFormatFlags
 use tsrs_core::P;
 
 use super::{Extractor, callee_function, source_text};
-use crate::facts::{Instantiation, Returns, TypeName, TypeParam};
+use crate::facts::{Instantiation, Returns, SymbolKey, TypeName, TypeParam};
 
 // korsai-ignore[impl-away-from-type]: this module adds the extractor's methods for one topic
 impl Extractor<'_> {
@@ -12,7 +12,7 @@ impl Extractor<'_> {
     /// Named aliases such as `ReactNode` or `JsonValue` are left out: callers cannot strip `null` from them.
     pub(super) fn nullable_param(&mut self, param: P<Node>) -> bool {
         let checker = &mut *self.checker;
-        self.cache.nullable_param(param, || {
+        *self.cache.nullable_param.entry(param).or_insert_with(|| {
             if param.as_parameter_declaration().question_token().is_some() {
                 return true;
             }
@@ -145,22 +145,27 @@ impl Extractor<'_> {
         })
     }
 
-    /// Records the type arguments of a call, a `new` or a type reference to a project generic, unless the use is
-    /// inside the generic itself, where it passes its own type parameters on. `declaration` is the named declaration
-    /// (e.g. a `VariableDeclaration` for `const id = <T>(x: T) => x`), while `generic` holds the `type_parameters`.
-    pub(super) fn instantiation(
+    /// Returns the declaration's key when `used` is an external instantiation of a non-public project generic.
+    pub(super) fn instantiation_target(
         &mut self,
         used: P<Node>,
         declaration: P<Node>,
         generic: P<Node>,
+    ) -> Option<SymbolKey> {
+        if ast::is_node_descendant_of(used, generic) {
+            return None;
+        }
+        self.decl_key(declaration).filter(|key| !self.public.contains(key))
+    }
+
+    /// Records the type arguments of a call, a `new` or a type reference to a non-public project generic.
+    pub(super) fn instantiation(
+        &mut self,
+        used: P<Node>,
+        target: SymbolKey,
+        generic: P<Node>,
         arguments: Vec<P<Type>>,
     ) {
-        if ast::is_node_descendant_of(used, generic) {
-            return;
-        }
-        let Some(target) = self.decl_key(declaration) else {
-            return;
-        };
         let explicit = !used.type_arguments().is_empty();
         let count = generic.type_parameters().len();
         let args = arguments.into_iter().take(count).map(|argument| self.type_name(argument)).collect();
@@ -168,8 +173,8 @@ impl Extractor<'_> {
     }
 
     fn type_name(&mut self, t: P<Type>) -> Option<TypeName> {
-        if let Some(cached) = self.cache.get_type_name(t) {
-            return cached;
+        if let Some(cached) = self.cache.type_names.get(&t) {
+            return cached.clone();
         }
         let result = if self.opaque(t, 0) {
             None
@@ -180,7 +185,7 @@ impl Extractor<'_> {
                 shown: self.checker.type_to_string_exported(t),
             })
         };
-        self.cache.insert_type_name(t, result.clone());
+        self.cache.type_names.insert(t, result.clone());
         result
     }
 

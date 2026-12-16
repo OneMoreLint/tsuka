@@ -10,9 +10,6 @@ const WIDE_MARGIN_MS: f64 = 10_000.0;
 impl Extractor<'_> {
     /// In a test file: a call that reads the clock or waits, a call of `useFakeTimers`, or a test case.
     pub(super) fn test_call(&mut self, call: P<Node>) {
-        if !self.facts.test {
-            return;
-        }
         let Some(callee) = call.expression().map(ast::skip_parentheses) else {
             return;
         };
