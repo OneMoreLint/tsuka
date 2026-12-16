@@ -6,6 +6,8 @@ All notable changes to `tsuka` are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-16
+
 ### Added
 
 - Nix flake (`flake.nix` via `flake-parts` and `oxalica/rust-overlay`) exposing `packages.default`, `apps.default`, `devShells.default`, `overlays.default`, and offline `checks.smoke`, backed by the `pfaulabs.cachix.org` binary cache (`nix run github:PfauLabs/tsuka -- check .`).
@@ -97,7 +99,8 @@ All notable changes to `tsuka` are documented here. The format follows
 - Closed-world public-API awareness reading `package.json` entry points (`exports`, `main`, `module`, `types`, `typings`) across single packages and monorepo workspaces.
 - Prebuilt native binaries via `@onemorelint/tsuka` on npm (`npx @onemorelint/tsuka check`) and GitHub Releases for macOS (arm64, x64), Linux (x64, arm64 glibc), and Windows (x64).
 
-[unreleased]: https://github.com/OneMoreLint/tsuka/compare/v0.3.0...HEAD
+[unreleased]: https://github.com/OneMoreLint/tsuka/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/OneMoreLint/tsuka/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/OneMoreLint/tsuka/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/OneMoreLint/tsuka/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/OneMoreLint/tsuka/compare/v0.1.1...v0.1.2
