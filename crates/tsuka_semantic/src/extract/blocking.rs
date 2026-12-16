@@ -1,7 +1,7 @@
 use tsrs_ast::{self as ast, Kind, Node, Symbol};
 use tsrs_core::P;
 
-use super::{Extractor, declared_in_libs, location};
+use super::{Extractor, declared_in_libs};
 use crate::facts::BlockingCall;
 
 const NODE_BLOCKING: &[(&str, &str, &str, &str)] = &[
@@ -46,6 +46,12 @@ impl Extractor<'_> {
         let Some(target) = target.filter(|name| name.kind() == Kind::Identifier) else {
             return;
         };
+        if !self.has_aliased_import {
+            let text = target.text();
+            if text != "wait" && !NODE_BLOCKING.iter().any(|&(fn_name, ..)| fn_name == text) {
+                return;
+            }
+        }
         let Some(symbol) = self.resolve(target).filter(|&symbol| declared_in_libs(symbol)) else {
             return;
         };
@@ -58,7 +64,7 @@ impl Extractor<'_> {
             in_async: self.in_async,
             call: call_name,
             async_alt,
-            at: location(self.root, call),
+            at: self.loc(call),
         });
     }
 }

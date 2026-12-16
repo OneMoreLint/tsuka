@@ -10,6 +10,10 @@ All notable changes to `tsuka` are documented here. The format follows
 
 - Nix flake (`flake.nix` via `flake-parts` and `oxalica/rust-overlay`) exposing `packages.default`, `apps.default`, `devShells.default`, `overlays.default`, and offline `checks.smoke`, backed by the `pfaulabs.cachix.org` binary cache (`nix run github:PfauLabs/tsuka -- check .`).
 
+### Changed
+
+- Faster `tsuka check` and `tsuka fix` runs with identical output: enables `tsrs` fast mode, lazy `.d.ts` parsing, and `skipLibCheck`, prunes redundant semantic extraction work on non-production files and public API surfaces, evaluates active rules in parallel, and reuses the verification analysis pass in `tsuka fix` instead of re-analyzing the project a third time.
+
 ## [0.3.0] - 2026-12-15
 
 ### Added

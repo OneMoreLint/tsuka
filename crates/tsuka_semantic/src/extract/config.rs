@@ -2,7 +2,7 @@ use tsrs_ast::{self as ast, Kind, Node, NodeFlags};
 use tsrs_checker::types::TypeFlags;
 use tsrs_core::P;
 
-use super::{Extractor, declared_in_libs, is_top_level_var, key_of_declaration, location, source_text};
+use super::{Extractor, declared_in_libs, is_top_level_var, source_text};
 use crate::facts::{ConfigField, ConfigLoad, ConfigType, SymbolKey};
 
 const CONFIG_SUFFIXES: &[&str] = &[
@@ -36,7 +36,7 @@ impl Extractor<'_> {
         {
             return;
         }
-        let Some(key) = key_of_declaration(self.root, interface) else {
+        let Some(key) = self.decl_key(interface) else {
             return;
         };
         let fields = self.property_signature_fields(interface.members());
@@ -54,7 +54,7 @@ impl Extractor<'_> {
         if body.kind() != Kind::TypeLiteral {
             return;
         }
-        let Some(key) = key_of_declaration(self.root, alias) else {
+        let Some(key) = self.decl_key(alias) else {
             return;
         };
         let fields = self.property_signature_fields(body.members());
@@ -65,7 +65,7 @@ impl Extractor<'_> {
         if class.flags().contains(NodeFlags::Ambient) || ast::has_decorators(class) {
             return;
         }
-        let Some(key) = key_of_declaration(self.root, class) else {
+        let Some(key) = self.decl_key(class) else {
             return;
         };
         let mut fields = Vec::new();
@@ -106,7 +106,7 @@ impl Extractor<'_> {
         let Some(shape) = self.zod_object_shape(init) else {
             return;
         };
-        let Some(key) = key_of_declaration(self.root, declaration) else {
+        let Some(key) = self.decl_key(declaration) else {
             return;
         };
         let mut fields = Vec::new();
@@ -117,18 +117,18 @@ impl Extractor<'_> {
             let Some(name) = prop.name().filter(|n| n.kind() != Kind::ComputedPropertyName) else {
                 continue;
             };
-            let Some(field_key) = key_of_declaration(self.root, prop) else {
+            let Some(field_key) = self.decl_key(prop) else {
                 continue;
             };
             let nested = prop
                 .initializer()
                 .and_then(|expr| self.resolve_chained_ident_decl(expr))
-                .and_then(|decl| key_of_declaration(self.root, decl))
+                .and_then(|decl| self.decl_key(decl))
                 .into_iter()
                 .collect();
             fields.push(ConfigField {
                 key: field_key,
-                at: location(self.root, name),
+                at: self.loc(name),
                 deprecated: ast::is_deprecated_declaration(prop),
                 nested,
             });
@@ -156,10 +156,10 @@ impl Extractor<'_> {
             if let Some(type_node) = schema_decl.type_node() {
                 // `const Schema: z.ZodType<MyConfig> = ...`: load targets `MyConfig`.
                 for target in self.type_node_targets(type_node) {
-                    self.facts.config_loads.push(ConfigLoad { target, at: location(self.root, call), strong_source });
+                    self.facts.config_loads.push(ConfigLoad { target, at: self.loc(call), strong_source });
                 }
-            } else if let Some(target) = key_of_declaration(self.root, schema_decl) {
-                self.facts.config_loads.push(ConfigLoad { target, at: location(self.root, call), strong_source });
+            } else if let Some(target) = self.decl_key(schema_decl) {
+                self.facts.config_loads.push(ConfigLoad { target, at: self.loc(call), strong_source });
             }
             return;
         }
@@ -168,7 +168,7 @@ impl Extractor<'_> {
             let strong_source = is_strong_loader_callee(callee);
             for &arg in call.type_arguments() {
                 for target in self.type_node_targets(arg) {
-                    self.facts.config_loads.push(ConfigLoad { target, at: location(self.root, call), strong_source });
+                    self.facts.config_loads.push(ConfigLoad { target, at: self.loc(call), strong_source });
                 }
             }
         }
@@ -195,30 +195,100 @@ impl Extractor<'_> {
         let strong_source = is_strong_loader_callee(callee);
         if let Some(type_node) = node.type_node() {
             for target in self.type_node_targets(type_node) {
-                self.facts.config_loads.push(ConfigLoad { target, at: location(self.root, node), strong_source });
+                self.facts.config_loads.push(ConfigLoad { target, at: self.loc(node), strong_source });
             }
         }
     }
 
     fn config_field(&mut self, member: P<Node>) -> Option<ConfigField> {
         let name = member.name().filter(|n| n.kind() != Kind::ComputedPropertyName)?;
-        let key = key_of_declaration(self.root, member)?;
+        let key = self.decl_key(member)?;
         let nested = member.type_node().map(|t| self.type_node_targets(t)).unwrap_or_default();
-        Some(ConfigField {
-            key,
-            at: location(self.root, name),
-            deprecated: ast::is_deprecated_declaration(member),
-            nested,
-        })
+        Some(ConfigField { key, at: self.loc(name), deprecated: ast::is_deprecated_declaration(member), nested })
     }
 
     fn type_node_targets(&mut self, type_node: P<Node>) -> Vec<SymbolKey> {
-        let t = self.checker.get_type_from_type_node_exported(type_node);
         let mut out = Vec::new();
-        self.collect_type_targets(t, 0, &mut out);
+        self.collect_type_node_targets(type_node, 0, &mut out);
         out.sort();
         out.dedup();
         out
+    }
+
+    fn collect_type_node_targets(&mut self, node: P<Node>, depth: u32, out: &mut Vec<SymbolKey>) {
+        if depth > 4 {
+            return;
+        }
+        let node = ast::skip_type_parentheses(node);
+        match node.kind() {
+            Kind::StringKeyword
+            | Kind::NumberKeyword
+            | Kind::BooleanKeyword
+            | Kind::BigIntKeyword
+            | Kind::SymbolKeyword
+            | Kind::VoidKeyword
+            | Kind::UndefinedKeyword
+            | Kind::NullKeyword
+            | Kind::NeverKeyword
+            | Kind::AnyKeyword
+            | Kind::UnknownKeyword
+            | Kind::ObjectKeyword
+            | Kind::IntrinsicKeyword
+            | Kind::ThisType
+            | Kind::LiteralType
+            | Kind::TemplateLiteralType
+            | Kind::FunctionType
+            | Kind::ConstructorType => {}
+            Kind::TypeLiteral if node.members().is_empty() => {}
+            Kind::ArrayType => {
+                self.collect_type_node_targets(node.as_array_type_node().element_type(), depth + 1, out);
+            }
+            Kind::UnionType => {
+                for &member in node.as_union_type_node().types().nodes() {
+                    self.collect_type_node_targets(member, depth + 1, out);
+                }
+            }
+            Kind::IntersectionType => {
+                for &member in node.as_intersection_type_node().types().nodes() {
+                    self.collect_type_node_targets(member, depth + 1, out);
+                }
+            }
+            Kind::TupleType => {
+                for &element in node.as_tuple_type_node().elements().nodes() {
+                    self.collect_type_node_targets(element, depth + 1, out);
+                }
+            }
+            Kind::NamedTupleMember => {
+                self.collect_type_node_targets(node.as_named_tuple_member().type_(), depth + 1, out);
+            }
+            Kind::OptionalType => {
+                self.collect_type_node_targets(node.as_optional_type_node().type_(), depth + 1, out);
+            }
+            Kind::RestType => {
+                self.collect_type_node_targets(node.as_rest_type_node().type_(), depth + 1, out);
+            }
+            Kind::TypeReference => {
+                let tr = node.as_type_reference_node();
+                if let Some(sym) = self.resolve(tr.type_name)
+                    && let Some(&decl) = sym.declarations().first()
+                    && let Some(key) = self.decl_key(decl)
+                {
+                    out.push(key);
+                    if decl.kind() == Kind::TypeAliasDeclaration
+                        && let Some(rhs) = decl.as_type_alias_declaration().type_.get()
+                    {
+                        self.collect_type_node_targets(rhs, depth + 1, out);
+                    }
+                }
+                for &arg in node.type_arguments() {
+                    self.collect_type_node_targets(arg, depth + 1, out);
+                }
+            }
+            _ => {
+                let t = self.checker.get_type_from_type_node_exported(node);
+                self.collect_type_targets(t, depth, out);
+            }
+        }
     }
 
     fn collect_type_targets(&mut self, t: P<tsrs_checker::Type>, depth: u32, out: &mut Vec<SymbolKey>) {
@@ -233,13 +303,13 @@ impl Extractor<'_> {
         }
         if let Some(alias) = t.alias().and_then(|alias| alias.symbol())
             && let Some(&decl) = alias.declarations().first()
-            && let Some(key) = key_of_declaration(self.root, decl)
+            && let Some(key) = self.decl_key(decl)
         {
             out.push(key);
         }
         if let Some(sym) = t.symbol()
             && let Some(&decl) = sym.declarations().first()
-            && let Some(key) = key_of_declaration(self.root, decl)
+            && let Some(key) = self.decl_key(decl)
         {
             out.push(key);
         }

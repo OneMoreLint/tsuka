@@ -3,11 +3,15 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use tsrs_ast::{self as ast, Kind, ModifierFlags, Node, Symbol, SymbolFlags};
 use tsrs_core::P;
 
-use super::{Extractor, key_of_declaration, location, source_text};
+use super::{Extractor, source_text};
 use crate::facts::BodyShape;
 
 /// Symbols that a function body declares and that renaming leaves the same.
 const LOCALS: SymbolFlags = SymbolFlags::Variable.union(SymbolFlags::Function).union(SymbolFlags::Class);
+
+/// Must match `semantic-clone`'s thresholds so smaller bodies skip symbol resolution and hashing.
+const MIN_BODY_SIZE: u32 = 40;
+const MIN_METHOD_BODY_SIZE: u32 = 45;
 
 // korsai-ignore[impl-away-from-type]: this module adds the extractor's methods for one topic
 impl Extractor<'_> {
@@ -15,7 +19,37 @@ impl Extractor<'_> {
     /// function and a function declaration with the same logic match. Type guards (`x is Foo`) also hash their
     /// predicate target type so two branded guards with identical runtime checks never collide.
     pub(super) fn body_shape(&mut self, declaration: P<Node>, function: P<Node>) {
-        let (Some(body), Some(key)) = (function.body(), key_of_declaration(self.root, declaration)) else {
+        if !self.is_production() {
+            return;
+        }
+        let Some(body) = function.body() else {
+            return;
+        };
+        let is_method = declaration.kind() == Kind::MethodDeclaration;
+        let min_size = if is_method { MIN_METHOD_BODY_SIZE } else { MIN_BODY_SIZE };
+        let predicate_target = function
+            .type_node()
+            .filter(|node| node.kind() == Kind::TypePredicate)
+            .and_then(|node| node.as_type_predicate_node().type_());
+        let mut count = 0u32;
+        for &param in function.parameters() {
+            count_nodes_capped(param, min_size, &mut count);
+            if count >= min_size {
+                break;
+            }
+        }
+        if count < min_size
+            && let Some(target) = predicate_target
+        {
+            count_nodes_capped(target, min_size, &mut count);
+        }
+        if count < min_size {
+            count_nodes_capped(body, min_size, &mut count);
+        }
+        if count < min_size {
+            return;
+        }
+        let Some(key) = self.decl_key(declaration) else {
             return;
         };
         let mut shape = Shape { function, hasher: DefaultHasher::new(), size: 0, locals: Vec::new() };
@@ -26,7 +60,7 @@ impl Extractor<'_> {
             && return_type.kind() == Kind::TypePredicate
         {
             Kind::TypePredicate.hash(&mut shape.hasher);
-            if let Some(target) = return_type.as_type_predicate_node().type_() {
+            if let Some(target) = predicate_target {
                 self.hash(&mut shape, target);
             }
         }
@@ -37,7 +71,6 @@ impl Extractor<'_> {
             Kind::ReturnStatement.hash(&mut shape.hasher);
             self.hash(&mut shape, body);
         }
-        let is_method = declaration.kind() == Kind::MethodDeclaration;
         let exported = !is_method
             && (ast::has_syntactic_modifier(declaration, ModifierFlags::Export)
                 || declaration.parent().and_then(|list| list.parent()).is_some_and(|stmt| {
@@ -45,7 +78,7 @@ impl Extractor<'_> {
                 }));
         self.facts.bodies.push(BodyShape {
             key,
-            at: location(self.root, declaration.name().unwrap_or(declaration)),
+            at: self.loc(declaration.name().unwrap_or(declaration)),
             hash: shape.hasher.finish(),
             size: shape.size,
             is_method,
@@ -96,13 +129,27 @@ impl Extractor<'_> {
                 index.hash(&mut shape.hasher);
                 return;
             }
-            if !declared_inside && let Some(key) = key_of_declaration(self.root, declaration) {
+            if !declared_inside && let Some(key) = self.decl_key(declaration) {
                 key.hash(&mut shape.hasher);
                 return;
             }
         }
         name.text().hash(&mut shape.hasher);
     }
+}
+
+fn count_nodes_capped(node: P<Node>, limit: u32, count: &mut u32) {
+    if *count >= limit {
+        return;
+    }
+    *count += 1;
+    if *count >= limit {
+        return;
+    }
+    node.for_each_child(&mut |child| {
+        count_nodes_capped(child, limit, count);
+        *count >= limit
+    });
 }
 
 struct Shape {

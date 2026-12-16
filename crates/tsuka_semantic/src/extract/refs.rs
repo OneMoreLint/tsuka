@@ -3,10 +3,7 @@ use tsrs_checker::Type;
 use tsrs_checker::types::{ContextFlags, ObjectFlags, TypeFlags};
 use tsrs_core::P;
 
-use super::{
-    Extractor, in_declaration_file, key_of_declaration, location, resolve_alias, source_file_of, span_location,
-    string_literal,
-};
+use super::{Extractor, in_declaration_file, resolve_alias, string_literal};
 use crate::facts::{Import, ImportBinding, Location, NullCleanup, NullCleanupKind, Ref, RefKind, SymbolKey};
 
 /// Methods of the lib collections that change the collection they are called on.
@@ -26,6 +23,17 @@ const MUTATORS: &[&str] = &[
     "clear",
 ];
 pub(super) const COLLECTIONS: &[&str] = &["Array", "Map", "Set", "WeakMap", "WeakSet"];
+
+const PRIMITIVE_HANDED_OUT: TypeFlags = TypeFlags::StringLike
+    .union(TypeFlags::NumberLike)
+    .union(TypeFlags::BooleanLike)
+    .union(TypeFlags::BigIntLike)
+    .union(TypeFlags::ESSymbolLike)
+    .union(TypeFlags::Void)
+    .union(TypeFlags::Undefined)
+    .union(TypeFlags::Null)
+    .union(TypeFlags::Never)
+    .union(TypeFlags::AnyOrUnknown);
 
 #[derive(Default)]
 struct RefMeta {
@@ -69,7 +77,7 @@ impl Extractor<'_> {
         let symbol = raw_symbol.map(|symbol| resolve_alias(self.checker, symbol));
         let member_read = member && kinds.iter().any(|kind| matches!(kind, RefKind::Read | RefKind::Call));
         if member_read && symbol.is_none_or(structural) {
-            self.facts.structural_reads.push(identifier.text().to_string());
+            self.push_structural_read(identifier.text());
         }
         let Some(symbol) = symbol else {
             return;
@@ -141,7 +149,7 @@ impl Extractor<'_> {
         if keys.is_empty() {
             return;
         }
-        let at = location(self.root, node);
+        let at = self.loc(node);
         for to in keys {
             for &kind in kinds {
                 self.facts.refs.push(Ref {
@@ -188,6 +196,11 @@ impl Extractor<'_> {
         let Some(generic) = self.generic_declaration(declaration) else {
             return;
         };
+        if ast::is_node_descendant_of(reference, generic)
+            || self.decl_key(declaration).is_none_or(|k| self.public.contains(&k))
+        {
+            return;
+        }
         let instance = self.checker.get_type_from_type_node_exported(reference);
         let arguments = self.checker.get_type_arguments_exported(instance).to_vec();
         self.instantiation(reference, declaration, generic, arguments);
@@ -220,7 +233,7 @@ impl Extractor<'_> {
         self.facts.null_cleanups.push(NullCleanup {
             param,
             kind: NullCleanupKind::DeleteNullGuard,
-            at: location(self.root, node),
+            at: self.loc(node),
         });
     }
 
@@ -234,13 +247,12 @@ impl Extractor<'_> {
         let Some(param) = self.param_key(inner) else {
             return;
         };
-        let file = source_file_of(node);
         let start = operand.end().expect_source("parsed nodes have source positions");
         let end = node.end().expect_source("parsed nodes have source positions").max(start);
         self.facts.null_cleanups.push(NullCleanup {
             param,
             kind: NullCleanupKind::DeleteSpan,
-            at: span_location(self.root, file, start, end),
+            at: self.span_loc(start, end),
         });
     }
 
@@ -266,8 +278,11 @@ impl Extractor<'_> {
             self.facts.is_worker_thread = true;
         }
         let sole_in_statement = clause_data.name.is_none() && elements.len() == 1;
-        let statement = location(self.root, node);
+        let statement = self.loc(node);
         for &specifier in elements {
+            if specifier.as_import_specifier().property_name().is_some() {
+                self.has_aliased_import = true;
+            }
             let Some(name) = specifier.name() else {
                 continue;
             };
@@ -277,13 +292,13 @@ impl Extractor<'_> {
             let Some(&declaration) = symbol.declarations().first() else {
                 continue;
             };
-            let Some(target) = key_of_declaration(self.root, declaration) else {
+            let Some(target) = self.decl_key(declaration) else {
                 continue;
             };
             self.facts.import_bindings.push(ImportBinding {
                 target,
                 statement: statement.clone(),
-                specifier: location(self.root, specifier),
+                specifier: self.loc(specifier),
                 sole_in_statement,
             });
         }
@@ -296,7 +311,7 @@ impl Extractor<'_> {
                     self.facts.null_cleanups.push(NullCleanup {
                         param,
                         kind: NullCleanupKind::OptionalDot,
-                        at: location(self.root, qdot),
+                        at: self.loc(qdot),
                     });
                 }
             }
@@ -305,20 +320,19 @@ impl Extractor<'_> {
                     self.facts.null_cleanups.push(NullCleanup {
                         param,
                         kind: NullCleanupKind::DeleteSpan,
-                        at: location(self.root, qdot),
+                        at: self.loc(qdot),
                     });
                 }
             }
             Kind::BinaryExpression => {
                 let data = node.as_binary_expression();
                 if data.operator_token.kind() == Kind::QuestionQuestionToken {
-                    let file = source_file_of(node);
                     let start = data.left.end().expect_source("parsed nodes have source positions");
                     let end = node.end().expect_source("parsed nodes have source positions").max(start);
                     self.facts.null_cleanups.push(NullCleanup {
                         param,
                         kind: NullCleanupKind::DeleteSpan,
-                        at: span_location(self.root, file, start, end),
+                        at: self.span_loc(start, end),
                     });
                 }
             }
@@ -331,7 +345,7 @@ impl Extractor<'_> {
             .checker
             .get_symbol_at_location_exported(identifier)
             .and_then(|symbol| symbol.declarations().first())?;
-        (declaration.kind() == Kind::Parameter).then(|| key_of_declaration(self.root, declaration))?
+        (declaration.kind() == Kind::Parameter).then(|| self.decl_key(declaration))?
     }
 
     /// If `expr` is strictly a nullish test of one parameter (`x == null`, `x === undefined`, `typeof x === "undefined"`,
@@ -398,7 +412,7 @@ impl Extractor<'_> {
             _ => return None,
         }
         let stmt = write_expr.parent().filter(|parent| parent.kind() == Kind::ExpressionStatement)?;
-        stmt.parent().is_some_and(is_statement_list).then(|| location(self.root, stmt))
+        stmt.parent().is_some_and(is_statement_list).then(|| self.loc(stmt))
     }
 
     /// Whether evaluating `node` has no observable side effects (literals, names, simple non-getter property reads,
@@ -491,19 +505,16 @@ impl Extractor<'_> {
 
     /// The keys of a symbol's declarations. A property of a union type stands for the property of every member,
     /// so it has a key for each declaration.
-    fn keys(&self, symbol: P<Symbol>) -> Vec<SymbolKey> {
-        let mut keys: Vec<_> = symbol
-            .declarations()
-            .iter()
-            .filter_map(|&declaration| key_of_declaration(self.root, declaration))
-            .collect();
+    fn keys(&mut self, symbol: P<Symbol>) -> Vec<SymbolKey> {
+        let mut keys: Vec<_> =
+            symbol.declarations().iter().filter_map(|&declaration| self.decl_key(declaration)).collect();
         keys.sort();
         keys.dedup();
         keys
     }
 
-    fn class_around(&self, node: P<Node>) -> Option<SymbolKey> {
-        ast::get_containing_class(node).and_then(|class| key_of_declaration(self.root, class))
+    fn class_around(&mut self, node: P<Node>) -> Option<SymbolKey> {
+        ast::get_containing_class(node).and_then(|class| self.decl_key(class))
     }
 
     /// The declared symbol of a property access receiver (`obj` in `obj.prop` or `ns.obj` in `ns.obj.prop`).
@@ -514,7 +525,8 @@ impl Extractor<'_> {
             Kind::PropertyAccessExpression => object.name()?,
             _ => return None,
         };
-        self.resolve(target)?.declarations().first().and_then(|&declaration| key_of_declaration(self.root, declaration))
+        let &declaration = self.resolve(target)?.declarations().first()?;
+        self.decl_key(declaration)
     }
 
     /// Whether `object`'s non-nullable type is a mapped type (or a union of mapped types). Properties of mapped
@@ -682,7 +694,7 @@ impl Extractor<'_> {
             && matches!(name.kind(), Kind::Identifier | Kind::StringLiteral)
         {
             let text = name.text();
-            self.facts.structural_reads.push(text.to_string());
+            self.push_structural_read(text);
             let container = self.checker.get_type_at_location(pattern);
             let container = self.checker.get_non_nullable_type(container);
             if let Some(prop) = self.checker.get_property_of_type_exported(container, text) {
@@ -695,7 +707,7 @@ impl Extractor<'_> {
     pub(super) fn element_access(&mut self, access: P<Node>) {
         let data = access.as_element_access_expression();
         if let Some(name) = string_literal(data.argument_expression) {
-            self.facts.structural_reads.push(name.clone());
+            self.push_structural_read(&name);
             let container = self.checker.get_type_at_location(data.expression);
             let container = self.checker.get_non_nullable_type(container);
             if let Some(prop) = self.checker.get_property_of_type_exported(container, &name) {
@@ -731,7 +743,7 @@ impl Extractor<'_> {
         let declared_here = owner
             .symbol()
             .and_then(|symbol| symbol.declarations().first().copied())
-            .is_some_and(|declaration| key_of_declaration(self.root, declaration).is_some());
+            .is_some_and(|declaration| self.decl_key(declaration).is_some());
         if !declared_here {
             self.passed_out(data.right.get());
         }
@@ -787,7 +799,16 @@ impl Extractor<'_> {
         if depth > DEEPEST {
             return;
         }
-        let parts = if t.flags().intersects(TypeFlags::UnionOrIntersection) {
+        let flags = t.flags();
+        if flags.intersects(PRIMITIVE_HANDED_OUT)
+            && !flags.intersects(TypeFlags::UnionOrIntersection | TypeFlags::Object)
+        {
+            return;
+        }
+        if depth == 0 && !self.cache.mark_handed_out(t) {
+            return;
+        }
+        let parts = if flags.intersects(TypeFlags::UnionOrIntersection) {
             t.types()
         } else {
             self.whole_read_type(t);
@@ -807,16 +828,20 @@ impl Extractor<'_> {
     fn whole_read_type(&mut self, t: P<Type>) {
         if let Some(alias) = t.alias().and_then(|alias| alias.symbol())
             && let Some(&declaration) = alias.declarations().first()
-            && let Some(key) = key_of_declaration(self.root, declaration)
+            && let Some(key) = self.decl_key(declaration)
         {
-            self.facts.whole_reads.push(key);
+            self.push_whole_read(key);
         }
-        let declared = t
-            .symbol()
-            .filter(|symbol| symbol.flags().intersects(SymbolFlags::Class | SymbolFlags::Interface))
-            .and_then(|symbol| symbol.declarations().first().copied())
-            .and_then(|declaration| key_of_declaration(self.root, declaration));
-        self.facts.whole_reads.extend(declared);
+        if let Some(symbol) =
+            t.symbol().filter(|symbol| symbol.flags().intersects(SymbolFlags::Class | SymbolFlags::Interface))
+        {
+            if let Some(&declaration) = symbol.declarations().first()
+                && let Some(key) = self.decl_key(declaration)
+            {
+                self.push_whole_read(key);
+            }
+            return;
+        }
         // For inferred Zod schema output types (`z.infer<typeof ConfigSchema>`), properties carry the
         // `PropertyAssignment` declarations inside the schema's object literal; mark the enclosing schema variable
         // as read whole when the parsed config object escapes to external code or is spread.
@@ -825,9 +850,9 @@ impl Extractor<'_> {
                 if let Some(&decl) = prop.declarations().first()
                     && decl.kind() == Kind::PropertyAssignment
                     && let Some(var_decl) = enclosing_top_level_var(decl)
-                    && let Some(key) = key_of_declaration(self.root, var_decl)
+                    && let Some(key) = self.decl_key(var_decl)
                 {
-                    self.facts.whole_reads.push(key);
+                    self.push_whole_read(key);
                     break;
                 }
             }

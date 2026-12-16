@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use tsrs_ast::{self as ast, Kind, Node};
 use tsrs_core::P;
 
-use super::{Extractor, key_of_declaration, location, source_text, string_literal};
+use super::{Extractor, source_text, string_literal};
 use crate::facts::{ErrorTextCheck, SymbolKey, TextMatchMethod, ThrownError};
 
 // korsai-ignore[impl-away-from-type]: this module adds the extractor's methods for one topic
@@ -50,7 +50,7 @@ impl Extractor<'_> {
         let Some(var_decl) = catch_data.variable_declaration else {
             return;
         };
-        let Some(param_key) = key_of_declaration(self.root, var_decl) else {
+        let Some(param_key) = self.decl_key(var_decl) else {
             return;
         };
         self.scan_catch_body(data.try_block, param_key, catch_data.block);
@@ -81,7 +81,7 @@ impl Extractor<'_> {
         let Some(&param) = handler.parameters().first() else {
             return;
         };
-        let Some(param_key) = key_of_declaration(self.root, param) else {
+        let Some(param_key) = self.decl_key(param) else {
             return;
         };
         let Some(body) = handler.body() else {
@@ -99,7 +99,7 @@ impl Extractor<'_> {
                     .map(ast::skip_parentheses)
                     .and_then(|callee| self.resolve(callee))
                     .and_then(|sym| sym.declarations().first().copied())
-                    .and_then(|decl| key_of_declaration(self.root, decl));
+                    .and_then(|decl| self.decl_key(decl));
                 let first_arg = expr.arguments().first().copied()?;
                 (first_arg, error_class)
             }
@@ -111,7 +111,7 @@ impl Extractor<'_> {
         }
         Some(ThrownError {
             from: self.enclosing.clone(),
-            at: location(self.root, site),
+            at: self.loc(site),
             exact_message,
             message_parts,
             error_class,
@@ -173,7 +173,7 @@ impl Extractor<'_> {
         if node.kind() == Kind::VariableDeclaration
             && let Some(init) = node.initializer()
             && let Some(ci) = self.error_text_expr(init, catch_param, text_vars)
-            && let Some(var_key) = key_of_declaration(self.root, node)
+            && let Some(var_key) = self.decl_key(node)
         {
             text_vars.insert(var_key, ci);
         }
@@ -232,7 +232,7 @@ impl Extractor<'_> {
         };
         if let Some((method, needle, case_insensitive)) = matched {
             self.facts.error_text_checks.push(ErrorTextCheck {
-                at: location(self.root, node),
+                at: self.loc(node),
                 method,
                 needle,
                 case_insensitive,
@@ -343,7 +343,7 @@ impl Extractor<'_> {
     fn identifier_decl_key(&mut self, ident: P<Node>) -> Option<SymbolKey> {
         let sym = self.checker.get_symbol_at_location_exported(ident)?;
         let &decl = sym.declarations().first()?;
-        key_of_declaration(self.root, decl)
+        self.decl_key(decl)
     }
 }
 

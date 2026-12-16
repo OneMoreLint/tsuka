@@ -9,41 +9,130 @@ mod refs;
 mod stubs;
 mod types;
 
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet};
+
 use tsrs_ast::{self as ast, FunctionFlags, Kind, ModifierFlags, Node, NodeFlags, SourceFile, Symbol, SymbolFlags};
-use tsrs_checker::Checker;
+use tsrs_checker::{Checker, Type};
 use tsrs_core::P;
 
 use crate::facts::{
     Arg, ArgValue, AsyncCallable, Call, CallEdge, FileFacts, Forward, Function, Location, Param, SymbolKey, Target,
+    TypeName,
 };
 use crate::{is_own_source, relative};
 
-pub(crate) fn file_facts(root: &str, checker: &mut Checker, file: P<SourceFile>) -> FileFacts {
-    let path = relative(root, file.file_name());
-    let generated = is_generated(file) || is_generated_path(&path);
-    let e2e = is_e2e_path(&path);
-    let test_file = !e2e && is_test_filename(&path);
-    let support = !generated && (e2e || (!test_file && is_support_path(&path)));
-    let mut extractor = Extractor {
-        root,
-        checker,
-        facts: FileFacts {
-            test: !generated && !support && (test_file || is_test_dir(&path)),
-            support,
-            generated,
-            directives: directives::directives(root, file),
-            path,
-            ..FileFacts::default()
-        },
-        enclosing: None,
-        enclosing_at: None,
-        in_async: false,
-    };
-    file.as_node().for_each_child(&mut |child| {
-        extractor.visit(child);
-        false
-    });
-    extractor.facts
+#[derive(Default)]
+pub(super) struct CheckerCache {
+    checker_id: usize,
+    decl_keys: BTreeMap<P<Node>, Option<SymbolKey>>,
+    nullable_param: BTreeMap<P<Node>, bool>,
+    type_names: BTreeMap<P<Type>, Option<TypeName>>,
+    handed_out: BTreeSet<P<Type>>,
+}
+
+impl CheckerCache {
+    const fn new() -> Self {
+        Self {
+            checker_id: 0,
+            decl_keys: BTreeMap::new(),
+            nullable_param: BTreeMap::new(),
+            type_names: BTreeMap::new(),
+            handed_out: BTreeSet::new(),
+        }
+    }
+
+    fn reset_for(&mut self, checker_id: usize) {
+        if self.checker_id != checker_id {
+            self.checker_id = checker_id;
+            self.decl_keys.clear();
+            self.nullable_param.clear();
+            self.type_names.clear();
+            self.handed_out.clear();
+        }
+    }
+
+    fn decl_key(&mut self, root: &str, declaration: P<Node>) -> Option<SymbolKey> {
+        if let Some(cached) = self.decl_keys.get(&declaration) {
+            return cached.clone();
+        }
+        let key = key_of_declaration(root, declaration);
+        self.decl_keys.insert(declaration, key.clone());
+        key
+    }
+
+    pub(super) fn nullable_param(&mut self, param: P<Node>, compute: impl FnOnce() -> bool) -> bool {
+        if let Some(&cached) = self.nullable_param.get(&param) {
+            return cached;
+        }
+        let value = compute();
+        self.nullable_param.insert(param, value);
+        value
+    }
+
+    pub(super) fn get_type_name(&self, t: P<Type>) -> Option<Option<TypeName>> {
+        self.type_names.get(&t).cloned()
+    }
+
+    pub(super) fn insert_type_name(&mut self, t: P<Type>, name: Option<TypeName>) {
+        self.type_names.insert(t, name);
+    }
+
+    pub(super) fn mark_handed_out(&mut self, t: P<Type>) -> bool {
+        self.handed_out.insert(t)
+    }
+}
+
+thread_local! {
+    static CHECKER_CACHE: Cell<CheckerCache> = const { Cell::new(CheckerCache::new()) };
+}
+
+pub(crate) fn file_facts(
+    root: &str,
+    checker: &mut Checker,
+    file: P<SourceFile>,
+    public: &BTreeSet<SymbolKey>,
+) -> FileFacts {
+    let checker_id = std::ptr::from_ref(&*checker) as usize;
+    CHECKER_CACHE.with(|cell| {
+        let mut cache = cell.take();
+        cache.reset_for(checker_id);
+        let path = relative(root, file.file_name());
+        let generated = is_generated(file) || is_generated_path(&path);
+        let e2e = is_e2e_path(&path);
+        let test_file = !e2e && is_test_filename(&path);
+        let support = !generated && (e2e || (!test_file && is_support_path(&path)));
+        let mut extractor = Extractor {
+            root,
+            file,
+            checker,
+            public,
+            cache: &mut cache,
+            facts: FileFacts {
+                test: !generated && !support && (test_file || is_test_dir(&path)),
+                support,
+                generated,
+                directives: if generated || support { Vec::new() } else { directives::directives(root, file) },
+                path,
+                ..FileFacts::default()
+            },
+            enclosing: None,
+            enclosing_at: None,
+            in_async: false,
+            has_aliased_import: false,
+            structural_reads_set: BTreeSet::new(),
+            whole_reads_set: BTreeSet::new(),
+        };
+        file.as_node().for_each_child(&mut |child| {
+            extractor.visit(child);
+            false
+        });
+        extractor.facts.structural_reads = extractor.structural_reads_set.into_iter().collect();
+        extractor.facts.whole_reads = extractor.whole_reads_set.into_iter().collect();
+        let facts = extractor.facts;
+        cell.set(cache);
+        facts
+    })
 }
 
 fn is_generated(file: P<SourceFile>) -> bool {
@@ -105,11 +194,17 @@ fn is_support_path(path: &str) -> bool {
 
 struct Extractor<'a> {
     root: &'a str,
+    file: P<SourceFile>,
     checker: &'a mut Checker,
+    public: &'a BTreeSet<SymbolKey>,
+    cache: &'a mut CheckerCache,
     facts: FileFacts,
     enclosing: Option<SymbolKey>,
     enclosing_at: Option<Location>,
     in_async: bool,
+    has_aliased_import: bool,
+    structural_reads_set: BTreeSet<String>,
+    whole_reads_set: BTreeSet<SymbolKey>,
 }
 
 impl Extractor<'_> {
@@ -117,24 +212,49 @@ impl Extractor<'_> {
         !self.facts.test && !self.facts.support && !self.facts.generated
     }
 
+    pub(super) fn loc(&self, node: P<Node>) -> Location {
+        let start = token_pos_in(self.file, node);
+        let end = node.end().expect_source("parsed nodes have source positions").max(start);
+        self.span_loc(start, end)
+    }
+
+    pub(super) fn span_loc(&self, start: u32, end: u32) -> Location {
+        let (line, column) = line_and_column(self.file, start);
+        let (end_line, end_column) = line_and_column(self.file, end);
+        Location { file: self.facts.path.clone(), line, column, end_line, end_column }
+    }
+
+    pub(super) fn decl_key(&mut self, declaration: P<Node>) -> Option<SymbolKey> {
+        self.cache.decl_key(self.root, declaration)
+    }
+
+    pub(super) fn push_structural_read(&mut self, name: &str) {
+        if !self.structural_reads_set.contains(name) {
+            self.structural_reads_set.insert(name.to_owned());
+        }
+    }
+
+    pub(super) fn push_whole_read(&mut self, key: SymbolKey) {
+        self.whole_reads_set.insert(key);
+    }
+
     fn visit(&mut self, node: P<Node>) {
+        let prod = self.is_production();
         let mut entered: Option<(SymbolKey, Location)> = None;
         let mut entered_async: Option<bool> = None;
         match node.kind() {
-            Kind::FunctionDeclaration if node.body().is_some() => {
-                entered = self.function(node, node).map(|key| (key, location(self.root, node.name().unwrap_or(node))));
+            Kind::FunctionDeclaration if prod && node.body().is_some() => {
+                entered = self.function(node, node).map(|key| (key, self.loc(node.name().unwrap_or(node))));
                 entered_async = Some(is_async_fn(node));
             }
-            Kind::VariableDeclaration => {
+            Kind::VariableDeclaration if prod => {
                 self.config_zod_schema(node);
                 if let Some(function) = callee_function(node) {
-                    entered = self
-                        .function(node, function)
-                        .map(|key| (key, location(self.root, node.name().unwrap_or(node))));
+                    entered = self.function(node, function).map(|key| (key, self.loc(node.name().unwrap_or(node))));
                     entered_async = Some(is_async_fn(function));
                 }
             }
-            Kind::ArrowFunction | Kind::FunctionExpression => {
+            Kind::ArrowFunction | Kind::FunctionExpression if prod => {
                 // Only update async state for anonymous callbacks/closures not already entered via VariableDeclaration.
                 let is_var_init = node.parent().is_some_and(|parent| {
                     parent.kind() == Kind::VariableDeclaration && parent.initializer() == Some(node)
@@ -145,41 +265,49 @@ impl Extractor<'_> {
             }
             Kind::CallExpression => {
                 self.call(node);
-                self.blocking_call(node);
-                self.config_load_call(node);
-                self.promise_reject_call(node);
-                self.dot_catch_call(node);
-                self.null_check(node);
-                self.test_call(node);
+                if prod {
+                    self.blocking_call(node);
+                    self.config_load_call(node);
+                    self.promise_reject_call(node);
+                    self.dot_catch_call(node);
+                    self.null_check(node);
+                }
+                if self.facts.test {
+                    self.test_call(node);
+                }
             }
             Kind::NewExpression => self.new_expression(node),
-            Kind::MethodDeclaration => {
+            Kind::MethodDeclaration if prod => {
                 self.body_shape(node, node);
                 if node.body().is_some()
-                    && let Some(key) = key_of_declaration(self.root, node)
+                    && let Some(key) = self.decl_key(node)
                 {
                     let is_async = is_async_fn(node);
-                    if is_async && self.is_production() {
+                    if is_async {
                         self.record_async_callable(&key, node);
                     }
-                    entered = Some((key, location(self.root, node.name().unwrap_or(node))));
+                    entered = Some((key, self.loc(node.name().unwrap_or(node))));
                     entered_async = Some(is_async);
                 }
             }
-            Kind::PropertyAccessExpression => self.null_check(node),
+            Kind::PropertyAccessExpression if prod => self.null_check(node),
             Kind::Identifier | Kind::PrivateIdentifier => self.reference(node),
             Kind::ClassDeclaration => {
                 self.class(node);
-                self.config_class(node);
+                if prod {
+                    self.config_class(node);
+                }
             }
             Kind::InterfaceDeclaration => {
                 self.interface(node);
-                self.config_interface(node);
+                if prod {
+                    self.config_interface(node);
+                }
             }
-            Kind::TypeAliasDeclaration => self.config_type_alias(node),
-            Kind::AsExpression | Kind::TypeAssertionExpression => self.config_load_assertion(node),
+            Kind::TypeAliasDeclaration if prod => self.config_type_alias(node),
+            Kind::AsExpression | Kind::TypeAssertionExpression if prod => self.config_load_assertion(node),
             Kind::ObjectLiteralExpression => self.contextually_typed(node),
-            Kind::VariableStatement => self.exported_variables(node),
+            Kind::VariableStatement if prod => self.exported_variables(node),
             Kind::SpreadAssignment | Kind::SpreadElement | Kind::ForInStatement => {
                 if let Some(expression) = node.expression() {
                     self.whole_read(expression);
@@ -187,19 +315,23 @@ impl Extractor<'_> {
             }
             Kind::ElementAccessExpression => {
                 self.element_access(node);
-                self.null_check(node);
+                if prod {
+                    self.null_check(node);
+                }
             }
             Kind::BindingElement => self.destructured(node),
             Kind::BinaryExpression => {
                 self.name_compare(node);
-                self.null_check(node);
+                if prod {
+                    self.null_check(node);
+                }
                 self.assigned_out(node);
             }
-            Kind::IfStatement => self.null_guard(node),
-            Kind::NonNullExpression => self.non_null_assertion(node),
+            Kind::IfStatement if prod => self.null_guard(node),
+            Kind::NonNullExpression if prod => self.non_null_assertion(node),
             Kind::ImportDeclaration => self.import_declaration(node),
-            Kind::ThrowStatement => self.throw_statement(node),
-            Kind::TryStatement => self.try_statement(node),
+            Kind::ThrowStatement if prod => self.throw_statement(node),
+            Kind::TryStatement if prod => self.try_statement(node),
             Kind::CaseClause => self.name_compare(node),
             _ => {}
         }
@@ -223,27 +355,31 @@ impl Extractor<'_> {
         let is_startup_name = matches!(lower.as_str(), "main" | "bootstrap" | "init" | "start" | "run");
         self.facts.async_callables.push(AsyncCallable {
             key: key.clone(),
-            at: location(self.root, declaration.name().unwrap_or(declaration)),
+            at: self.loc(declaration.name().unwrap_or(declaration)),
             is_startup_name,
         });
     }
 
     fn function(&mut self, declaration: P<Node>, function: P<Node>) -> Option<SymbolKey> {
-        let key = key_of_declaration(self.root, declaration)?;
-        let params = own_params(function).iter().map(|&param| self.param(param)).collect();
+        let key = self.decl_key(declaration)?;
+        let is_pub = self.public.contains(&key);
+        let params =
+            if is_pub { Vec::new() } else { own_params(function).iter().map(|&param| self.param(param)).collect() };
         let forward = self.forward(declaration, function);
-        let returns = self.returns(function);
+        let returns = if is_pub { None } else { self.returns(function) };
         self.body_shape(declaration, function);
         self.stub(declaration, function, stubs::StubOwner::Free);
         if is_async_fn(function) && self.is_production() {
             self.record_async_callable(&key, declaration);
         }
+        let decl_extent = (!is_pub || forward.is_some()).then(|| self.function_decl_extent(declaration)).flatten();
+        let type_params = if is_pub { Vec::new() } else { self.type_params(function) };
         self.facts.functions.push(Function {
-            at: location(self.root, declaration.name().unwrap_or(declaration)),
-            decl_extent: function_decl_extent(self.root, declaration),
+            at: self.loc(declaration.name().unwrap_or(declaration)),
+            decl_extent,
             key: key.clone(),
             deprecated: ast::is_deprecated_declaration(declaration),
-            type_params: self.type_params(function),
+            type_params,
             params,
             forward,
             returns,
@@ -261,27 +397,44 @@ impl Extractor<'_> {
             || ((question_token.is_some() || empty_object_default) && self.is_di_bag(param));
         let named = param.name().is_some_and(|name| name.kind() == Kind::Identifier);
         let type_node = param.type_node();
-        let non_nullish_type = type_node
-            .and_then(|node| types::strip_nullish_type_text(node).map(|text| (location(self.root, node), text)));
+        let non_nullish_type =
+            type_node.and_then(|node| types::strip_nullish_type_text(node).map(|text| (self.loc(node), text)));
         let default_tail = match (type_node, initializer) {
             (Some(type_node), Some(init)) => {
-                let file = source_file_of(param);
                 let start = type_node.end().expect_source("parsed nodes have source positions");
                 let end = init.end().expect_source("parsed nodes have source positions").max(start);
-                Some(span_location(self.root, file, start, end))
+                Some(self.span_loc(start, end))
             }
             _ => None,
         };
         Param {
-            key: if named { key_of_declaration(self.root, param) } else { None },
-            at: location(self.root, param),
+            key: if named { self.decl_key(param) } else { None },
+            at: self.loc(param),
             default,
             ambient_default,
             rest: data.dot_dot_dot_token().is_some(),
             nullable: self.nullable_param(param),
-            question: question_token.map(|token| location(self.root, token)),
+            question: question_token.map(|token| self.loc(token)),
             non_nullish_type,
             default_tail,
+        }
+    }
+
+    /// Full declaration span of a standalone function declaration or single-declarator variable statement.
+    fn function_decl_extent(&self, declaration: P<Node>) -> Option<Location> {
+        match declaration.kind() {
+            Kind::FunctionDeclaration => {
+                (!ast::has_syntactic_modifier(declaration, ModifierFlags::Default)).then(|| self.loc(declaration))
+            }
+            Kind::VariableDeclaration => {
+                let list = declaration.parent().filter(|parent| parent.kind() == Kind::VariableDeclarationList)?;
+                if list.as_variable_declaration_list().declarations.nodes().len() != 1 {
+                    return None;
+                }
+                let statement = list.parent().filter(|parent| parent.kind() == Kind::VariableStatement)?;
+                Some(self.loc(statement))
+            }
+            _ => None,
         }
     }
 
@@ -415,21 +568,44 @@ impl Extractor<'_> {
             return;
         };
         self.mutation(callee);
-        let target_node = if callee.kind() == Kind::PropertyAccessExpression { callee.name() } else { Some(callee) };
+        let is_prop_access = callee.kind() == Kind::PropertyAccessExpression;
+        let mut callee_sym: Option<Option<P<Symbol>>> = None;
         if let Some(from) = self.enclosing.clone()
             && self.is_production()
-            && let Some(target_node) = target_node
-            && let Some(sym) = self.resolve(target_node)
-            && let Some(to) = self.callable_or_method_key(sym)
         {
-            let to_async = implementation(sym).and_then(callee_function_or_method).is_some_and(is_async_fn);
-            self.facts.call_edges.push(CallEdge { from, to, to_async });
+            let target_sym = if is_prop_access {
+                callee.name().and_then(|name| self.resolve(name))
+            } else {
+                let sym = self.resolve(callee);
+                callee_sym = Some(sym);
+                sym
+            };
+            if let Some(sym) = target_sym
+                && let Some(to) = self.callable_or_method_key(sym)
+            {
+                let to_async = implementation(sym).and_then(callee_function_or_method).is_some_and(is_async_fn);
+                self.facts.call_edges.push(CallEdge { from, to, to_async });
+            }
         }
-        let resolved = self.resolve(callee).and_then(|symbol| Some((symbol, self.callable_key(symbol)?)));
+        let sym = match callee_sym {
+            Some(sym) => sym,
+            None => self.resolve(callee),
+        };
+        let resolved = sym.and_then(|symbol| Some((symbol, self.callable_key(symbol)?)));
         let Some((symbol, key)) = resolved else {
             self.pass_out(call);
             return;
         };
+        if self.public.contains(&key) {
+            self.facts.calls.push(Call {
+                callee: key,
+                from: self.enclosing.clone(),
+                at: self.loc(call),
+                args: Vec::new(),
+                spread: false,
+            });
+            return;
+        }
         let declaration = implementation(symbol);
         let params = declaration.and_then(callee_function).map_or(&[][..], own_params);
         let mut args = Vec::new();
@@ -441,15 +617,10 @@ impl Extractor<'_> {
             }
             args.push(self.argument(arg, params.get(position).copied()));
         }
-        self.facts.calls.push(Call {
-            callee: key,
-            from: self.enclosing.clone(),
-            at: location(self.root, call),
-            args,
-            spread,
-        });
+        self.facts.calls.push(Call { callee: key, from: self.enclosing.clone(), at: self.loc(call), args, spread });
         if let Some(declaration) = declaration
             && let Some(generic) = self.generic_declaration(declaration)
+            && !ast::is_node_descendant_of(call, generic)
         {
             self.instantiate(call, declaration, generic);
         }
@@ -474,7 +645,10 @@ impl Extractor<'_> {
         else {
             return;
         };
-        if let Some(generic) = self.generic_declaration(class) {
+        if let Some(generic) = self.generic_declaration(class)
+            && !ast::is_node_descendant_of(new, generic)
+            && self.decl_key(class).is_some_and(|k| !self.public.contains(&k))
+        {
             self.instantiate(new, class, generic);
         }
     }
@@ -543,24 +717,24 @@ impl Extractor<'_> {
     }
 
     /// The key of a function the project declares, or of a class it declares, for `new`.
-    fn callable_key(&self, symbol: P<Symbol>) -> Option<SymbolKey> {
+    fn callable_key(&mut self, symbol: P<Symbol>) -> Option<SymbolKey> {
         let &declaration = symbol.declarations().first()?;
         let callable = declaration.kind() == Kind::ClassDeclaration || callee_function(declaration).is_some();
-        if callable { key_of_declaration(self.root, declaration) } else { None }
+        if callable { self.decl_key(declaration) } else { None }
     }
 
     /// The key of a project function, class, or class/interface method.
-    pub(super) fn callable_or_method_key(&self, symbol: P<Symbol>) -> Option<SymbolKey> {
+    pub(super) fn callable_or_method_key(&mut self, symbol: P<Symbol>) -> Option<SymbolKey> {
         let &declaration = symbol.declarations().first()?;
         let callable =
             matches!(declaration.kind(), Kind::ClassDeclaration | Kind::MethodDeclaration | Kind::MethodSignature)
                 || callee_function(declaration).is_some();
-        if callable { key_of_declaration(self.root, declaration) } else { None }
+        if callable { self.decl_key(declaration) } else { None }
     }
 
     /// The key of an enum member or of a module-level `const` that holds a literal. A `const` that holds an
     /// object is a dependency passed in, not a value.
-    fn constant_key(&self, symbol: P<Symbol>) -> Option<SymbolKey> {
+    fn constant_key(&mut self, symbol: P<Symbol>) -> Option<SymbolKey> {
         let &declaration = symbol.declarations().first()?;
         let constant = match declaration.kind() {
             Kind::EnumMember => true,
@@ -571,7 +745,7 @@ impl Extractor<'_> {
             }
             _ => false,
         };
-        if constant { key_of_declaration(self.root, declaration) } else { None }
+        if constant { self.decl_key(declaration) } else { None }
     }
 }
 
@@ -698,37 +872,6 @@ fn source_text(node: P<Node>) -> &'static str {
     let start = token_pos_in(file, node) as usize;
     let end = (node.end().expect_source("parsed nodes have source positions") as usize).min(file.text().len());
     file.text().get(start..end).unwrap_or("")
-}
-
-fn location(root: &str, node: P<Node>) -> Location {
-    let file = source_file_of(node);
-    let start = token_pos_in(file, node);
-    let end = node.end().expect_source("parsed nodes have source positions").max(start);
-    span_location(root, file, start, end)
-}
-
-fn span_location(root: &str, file: P<SourceFile>, start: u32, end: u32) -> Location {
-    let (line, column) = line_and_column(file, start);
-    let (end_line, end_column) = line_and_column(file, end);
-    Location { file: relative(root, file.file_name()), line, column, end_line, end_column }
-}
-
-/// Full declaration span of a standalone function declaration or single-declarator variable statement.
-fn function_decl_extent(root: &str, declaration: P<Node>) -> Option<Location> {
-    match declaration.kind() {
-        Kind::FunctionDeclaration => {
-            (!ast::has_syntactic_modifier(declaration, ModifierFlags::Default)).then(|| location(root, declaration))
-        }
-        Kind::VariableDeclaration => {
-            let list = declaration.parent().filter(|parent| parent.kind() == Kind::VariableDeclarationList)?;
-            if list.as_variable_declaration_list().declarations.nodes().len() != 1 {
-                return None;
-            }
-            let statement = list.parent().filter(|parent| parent.kind() == Kind::VariableStatement)?;
-            Some(location(root, statement))
-        }
-        _ => None,
-    }
 }
 
 /// The 1-based line and UTF-16 column of `pos`.
