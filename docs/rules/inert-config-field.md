@@ -1,10 +1,8 @@
 # inert-config-field
 
-**Profile:** experimental · **Severity:** warning · **Category:** State & layers
+**Profile:** experimental · **Severity:** warning · **Category:** State & layers · **Precision:** 100% (2/2)
 
-Configuration fields loaded in production that no production code ever reads.
-
-A field on an internal configuration type (interface, object type alias, class, or `z.object(...)` schema) that production code loads or parses — via `z.object(...).parse(...)` / `.safeParse(...)`, `JSON.parse(...) as Config`, `yaml.parse(...)`, `toml.parse(...)`, or `process.env` — when no production code ever reads that field (directly, via destructuring, via bracket access, or by reading the config object whole). Nested configuration types inside a loaded config type are checked as well.
+Catches fields on internal configuration types (interfaces, object type aliases, classes, `z.object(...)` schemas, and nested config types) that production code loads or parses (`parse`/`safeParse`, `JSON.parse(...) as Config`, YAML/TOML/env loaders) but never reads.
 
 ```text
 warning[inert-config-field]: config field `AppConfig.retryBudget` is loaded in production but never read
@@ -20,28 +18,15 @@ warning[inert-config-field]: config field `AppConfig.retryBudget` is loaded in p
 
 ## When it stays silent
 
-Each case has a variant in [`tests/fixtures/inert-config-field/variants/`](../../tests/fixtures/inert-config-field/variants/), an edit of the reported fixture that silences the finding:
+- Fields read directly (`cfg.x`), via destructuring (`const { x } = cfg`), via string-literal bracket access (`cfg["x"]`), or through whole-object reads (spread, `JSON.stringify`, `Object.keys`/`entries`, opaque calls).
+- Non-config DTOs parsed from generic JSON, non-loader generic calls (`React.useMemo<Config>()`), types never loaded in production, and `@deprecated` or `_`/`$`-prefixed fields.
+- Zod schemas chained with `.passthrough()`/`.catchall()`, and explicitly typed `z.ZodType<T>` schemas (which check `T`'s fields instead).
+- Public entry-point exports, generated, vendored, and support files. See [`tests/fixtures/inert-config-field/variants/`](../../tests/fixtures/inert-config-field/variants/).
 
-- A type not named as configuration and parsed only from generic JSON (such as an API DTO) is not treated as app configuration. (`api-dto`)
-- A `@deprecated` field is already scheduled for removal. (`deprecated-field`)
-- Generic calls that are not config loaders (such as `React.useMemo<Config>()`) do not mark a type as loaded. (`non-loader-generic`)
-- A configuration type that is never loaded in production is not flagged. (`not-loaded`)
-- A configuration type exported from a package entry point is part of the public API. (`public-export`)
-- Reading the field through string-literal bracket access (`cfg["field"]`) counts as a read. (`read-bracket`)
-- Reading the field through destructuring (`const { field } = cfg`) counts as a read. (`read-destructured`)
-- Reading the field directly (`cfg.field`) counts as a read. (`read-direct`)
-- Passing the whole config object to serialization, spread, `Object.entries`/`Object.keys`, or an opaque boundary counts as reading its fields. (`whole-read`)
-- A Zod schema chained with `.passthrough()` preserves arbitrary extra keys and is left alone. (`zod-passthrough`)
-- A Zod schema with an explicit `ZodType<T>` annotation checks `T`'s fields rather than the schema literal. (`zod-typed-schema`)
-
-Like every rule, it leaves out generated and vendored files and support code such as stories, fixtures and mocks.
-
-## When the finding is wrong
-
-Every finding ends with a `legit if:` line. If it applies, keep the code and say why next to it:
+## Suppressing
 
 ```ts
-// tsuka-ignore[inert-config-field]: <why the code stays>
+// tsuka-ignore[inert-config-field]: accepted for backwards compatibility with v1 config files
 ```
 
-The comment covers the next line of code, or its own line when it follows code. `// tsuka-ignore-file[inert-config-field]: <why>` covers the whole file. tsuka ignores a comment without a reason and reports one that no longer silences anything.
+Applies to the next code line (or inline after code); use `// tsuka-ignore-file[inert-config-field]: <reason>` for the whole file. Stale suppressions are noted and removed by `tsuka fix`.

@@ -2,9 +2,7 @@
 
 **Profile:** architecture · **Severity:** warning · **Category:** State & layers
 
-Runtime import cycles between files or sibling directories.
-
-Two files, or two sibling directories, that use each other's values at run time. The cycle makes load order matter and keeps the modules from being changed or tested apart. tsuka follows re-exports through barrel files and leaves out `import type`, dynamic `import()` and uses of types. The finding points at the weakest edge of the cycle: the one that needs the fewest declarations moved to break it.
+Catches static runtime import cycles between files or sibling directories, seeing through barrel re-exports. Reports the weakest edge — the one needing the fewest declarations moved to break the cycle.
 
 ```text
 warning[module-cycle]: modules depend on each other in a cycle: src/a.ts → src/b.ts → src/a.ts
@@ -20,24 +18,14 @@ warning[module-cycle]: modules depend on each other in a cycle: src/a.ts → src
 
 ## When it stays silent
 
-Each case has a variant in [`tests/fixtures/module-cycle/variants/`](../../tests/fixtures/module-cycle/variants/), an edit of the reported fixture that silences the finding:
+- Type-only edges (`import type`, `implements`, type annotations, and property/method access on objects typed via `import type`).
+- Dynamic `import()`, unused imports, one-way directory dependencies, and barrels that do not create a real cycle once re-exports are resolved.
+- Generated, vendored, test, and support files. See [`tests/fixtures/module-cycle/variants/`](../../tests/fixtures/module-cycle/variants/).
 
-- A barrel file that re-exports both modules is seen through: `a` takes `format` from `b`, and `b` no longer uses `a`, so there is no cycle through `index`. (`barrel`)
-- A dynamic `import()` does not create a static module-load cycle. (`dynamic-import`)
-- `implements` names a type only. (`implements`)
-- Accessing a property or method on an object typed with `import type` does not create a runtime import edge. (`instance-member`)
-- The directories depend on each other in one direction only. (`one-way-directories`)
-- The modules share only types, which do not order loading. (`types-only`)
-- An import that nothing uses is not a dependency. (`unused-import`)
-
-Like every rule, it leaves out generated and vendored files and support code such as stories, fixtures and mocks.
-
-## When the finding is wrong
-
-Every finding ends with a `legit if:` line. If it applies, keep the code and say why next to it:
+## Suppressing
 
 ```ts
-// tsuka-ignore[module-cycle]: <why the code stays>
+// tsuka-ignore-file[module-cycle]: mutually recursive AST expression and statement parsers
 ```
 
-The comment covers the next line of code, or its own line when it follows code. `// tsuka-ignore-file[module-cycle]: <why>` covers the whole file. tsuka ignores a comment without a reason and reports one that no longer silences anything.
+Applies to the next code line (`// tsuka-ignore[module-cycle]: <reason>`) or the whole file. Stale suppressions are noted and removed by `tsuka fix`.

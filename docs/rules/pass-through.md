@@ -1,10 +1,8 @@
 # pass-through
 
-**Profile:** slop · **Severity:** error · **Category:** Hollow layers
+**Profile:** slop · **Severity:** error · **Category:** Hollow layers · **Autofix:** yes · **Precision:** 80% (16/20)
 
-Functions that forward their parameters unchanged to another function.
-
-A function whose body only calls another function with its own parameters, unchanged, and whose parameter and return types match the target's exactly. Callers gain nothing from it. A chain of such wrappers (`A → B → C`) is reported once, at its head.
+Catches module-level functions whose body only forwards every parameter unchanged to another function with identical parameter and return types. Chains (`A → B → C`) are reported once at the head.
 
 ```text
 error[pass-through]: `loadUser` only passes its arguments on: loadUser → getUser → findUser
@@ -20,33 +18,19 @@ error[pass-through]: `loadUser` only passes its arguments on: loadUser → getUs
 
 ## Fixing automatically
 
-`tsuka fix` turns public pass-through wrappers into direct re-exports (`export { target as name };`), and inlines and deletes internal wrappers whose references all stay in the same file. Cross-file internal wrappers are left for a person.
+`tsuka fix` turns public wrappers into direct re-exports (`export { target as name };`) and inlines/deletes internal wrappers whose references all stay in the same file. Cross-file internal wrappers are left for a person.
 
 ## When it stays silent
 
-Each case has a variant in [`tests/fixtures/pass-through/variants/`](../../tests/fixtures/pass-through/variants/), an edit of the reported fixture that silences the finding:
+- Wrappers that do extra work, change an argument, add a default, narrow a parameter type, or specialize a generic (`useAppDispatch = () => useDispatch<AppDispatch>()`).
+- Nested local closures (event listeners, React `useEffectEvent`), `@deprecated` aliases, `new` factories passed as callback values, mutual forwarding cycles, and `*ForTesting` seams called only in tests.
+- Chains stop at public intermediate boundaries instead of folding across them.
+- `@ts-nocheck`, generated, vendored, and support files. See [`tests/fixtures/pass-through/variants/`](../../tests/fixtures/pass-through/variants/).
 
-- The wrapper changes an argument on the way. (`changed-argument`)
-- A default value is a decision of the wrapper. (`default-value`)
-- A deprecated alias is on its way out already. (`deprecated`)
-- The wrapper does more than return the call. (`does-work`)
-- A constructor factory passed around as a callback value cannot be replaced with `new Class`. (`factory-as-value`)
-- A nested local closure (such as an event listener or React `useEffectEvent` wrapper) is not a hollow layer. (`local-closure`)
-- A mutual forwarding cycle (`loadUser -> getUser -> loadUser`) has no outside target to call directly. (`mutual-cycle`)
-- `getUser` takes a narrower type than `findUser`, so it says something `findUser` does not. (`narrows-type`)
-- A file with `@ts-nocheck` is not checked. (`nocheck`)
-- An internal wrapper calling a public factory stops at the public boundary instead of folding it into the chain. (`public-intermediate`)
-- An explicit `*ForTesting` wrapper called only from tests is a deliberate test seam. (`test-seam`)
-- A wrapper that fixes a generic function's type argument gives callers a type that a direct call would not. (`typed-specialization`)
-
-Like every rule, it leaves out generated and vendored files and support code such as stories, fixtures and mocks.
-
-## When the finding is wrong
-
-Every finding ends with a `legit if:` line. If it applies, keep the code and say why next to it:
+## Suppressing
 
 ```ts
-// tsuka-ignore[pass-through]: <why the code stays>
+// tsuka-ignore[pass-through]: hides the internal storage layer behind the service boundary
 ```
 
-The comment covers the next line of code, or its own line when it follows code. `// tsuka-ignore-file[pass-through]: <why>` covers the whole file. tsuka ignores a comment without a reason and reports one that no longer silences anything.
+Applies to the next code line (or inline after code); use `// tsuka-ignore-file[pass-through]: <reason>` for the whole file. Stale suppressions are noted and removed by `tsuka fix`.

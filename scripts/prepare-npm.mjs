@@ -149,12 +149,12 @@ function main() {
   const readme = fs
     .readFileSync(path.join(REPO_ROOT, "README.md"), "utf8")
     .replace(
-      'src="assets/banner.png"',
-      `src="https://raw.githubusercontent.com/OneMoreLint/tsuka/v${version}/assets/banner.png"`
+      /(src|srcset)="(assets\/[^"]+)"/g,
+      `$1="https://raw.githubusercontent.com/OneMoreLint/tsuka/v${version}/$2"`
     )
     .replace(
-      "(rust-toolchain.toml)",
-      `(https://github.com/OneMoreLint/tsuka/blob/v${version}/rust-toolchain.toml)`
+      /\((docs\/rules\/[^)]+|AGENTS\.md|LICENSE)\)/g,
+      `(https://github.com/OneMoreLint/tsuka/blob/v${version}/$1)`
     );
   fs.writeFileSync(path.join(mainOutDir, "README.md"), readme, "utf8");
 

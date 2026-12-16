@@ -1,10 +1,8 @@
 # undistinguished-error
 
-**Profile:** slop · **Severity:** error · **Category:** Overwide interfaces
+**Profile:** slop · **Severity:** error · **Category:** Overwide interfaces · **Precision:** 89% (8/9; 100% on AI)
 
-Internal `Error` subclasses that no code tells apart from other errors.
-
-An `Error` subclass that no code tells apart from other errors: nothing checks it with `instanceof`, compares its `name`, names it in a type or reads a field of its own. Throwing it is the same as throwing the base error with a message, so the class adds only a name.
+Catches internal `Error` subclasses that no code (tests included) tells apart via `instanceof`, `name` comparisons, type references, or read fields.
 
 ```text
 error[undistinguished-error]: nothing tells `NotFoundError` apart from other errors
@@ -20,25 +18,14 @@ error[undistinguished-error]: nothing tells `NotFoundError` apart from other err
 
 ## When it stays silent
 
-Each case has a variant in [`tests/fixtures/undistinguished-error/variants/`](../../tests/fixtures/undistinguished-error/variants/), an edit of the reported fixture that silences the finding:
+- Error classes checked with `instanceof`, compared by `.name`, named in a type signature, serialized, or distinguished in tests.
+- Subclasses with read fields (own fields or inherited from a project base error with read fields).
+- Entry-point exports, generated, vendored, and support files. See [`tests/fixtures/undistinguished-error/variants/`](../../tests/fixtures/undistinguished-error/variants/).
 
-- A subclass of a project error whose own fields are read is distinguished through those base fields. (`base-fields`)
-- The error carries a field of its own that callers read. (`code-field`)
-- Exported from an entry point, the errors may be told apart outside the project. (`entry-point`)
-- A signature names the error type, so callers work with it as a type. (`in-signature`)
-- A caller tells the error apart with `instanceof`. (`instanceof`)
-- A caller tells the error apart by the name it sets. (`name-compared`)
-- The error is serialized, so its class shows in the output. (`serialized`)
-- A test tells the error apart. (`tested`)
-
-Like every rule, it leaves out generated and vendored files and support code such as stories, fixtures and mocks.
-
-## When the finding is wrong
-
-Every finding ends with a `legit if:` line. If it applies, keep the code and say why next to it:
+## Suppressing
 
 ```ts
-// tsuka-ignore[undistinguished-error]: <why the code stays>
+// tsuka-ignore[undistinguished-error]: error monitor groups alerts by constructor name
 ```
 
-The comment covers the next line of code, or its own line when it follows code. `// tsuka-ignore-file[undistinguished-error]: <why>` covers the whole file. tsuka ignores a comment without a reason and reports one that no longer silences anything.
+Applies to the next code line (or inline after code); use `// tsuka-ignore-file[undistinguished-error]: <reason>` for the whole file. Stale suppressions are noted and removed by `tsuka fix`.

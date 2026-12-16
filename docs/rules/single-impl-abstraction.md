@@ -2,9 +2,7 @@
 
 **Profile:** architecture · **Severity:** warning · **Category:** Hollow layers
 
-Internal interfaces and abstract classes with one implementation and no test double.
-
-An interface or abstract class with exactly one implementation in the project, no test double and no mock. Every reader has to go through the extra layer, and nothing varies behind it. A port in a dependency-inversion setup, where the implementation depends on the code that uses the interface, is left alone.
+Catches internal interfaces and abstract classes with exactly one implementation in the project, no test double or mock, and no dependency-inversion boundary.
 
 ```text
 warning[single-impl-abstraction]: abstract class `Handler` has one subclass, `UpperHandler`
@@ -20,26 +18,14 @@ warning[single-impl-abstraction]: abstract class `Handler` has one subclass, `Up
 
 ## When it stays silent
 
-Each case has a variant in [`tests/fixtures/single-impl-abstraction/variants/`](../../tests/fixtures/single-impl-abstraction/variants/), an edit of the reported fixture that silences the finding:
+- Interfaces or abstract classes with two or more implementations (classes, object literals, test doubles, or mocking libraries), or extended by another interface.
+- Dependency-inversion ports (where the implementation depends on the interface's consumer), decorated abstract classes, and classes declared locally inside a function body.
+- Entry-point exports, generated, vendored, and support files. See [`tests/fixtures/single-impl-abstraction/variants/`](../../tests/fixtures/single-impl-abstraction/variants/).
 
-- A framework works with the decorated abstract class. (`decorated`)
-- Exported from an entry point, the interface may have implementations outside the project. (`entry-point`)
-- Another interface extends it. (`extended`)
-- A class declared inside a function body cannot be named by callers outside the function. (`local-class`)
-- Tests make one with a mocking library. (`mocked`)
-- An object literal implements the interface too. (`object-literal`)
-- A port: the implementation depends on the code that uses the interface, so that code cannot name it. (`port`)
-- A test double implements the interface. (`test-double`)
-- Two classes implement the interface. (`two-classes`)
-
-Like every rule, it leaves out generated and vendored files and support code such as stories, fixtures and mocks.
-
-## When the finding is wrong
-
-Every finding ends with a `legit if:` line. If it applies, keep the code and say why next to it:
+## Suppressing
 
 ```ts
-// tsuka-ignore[single-impl-abstraction]: <why the code stays>
+// tsuka-ignore[single-impl-abstraction]: second storage backend planned for Q3
 ```
 
-The comment covers the next line of code, or its own line when it follows code. `// tsuka-ignore-file[single-impl-abstraction]: <why>` covers the whole file. tsuka ignores a comment without a reason and reports one that no longer silences anything.
+Applies to the next code line (or inline after code); use `// tsuka-ignore-file[single-impl-abstraction]: <reason>` for the whole file. Stale suppressions are noted and removed by `tsuka fix`.
