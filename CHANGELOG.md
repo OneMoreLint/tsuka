@@ -6,6 +6,10 @@ All notable changes to `tsuka` are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Nix flake (`flake.nix` via `flake-parts` and `oxalica/rust-overlay`) exposing `packages.default`, `apps.default`, `devShells.default`, `overlays.default`, and offline `checks.smoke`, backed by the `pfaulabs.cachix.org` binary cache (`nix run github:PfauLabs/tsuka -- check .`).
+
 ## [0.3.0] - 2026-12-15
 
 ### Added

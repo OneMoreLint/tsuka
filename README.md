@@ -36,10 +36,11 @@ npx @onemorelint/tsuka fix                  # apply fixes, verified with tsrs
 Ships prebuilt native binaries for **macOS** (arm64, x64), **Linux** (x64, arm64 glibc), and **Windows** (x64). Works on Node 18+ against any `tsconfig.json`.
 
 <details>
-<summary><b>Other install methods &amp; CLI flags (devDependency, Cargo, JSON/SARIF, exit codes)</b></summary>
+<summary><b>Other install methods &amp; CLI flags (devDependency, Nix, Cargo, JSON/SARIF, exit codes)</b></summary>
 
 ```bash
 npm install -D @onemorelint/tsuka           # install locally as `npx tsuka`
+nix run github:PfauLabs/tsuka -- check .    # Nix flake (binary cache via pfaulabs.cachix.org)
 cargo install --git https://github.com/PfauLabs/tsuka tsuka
 ```
 
