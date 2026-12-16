@@ -4,5 +4,5 @@ contact_links:
     url: https://github.com/PfauLabs/tsuka/tree/main/docs/rules
     about: What each rule reports, when the code is fine as it is, and how to suppress a finding.
   - name: Agent plugin for Claude Code, Codex and Antigravity
-    url: https://github.com/PfauLabs/agent-plugins/issues/new/choose
+    url: https://github.com/PfauLabs/linters-agent-plugins/issues/new/choose
     about: Problems with how an agent runs tsuka or acts on its findings.

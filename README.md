@@ -73,16 +73,16 @@ Every batch is type-checked in memory with `tsrs`; breaking edits are bisected o
 
 Every finding prints the span, `evidence`, a concrete `fix`, `legit_if`, a ready-to-paste `suppress` comment, and a line-free `fingerprint` (`--format json`) — so agents repair the architecture instead of silencing warnings.
 
-Install the [Pfau Labs agent plugin](https://github.com/PfauLabs/agent-plugins) once for Claude Code, Codex, and Antigravity (covers `tsuka`, `korsai`, `kotachi`, and `jakiri`):
+Install the [Pfau Labs agent plugin](https://github.com/PfauLabs/linters-agent-plugins) once for Claude Code, Codex, and Antigravity (covers `tsuka`, `korsai`, `kotachi`, and `jakiri`):
 
 ```bash
 # Claude Code
-claude plugin install onemorelint --marketplace PfauLabs/agent-plugins
+claude plugin install deslop-linters --marketplace PfauLabs/linters-agent-plugins
 # Codex
-codex plugin marketplace add PfauLabs/agent-plugins
-codex plugin add onemorelint@onemorelint
+codex plugin marketplace add PfauLabs/linters-agent-plugins
+codex plugin add deslop-linters@deslop-linters
 # Antigravity
-agy plugin install https://github.com/PfauLabs/agent-plugins
+agy plugin install https://github.com/PfauLabs/linters-agent-plugins
 ```
 
 Without the plugin, add one line to `AGENTS.md` or `CLAUDE.md`:
