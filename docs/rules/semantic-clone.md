@@ -1,10 +1,8 @@
 # semantic-clone
 
-**Profile:** slop · **Severity:** error · **Category:** Duplication
+**Profile:** slop · **Severity:** error · **Category:** Duplication · **Precision:** 95% (21/22)
 
-Functions and methods whose bodies match once locals are renamed.
-
-Two functions or methods whose parameters and bodies are the same once local names are renamed, and whose other names resolve to the same declarations. Agents often write a helper again instead of finding the one that exists. The rule keeps the public or exported copy and reports the others.
+Catches functions and methods whose normalized bodies match once local names are alpha-renamed and free names resolve to the same declarations. Keeps the public or exported copy and reports the duplicates.
 
 ```text
 error[semantic-clone]: `showTotal` repeats the logic of `formatPrice` in src/billing/price.ts
@@ -19,22 +17,14 @@ error[semantic-clone]: `showTotal` repeats the logic of `formatPrice` in src/bil
 
 ## When it stays silent
 
-Each case has a variant in [`tests/fixtures/semantic-clone/variants/`](../../tests/fixtures/semantic-clone/variants/), an edit of the reported fixture that silences the finding:
+- Small bodies below the node threshold, test files, and copies that look alike textually but resolve to different callees or declarations.
+- Type guards with different predicate target types (`x is A` vs `x is B`) and bodies differing in unary operators (`+x` vs `-x`).
+- Generated, vendored, and support files. See [`tests/fixtures/semantic-clone/variants/`](../../tests/fixtures/semantic-clone/variants/).
 
-- The same text calls two different functions, so the logic differs. (`different-callees`)
-- A copy in a test is not checked. (`in-test`)
-- Small functions match by chance. (`small`)
-- Type guards with different target predicate types are not interchangeable clones. (`type-guard`)
-- Two functions that differ only in a prefix unary operator (`+amount` vs `-value`) are not clones. (`unary-operator`)
-
-Like every rule, it leaves out generated and vendored files and support code such as stories, fixtures and mocks.
-
-## When the finding is wrong
-
-Every finding ends with a `legit if:` line. If it applies, keep the code and say why next to it:
+## Suppressing
 
 ```ts
-// tsuka-ignore[semantic-clone]: <why the code stays>
+// tsuka-ignore[semantic-clone]: billing and analytics formulas evolve independently
 ```
 
-The comment covers the next line of code, or its own line when it follows code. `// tsuka-ignore-file[semantic-clone]: <why>` covers the whole file. tsuka ignores a comment without a reason and reports one that no longer silences anything.
+Applies to the next code line (or inline after code); use `// tsuka-ignore-file[semantic-clone]: <reason>` for the whole file. Stale suppressions are noted and removed by `tsuka fix`.

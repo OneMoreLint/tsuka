@@ -1,10 +1,8 @@
 # time-in-test
 
-**Profile:** experimental · **Severity:** warning · **Category:** Tests
+**Profile:** experimental · **Severity:** warning · **Category:** Tests · **Precision:** 83% (10/12)
 
-Unit tests that read the real clock or wait for real time without fake timers.
-
-A unit test that calls `Date.now()` or `process.hrtime()`, or waits with `setTimeout` or `setInterval` and a delay, without fake timers. Such a test passes or fails with the machine's speed and the time of day. Fake timers in the file, in a setup file or in the Jest configuration silence the rule.
+Catches unit tests that read the real clock (`Date.now()`, `process.hrtime()`) or sleep with `setTimeout` / `setInterval` (delay > 0) without fake timers.
 
 ```text
 warning[time-in-test]: test/clock.test.ts uses the real clock: `Date.now`, `setTimeout`
@@ -20,28 +18,15 @@ warning[time-in-test]: test/clock.test.ts uses the real clock: `Date.now`, `setT
 
 ## When it stays silent
 
-Each case has a variant in [`tests/fixtures/time-in-test/variants/`](../../tests/fixtures/time-in-test/variants/), an edit of the reported fixture that silences the finding:
+- Fake timers enabled in the test file, in a setup file, or in Jest config, and `spyOn(Date, "now")` / `setSystemTime`.
+- Zero-delay yields, hang timeout guards (`abort`/`kill`/`reject`/`throw` or `Promise.race`), and project functions that happen to share a timer name.
+- Fixture dates (`new Date(Date.now() ± ...)`), object-literal timestamp fields (`{ ts: Date.now() }`), unique string IDs, and wide offsets (`>= 10_000` ms).
+- Helper files without `it`/`test`, E2E suites (`*.e2e.*`), generated, vendored, and support files. See [`tests/fixtures/time-in-test/variants/`](../../tests/fixtures/time-in-test/variants/).
 
-- `Date.now()` used in `new Date(Date.now() + ...)` or a unique string ID is not clock flakiness. (`date-now-fixture`)
-- End-to-end tests (`*.e2e.*`) test real processes and network I/O and cannot use fake timers. (`e2e`)
-- The file turns on fake timers. (`fake-timers`)
-- A `setTimeout` callback that aborts or rejects is a hang timeout guard, not a sleep. (`hang-guard`)
-- A test helper file with no `it` or `test` cases is not flagged. (`helper-file`)
-- The Jest configuration turns on fake timers for every test. (`jest-config`)
-- `Date.now()` used to fill an object-literal timestamp fixture field is not clock flakiness. (`object-property-timestamp`)
-- A project function with the name of a lib one is not the clock. (`own-function`)
-- A setup file, with no test cases of its own, turns on fake timers for every test. (`setup-file`)
-- Mocking `Date.now` with `spyOn(Date, "now")` controls `Date.now` without turning on fake timers. (`spy-on-date-now`)
-- A zero delay only yields to the event loop; it does not wait for time. (`zero-delay`)
-
-Like every rule, it leaves out generated and vendored files and support code such as stories, fixtures and mocks.
-
-## When the finding is wrong
-
-Every finding ends with a `legit if:` line. If it applies, keep the code and say why next to it:
+## Suppressing
 
 ```ts
-// tsuka-ignore[time-in-test]: <why the code stays>
+// tsuka-ignore[time-in-test]: measures real socket connect timeout against a local listener
 ```
 
-The comment covers the next line of code, or its own line when it follows code. `// tsuka-ignore-file[time-in-test]: <why>` covers the whole file. tsuka ignores a comment without a reason and reports one that no longer silences anything.
+Applies to the next code line (or inline after code); use `// tsuka-ignore-file[time-in-test]: <reason>` for the whole file. Stale suppressions are noted and removed by `tsuka fix`.

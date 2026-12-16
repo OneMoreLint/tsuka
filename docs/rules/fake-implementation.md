@@ -1,10 +1,8 @@
 # fake-implementation
 
-**Profile:** experimental · **Severity:** warning · **Category:** Hollow layers
+**Profile:** experimental · **Severity:** warning · **Category:** Hollow layers · **Precision:** 100% (2/2)
 
-Reachable production functions that return a constant or do nothing under a placeholder comment.
-
-A production function or method reachable from production code (or a public entry point) whose entire body is empty or returns a trivial constant (`null`, `undefined`, boolean, number, string, empty array/object, `Promise.resolve(...)`) — without reading its parameters — next to a comment that calls it a placeholder (`TODO`, `FIXME`, `for now`, `in a real implementation`, `placeholder`, `stub`, `hardcoded`, etc.).
+Catches reachable production functions and methods whose entire body is empty or returns a trivial constant (`null`, `undefined`, primitive, empty object/array, `Promise.resolve(...)`) next to a placeholder comment (`TODO`, `FIXME`, `placeholder`, `in a real implementation`, `stub`, `hardcoded`).
 
 ```text
 warning[fake-implementation]: `chargeCard` ignores `cardId`, `amount` and always returns `{ ok: true }`
@@ -20,25 +18,15 @@ warning[fake-implementation]: `chargeCard` ignores `cardId`, `amount` and always
 
 ## When it stays silent
 
-Each case has a variant in [`tests/fixtures/fake-implementation/variants/`](../../tests/fixtures/fake-implementation/variants/), an edit of the reported fixture that silences the finding:
+- Bodies that throw an error, use any parameter, or carry no placeholder comment (or an intentional no-op / unsupported comment).
+- Stand-in names (`Fake*`, `Mock*`, `Stub*`, `Noop*`, `InMemory*`, etc.) and soft `"for now"` prose when every parameter is explicitly `_`-prefixed.
+- Uncalled private stubs and stubs reached only from tests.
+- Generated, vendored, test, and support files. See [`tests/fixtures/fake-implementation/variants/`](../../tests/fixtures/fake-implementation/variants/).
 
-- Throwing an error makes an unimplemented stub fail loudly instead of silently faking success. (`fails-loudly`)
-- A comment that explains the body is an intentional no-op or unsupported operation is not a placeholder. (`intentional-noop`)
-- Without a placeholder comment, a constant return or empty body is left alone. (`no-placeholder-comment`)
-- A class or function explicitly named as a stand-in (`Fake*`, `Mock*`, `Stub*`, `Noop*`, `InMemory*`, etc.) is expected to return canned values. (`standin-class`)
-- A stub only called from tests is not reachable in production. (`test-only-stub`)
-- An unreferenced private stub is dead code, not a live fake implementation. (`uncalled-stub`)
-- Soft `"for now"` prose when every parameter is explicitly `_`-prefixed is treated as an intentional constant return. (`underscore-for-now`)
-- A body that actually uses a parameter is not a pure constant stub. (`uses-parameter`)
-
-Like every rule, it leaves out generated and vendored files and support code such as stories, fixtures and mocks.
-
-## When the finding is wrong
-
-Every finding ends with a `legit if:` line. If it applies, keep the code and say why next to it:
+## Suppressing
 
 ```ts
-// tsuka-ignore[fake-implementation]: <why the code stays>
+// tsuka-ignore[fake-implementation]: intentional no-op for the free tier
 ```
 
-The comment covers the next line of code, or its own line when it follows code. `// tsuka-ignore-file[fake-implementation]: <why>` covers the whole file. tsuka ignores a comment without a reason and reports one that no longer silences anything.
+Applies to the next code line (or inline after code); use `// tsuka-ignore-file[fake-implementation]: <reason>` for the whole file. Stale suppressions are noted and removed by `tsuka fix`.

@@ -2,9 +2,7 @@
 
 **Profile:** experimental · **Severity:** warning · **Category:** Hollow layers
 
-Classes where most public methods just forward unchanged to a single internal dependency.
-
-A concrete, undecorated class with at least 3 public instance methods where at least 70% of those methods are single-statement forwarders to the same project dependency field, passing every parameter unchanged and returning the call directly (with optional `await`). Inherited and `override` methods are counted in the denominator but never as forwarders, so adapting an interface or base class stays silent.
+Catches concrete, undecorated classes with at least 3 public instance methods where at least 70% just forward every parameter unchanged to the same internal dependency field.
 
 ```text
 warning[pass-through-layer]: `UserService` is a pass-through layer over `UserRepo`
@@ -20,25 +18,15 @@ warning[pass-through-layer]: `UserService` is a pass-through layer over `UserRep
 
 ## When it stays silent
 
-Each case has a variant in [`tests/fixtures/pass-through-layer/variants/`](../../tests/fixtures/pass-through-layer/variants/), an edit of the reported fixture that silences the finding:
+- Classes with fewer than 3 public instance methods or fewer than 70% forwarding methods, abstract classes, and decorated classes.
+- Methods that inject extra context or transform arguments, generic specializations (`UserRepo<string>`), and inherited or `override` interface/base-class adapters.
+- Anti-corruption wrappers around external library classes and public API facades hiding an internal target.
+- Generated, vendored, test, and support files. See [`tests/fixtures/pass-through-layer/variants/`](../../tests/fixtures/pass-through-layer/variants/).
 
-- Fewer than 70% of public methods forward unchanged. (`below-threshold`)
-- A decorated class (such as an injectable framework controller or service) may exist for framework wiring. (`decorated-class`)
-- Forwarding methods that pass extra context or transformed arguments are doing real work. (`extra-context-arg`)
-- Wrapping an external library class is an intentional anti-corruption layer. (`external-target`)
-- Classes with fewer than 3 public instance methods are too small to be a forwarding layer. (`fewer-than-three`)
-- Fixing a generic parameter of the wrapped dependency gives callers a narrower type. (`generic-specialization`)
-- Implementing an interface or extending a base class adapts a contract rather than adding a hollow layer. (`interface-adapter`)
-- A public API class hiding an internal dependency is an intentional facade. (`public-facade`)
-
-Like every rule, it leaves out generated and vendored files and support code such as stories, fixtures and mocks.
-
-## When the finding is wrong
-
-Every finding ends with a `legit if:` line. If it applies, keep the code and say why next to it:
+## Suppressing
 
 ```ts
-// tsuka-ignore[pass-through-layer]: <why the code stays>
+// tsuka-ignore[pass-through-layer]: public service boundary isolating callers from UserRepo
 ```
 
-The comment covers the next line of code, or its own line when it follows code. `// tsuka-ignore-file[pass-through-layer]: <why>` covers the whole file. tsuka ignores a comment without a reason and reports one that no longer silences anything.
+Applies to the next code line (or inline after code); use `// tsuka-ignore-file[pass-through-layer]: <reason>` for the whole file. Stale suppressions are noted and removed by `tsuka fix`.

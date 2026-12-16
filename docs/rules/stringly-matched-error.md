@@ -1,10 +1,8 @@
 # stringly-matched-error
 
-**Profile:** experimental · **Severity:** warning · **Category:** Overwide interfaces
+**Profile:** experimental · **Severity:** warning · **Category:** Overwide interfaces · **Precision:** 100% (7/7)
 
-Catch branches that distinguish project errors by matching message text instead of error types or codes.
-
-A production `catch` block or `.catch(...)` handler that branches on the caught error's message string (`err.message.includes(...)`, `.startsWith(...)`, `.endsWith(...)`, `===`, or `/regex/.test(err.message)`) when tsuka can trace a reachable `throw` inside the `try` block (or its call chain up to 6 hops, across files) whose literal or template error message matches that substring. Matching third-party or Node/database error messages stays silent because no matching project `throw` exists in the call graph.
+Catches production `catch` / `.catch(...)` branches that distinguish project-thrown errors by matching `err.message` text (`.includes`, `.startsWith`, `.endsWith`, `===`, `/regex/.test`) when a reachable project `throw` (up to 6 hops across files) produces matching text.
 
 ```text
 warning[stringly-matched-error]: distinguishes errors from `openSession` by matching message text `"rate limited"` with `includes`
@@ -20,24 +18,14 @@ warning[stringly-matched-error]: distinguishes errors from `openSession` by matc
 
 ## When it stays silent
 
-Each case has a variant in [`tests/fixtures/stringly-matched-error/variants/`](../../tests/fixtures/stringly-matched-error/variants/), an edit of the reported fixture that silences the finding:
+- Errors originating from external libraries, Node, or databases (no matching project `throw` in the call chain), and project throws with unrelated text.
+- Structured checks (`instanceof`, `err.code`, `err.name`) and non-branching logging of `err.message`.
+- Test files, generated, vendored, and support files. See [`tests/fixtures/stringly-matched-error/variants/`](../../tests/fixtures/stringly-matched-error/variants/).
 
-- Matching on a structured `err.code` property instead of `err.message` is resilient to message edits. (`error-code`)
-- Matching on `err.name` is structured rather than prose matching. (`error-name`)
-- Matching text that only originates from an external library (no matching project `throw` in the call chain) stays silent. (`external-error`)
-- Checking `instanceof` on a dedicated error class does not depend on message wording. (`instanceof-check`)
-- Passing `err.message` to a logger without branching on its text is not control flow. (`logging-only`)
-- Matching in a test file (such as asserting an error message) is never flagged. (`test-file`)
-- A project `throw` whose message does not match the checked substring does not link to the branch. (`unrelated-throw`)
-
-Like every rule, it leaves out generated and vendored files and support code such as stories, fixtures and mocks.
-
-## When the finding is wrong
-
-Every finding ends with a `legit if:` line. If it applies, keep the code and say why next to it:
+## Suppressing
 
 ```ts
-// tsuka-ignore[stringly-matched-error]: <why the code stays>
+// tsuka-ignore[stringly-matched-error]: legacy RPC layer forwards message text only
 ```
 
-The comment covers the next line of code, or its own line when it follows code. `// tsuka-ignore-file[stringly-matched-error]: <why>` covers the whole file. tsuka ignores a comment without a reason and reports one that no longer silences anything.
+Applies to the next code line (or inline after code); use `// tsuka-ignore-file[stringly-matched-error]: <reason>` for the whole file. Stale suppressions are noted and removed by `tsuka fix`.
