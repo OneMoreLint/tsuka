@@ -51,7 +51,7 @@ jobs:
 
       - name: Install korsai
         if: steps.korsai-cache.outputs.cache-hit != 'true'
-        run: curl -LsSf "https://github.com/OneMoreLint/korsai/releases/download/${KORSAI_VERSION}/install.sh" | sh
+        run: curl -LsSf "https://github.com/PfauLabs/korsai/releases/download/${KORSAI_VERSION}/install.sh" | sh
 
       - name: Run korsai
         run: ~/.local/share/korsai/bin/korsai check .

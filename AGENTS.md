@@ -30,7 +30,7 @@ cargo test --locked
 korsai check .
 ```
 
-- `korsai` is part of CI (pinned via `KORSAI_VERSION` in `.github/workflows/ci.yml`); install or update locally with `brew install onemorelint/tap/korsai` / `brew upgrade onemorelint/tap/korsai`.
+- `korsai` is part of CI (pinned via `KORSAI_VERSION` in `.github/workflows/ci.yml`); install or update locally with `brew install PfauLabs/tap/korsai` / `brew upgrade PfauLabs/tap/korsai`.
 - Every false-positive fix or new rule guard **must** add a regression variant (`variants/<case>.edit` and `variants/<case>.expected`) under `tests/fixtures/<rule>/`.
 - Use `just bless` (`TSUKA_BLESS=1 cargo test --locked`) only after intentional diagnostic text changes, and inspect the snapshot diff before committing.
 
@@ -49,7 +49,7 @@ When asked to cut a release:
 1. Verify `## [Unreleased]` in `CHANGELOG.md` is non-empty and accurate, and that `main` is pushed and green.
 2. Dispatch without a leading `v`:
    ```bash
-   gh workflow run release.yml --repo OneMoreLint/tsuka --ref main -f version=X.Y.Z
+   gh workflow run release.yml --repo PfauLabs/tsuka --ref main -f version=X.Y.Z
    ```
    Prereleases (`X.Y.Z-rc.1`) automatically publish as GitHub prereleases and under the npm `next` dist-tag.
 3. Wait for the run to finish without pushing to `main` (the workflow aborts if `HEAD` moves mid-build). It cuts `CHANGELOG.md`, stamps manifests, runs tests, builds all 5 targets, then commits/tags `main`, creates the GitHub Release from `CHANGELOG.md`, and publishes all 6 `@onemorelint/tsuka*` packages to npm via OIDC Trusted Publishing (no `NPM_TOKEN`).

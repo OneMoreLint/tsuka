@@ -7,9 +7,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/OneMoreLint/tsuka/releases/latest"><img src="https://img.shields.io/github/v/release/OneMoreLint/tsuka" alt="Latest release"></a>
+  <a href="https://github.com/PfauLabs/tsuka/releases/latest"><img src="https://img.shields.io/github/v/release/PfauLabs/tsuka" alt="Latest release"></a>
   <a href="https://www.npmjs.com/package/@onemorelint/tsuka"><img src="https://img.shields.io/npm/v/@onemorelint/tsuka" alt="npm version"></a>
-  <a href="https://github.com/OneMoreLint/tsuka/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/OneMoreLint/tsuka/ci.yml?label=CI" alt="CI"></a>
+  <a href="https://github.com/PfauLabs/tsuka/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/PfauLabs/tsuka/ci.yml?label=CI" alt="CI"></a>
   <a href="#getting-started"><img src="https://img.shields.io/badge/TypeScript%207-tsrs%20%C2%B7%20prebuilt-2f81f7" alt="Built on tsrs (TypeScript 7), prebuilt native binaries"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
 </p>
@@ -40,10 +40,10 @@ Ships prebuilt native binaries for **macOS** (arm64, x64), **Linux** (x64, arm64
 
 ```bash
 npm install -D @onemorelint/tsuka           # install locally as `npx tsuka`
-cargo install --git https://github.com/OneMoreLint/tsuka tsuka
+cargo install --git https://github.com/PfauLabs/tsuka tsuka
 ```
 
-Standalone archives are also attached to [GitHub Releases](https://github.com/OneMoreLint/tsuka/releases).
+Standalone archives are also attached to [GitHub Releases](https://github.com/PfauLabs/tsuka/releases).
 
 ```bash
 tsuka check path/to/pkg --only pass-through,semantic-clone
@@ -73,16 +73,16 @@ Every batch is type-checked in memory with `tsrs`; breaking edits are bisected o
 
 Every finding prints the span, `evidence`, a concrete `fix`, `legit_if`, a ready-to-paste `suppress` comment, and a line-free `fingerprint` (`--format json`) — so agents repair the architecture instead of silencing warnings.
 
-Install the [OneMoreLint agent plugin](https://github.com/OneMoreLint/agent-plugins) once for Claude Code, Codex, and Antigravity (covers `tsuka`, `korsai`, `kotachi`, and `jakiri`):
+Install the [Pfau Labs agent plugin](https://github.com/PfauLabs/agent-plugins) once for Claude Code, Codex, and Antigravity (covers `tsuka`, `korsai`, `kotachi`, and `jakiri`):
 
 ```bash
 # Claude Code
-claude plugin install onemorelint --marketplace OneMoreLint/agent-plugins
+claude plugin install onemorelint --marketplace PfauLabs/agent-plugins
 # Codex
-codex plugin marketplace add OneMoreLint/agent-plugins
+codex plugin marketplace add PfauLabs/agent-plugins
 codex plugin add onemorelint@onemorelint
 # Antigravity
-agy plugin install https://github.com/OneMoreLint/agent-plugins
+agy plugin install https://github.com/PfauLabs/agent-plugins
 ```
 
 Without the plugin, add one line to `AGENTS.md` or `CLAUDE.md`:
@@ -191,4 +191,4 @@ Adopt incrementally with `--write-baseline tsuka-baseline.json` / `--baseline ts
 
 ---
 
-Part of the **OneMoreLint** family — **tsuka** for TypeScript, [`korsai`](https://github.com/OneMoreLint/korsai) for Rust, [`kotachi`](https://github.com/OneMoreLint/kotachi) for Kotlin, and [`jakiri`](https://github.com/OneMoreLint/jakiri) for Java. See [`AGENTS.md`](AGENTS.md) for development notes and invariants. Licensed under [MIT](LICENSE).
+Part of the [Pfau Labs `#deslop` linters](https://github.com/orgs/PfauLabs/repositories?q=topic:deslop) — **tsuka** for TypeScript, [`korsai`](https://github.com/PfauLabs/korsai) for Rust, [`kotachi`](https://github.com/PfauLabs/kotachi) for Kotlin, and [`jakiri`](https://github.com/PfauLabs/jakiri) for Java. See [`AGENTS.md`](AGENTS.md) for development notes and invariants. Licensed under [MIT](LICENSE).
