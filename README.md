@@ -20,7 +20,7 @@
 
 `tsc`, Oxlint, Biome, and ESLint inspect one file at a time; Knip finds dead exports. Coding agents fail *between* files: optional parameters every caller passes non-null, copy-pasted logic with renamed locals, hollow wrappers, unreferenced config fields, and blocking sync I/O hidden behind async helpers.
 
-**tsuka** (*柄*) type-checks your whole `tsconfig.json` project in Rust on [`tsrs`](https://github.com/oxc-project/tsrs) (TypeScript 7) and proves those cross-file defects deterministically — no LLM, no flakiness, byte-identical output on every run.
+**tsuka** (*柄*) type-checks your whole `tsconfig.json` project in Rust on [`tsrs`](https://github.com/oxc-project/tsrs) (TypeScript 7) — **sub-second on 50–300 KLOC codebases** — and proves those cross-file defects deterministically with no LLM and byte-identical output.
 
 ## Getting started
 
@@ -125,14 +125,16 @@ Plus **3 `architecture`** and **10 `experimental`** rules (every rule has a page
   </picture>
 </p>
 
-Measured across **17 real-world TypeScript repositories** (**989 KLOC** of production TypeScript on `v0.3.0`), after tuning and hand-labeling **447 findings** across a 41-project corpus.
+Measured across **17 real-world TypeScript repositories** (**989 KLOC** of production TypeScript), after tuning and hand-labeling **447 findings** across a 41-project corpus.
+
+**Speed (`v0.3.1`, all 17 rules, Apple Silicon):** `valibot` (59 KLOC) **0.19s** · `continue/core` (87 KLOC) **0.22s** · `Roo-Code` (80 KLOC) **0.44s** *(with full `node_modules`)* · `outline` (286 KLOC, source-only) **0.73s**.
 
 <details>
 <summary><b>Full 17-repository corpus &amp; precision tables</b></summary>
 
 | Repository | Kind | Prod KLOC | Findings (`all`) | /KLOC | `slop` | Wall time |
 |---|---|---:|---:|---:|---:|---:|
-| [`colinhacks/zod`](https://github.com/colinhacks/zod) | reference-lib | 44.0 | 21 | 0.48 | 12 | 26.8s |
+| [`colinhacks/zod`](https://github.com/colinhacks/zod) | reference-lib | 44.0 | 21 | 0.48 | 12 | 0.30s |
 | [`sindresorhus/got`](https://github.com/sindresorhus/got) | reference-lib | 12.9 | 10 | 0.77 | 3 | 0.10s |
 | [`sindresorhus/ky`](https://github.com/sindresorhus/ky) | reference-lib | 5.4 | 1 | 0.19 | 0 | 0.02s |
 | [`pmndrs/zustand`](https://github.com/pmndrs/zustand) | reference-lib | 1.8 | 0 | 0.00 | 0 | 0.04s |

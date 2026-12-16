@@ -51,10 +51,10 @@ pub struct FileFacts {
     pub refs: Vec<Ref>,
     /// Names of properties read where no class member can be named: through `any`, an interface, a type literal
     /// or destructuring.
-    pub structural_reads: Vec<String>,
+    pub structural_reads: BTreeSet<String>,
     /// Classes and interfaces whose values are read as a whole: spread, iterated over by key, serialized or handed
     /// to code outside the project.
-    pub whole_reads: Vec<SymbolKey>,
+    pub whole_reads: BTreeSet<SymbolKey>,
     /// String literals compared with some value's `name` property.
     pub name_compares: Vec<String>,
     /// Uses of project generics with their type arguments, outside the generic's own declaration.
@@ -516,8 +516,6 @@ pub struct BodyShape {
     /// A hash of the parameters and body with locals renamed by order of appearance and other names replaced by
     /// what they resolve to.
     pub hash: u64,
-    /// The number of syntax nodes hashed.
-    pub size: u32,
     pub is_method: bool,
     pub exported: bool,
 }

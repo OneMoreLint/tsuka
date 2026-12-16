@@ -196,14 +196,12 @@ impl Extractor<'_> {
         let Some(generic) = self.generic_declaration(declaration) else {
             return;
         };
-        if ast::is_node_descendant_of(reference, generic)
-            || self.decl_key(declaration).is_none_or(|k| self.public.contains(&k))
-        {
+        let Some(target) = self.instantiation_target(reference, declaration, generic) else {
             return;
-        }
+        };
         let instance = self.checker.get_type_from_type_node_exported(reference);
         let arguments = self.checker.get_type_arguments_exported(instance).to_vec();
-        self.instantiation(reference, declaration, generic, arguments);
+        self.instantiation(reference, target, generic, arguments);
     }
 
     /// `x == null`, `x === undefined`, `typeof x === "undefined"`, `x ?? y`, `x?.y`, `x?.[y]` or `x?.()` on a
@@ -805,7 +803,7 @@ impl Extractor<'_> {
         {
             return;
         }
-        if depth == 0 && !self.cache.mark_handed_out(t) {
+        if depth == 0 && !self.cache.handed_out.insert(t) {
             return;
         }
         let parts = if flags.intersects(TypeFlags::UnionOrIntersection) {
@@ -830,7 +828,7 @@ impl Extractor<'_> {
             && let Some(&declaration) = alias.declarations().first()
             && let Some(key) = self.decl_key(declaration)
         {
-            self.push_whole_read(key);
+            self.facts.whole_reads.insert(key);
         }
         if let Some(symbol) =
             t.symbol().filter(|symbol| symbol.flags().intersects(SymbolFlags::Class | SymbolFlags::Interface))
@@ -838,7 +836,7 @@ impl Extractor<'_> {
             if let Some(&declaration) = symbol.declarations().first()
                 && let Some(key) = self.decl_key(declaration)
             {
-                self.push_whole_read(key);
+                self.facts.whole_reads.insert(key);
             }
             return;
         }
@@ -852,7 +850,7 @@ impl Extractor<'_> {
                     && let Some(var_decl) = enclosing_top_level_var(decl)
                     && let Some(key) = self.decl_key(var_decl)
                 {
-                    self.push_whole_read(key);
+                    self.facts.whole_reads.insert(key);
                     break;
                 }
             }

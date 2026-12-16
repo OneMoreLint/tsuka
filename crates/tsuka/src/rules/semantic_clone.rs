@@ -8,18 +8,11 @@ use crate::index::Index;
 
 pub(super) const RULE: &str = "semantic-clone";
 
-/// Smaller bodies match by chance or are too short to be worth sharing.
-const SMALLEST: u32 = 40;
-/// Class and object-literal methods have slightly more boilerplate than standalone functions.
-const SMALLEST_METHOD: u32 = 45;
-
 /// Clones in tests and generated code are left alone: that code is not checked.
 pub fn check(index: &Index) -> Vec<Finding> {
     let mut groups: BTreeMap<u64, Vec<&BodyShape>> = BTreeMap::new();
     for file in index.production_files() {
-        for body in
-            file.bodies.iter().filter(|body| body.size >= if body.is_method { SMALLEST_METHOD } else { SMALLEST })
-        {
+        for body in &file.bodies {
             groups.entry(body.hash).or_default().push(body);
         }
     }

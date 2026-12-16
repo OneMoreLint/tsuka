@@ -36,9 +36,6 @@ const NODE_BLOCKING: &[(&str, &str, &str, &str)] = &[
 // korsai-ignore[impl-away-from-type]: this module adds the extractor's methods for one topic
 impl Extractor<'_> {
     pub(super) fn blocking_call(&mut self, call: P<Node>) {
-        if !self.is_production() {
-            return;
-        }
         let Some(callee) = call.expression().map(ast::skip_parentheses) else {
             return;
         };

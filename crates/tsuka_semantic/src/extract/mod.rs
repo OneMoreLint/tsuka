@@ -23,68 +23,25 @@ use crate::facts::{
 use crate::{is_own_source, relative};
 
 #[derive(Default)]
-pub(super) struct CheckerCache {
-    checker_id: usize,
+struct CheckerCache {
     decl_keys: BTreeMap<P<Node>, Option<SymbolKey>>,
     nullable_param: BTreeMap<P<Node>, bool>,
     type_names: BTreeMap<P<Type>, Option<TypeName>>,
     handed_out: BTreeSet<P<Type>>,
 }
 
-impl CheckerCache {
-    const fn new() -> Self {
-        Self {
-            checker_id: 0,
-            decl_keys: BTreeMap::new(),
-            nullable_param: BTreeMap::new(),
-            type_names: BTreeMap::new(),
-            handed_out: BTreeSet::new(),
-        }
-    }
-
-    fn reset_for(&mut self, checker_id: usize) {
-        if self.checker_id != checker_id {
-            self.checker_id = checker_id;
-            self.decl_keys.clear();
-            self.nullable_param.clear();
-            self.type_names.clear();
-            self.handed_out.clear();
-        }
-    }
-
-    fn decl_key(&mut self, root: &str, declaration: P<Node>) -> Option<SymbolKey> {
-        if let Some(cached) = self.decl_keys.get(&declaration) {
-            return cached.clone();
-        }
-        let key = key_of_declaration(root, declaration);
-        self.decl_keys.insert(declaration, key.clone());
-        key
-    }
-
-    pub(super) fn nullable_param(&mut self, param: P<Node>, compute: impl FnOnce() -> bool) -> bool {
-        if let Some(&cached) = self.nullable_param.get(&param) {
-            return cached;
-        }
-        let value = compute();
-        self.nullable_param.insert(param, value);
-        value
-    }
-
-    pub(super) fn get_type_name(&self, t: P<Type>) -> Option<Option<TypeName>> {
-        self.type_names.get(&t).cloned()
-    }
-
-    pub(super) fn insert_type_name(&mut self, t: P<Type>, name: Option<TypeName>) {
-        self.type_names.insert(t, name);
-    }
-
-    pub(super) fn mark_handed_out(&mut self, t: P<Type>) -> bool {
-        self.handed_out.insert(t)
-    }
-}
-
 thread_local! {
-    static CHECKER_CACHE: Cell<CheckerCache> = const { Cell::new(CheckerCache::new()) };
+    static CHECKER_CACHE: Cell<(usize, CheckerCache)> = const {
+        Cell::new((
+            0,
+            CheckerCache {
+                decl_keys: BTreeMap::new(),
+                nullable_param: BTreeMap::new(),
+                type_names: BTreeMap::new(),
+                handed_out: BTreeSet::new(),
+            },
+        ))
+    };
 }
 
 pub(crate) fn file_facts(
@@ -95,8 +52,11 @@ pub(crate) fn file_facts(
 ) -> FileFacts {
     let checker_id = std::ptr::from_ref(&*checker) as usize;
     CHECKER_CACHE.with(|cell| {
-        let mut cache = cell.take();
-        cache.reset_for(checker_id);
+        let (mut cached_id, mut cache) = cell.take();
+        if cached_id != checker_id {
+            cached_id = checker_id;
+            cache = CheckerCache::default();
+        }
         let path = relative(root, file.file_name());
         let generated = is_generated(file) || is_generated_path(&path);
         let e2e = is_e2e_path(&path);
@@ -120,17 +80,13 @@ pub(crate) fn file_facts(
             enclosing_at: None,
             in_async: false,
             has_aliased_import: false,
-            structural_reads_set: BTreeSet::new(),
-            whole_reads_set: BTreeSet::new(),
         };
         file.as_node().for_each_child(&mut |child| {
             extractor.visit(child);
             false
         });
-        extractor.facts.structural_reads = extractor.structural_reads_set.into_iter().collect();
-        extractor.facts.whole_reads = extractor.whole_reads_set.into_iter().collect();
         let facts = extractor.facts;
-        cell.set(cache);
+        cell.set((cached_id, cache));
         facts
     })
 }
@@ -203,8 +159,6 @@ struct Extractor<'a> {
     enclosing_at: Option<Location>,
     in_async: bool,
     has_aliased_import: bool,
-    structural_reads_set: BTreeSet<String>,
-    whole_reads_set: BTreeSet<SymbolKey>,
 }
 
 impl Extractor<'_> {
@@ -225,17 +179,13 @@ impl Extractor<'_> {
     }
 
     pub(super) fn decl_key(&mut self, declaration: P<Node>) -> Option<SymbolKey> {
-        self.cache.decl_key(self.root, declaration)
+        self.cache.decl_keys.entry(declaration).or_insert_with(|| key_of_declaration(self.root, declaration)).clone()
     }
 
     pub(super) fn push_structural_read(&mut self, name: &str) {
-        if !self.structural_reads_set.contains(name) {
-            self.structural_reads_set.insert(name.to_owned());
+        if !self.facts.structural_reads.contains(name) {
+            self.facts.structural_reads.insert(name.to_owned());
         }
-    }
-
-    pub(super) fn push_whole_read(&mut self, key: SymbolKey) {
-        self.whole_reads_set.insert(key);
     }
 
     fn visit(&mut self, node: P<Node>) {
@@ -369,7 +319,7 @@ impl Extractor<'_> {
         let returns = if is_pub { None } else { self.returns(function) };
         self.body_shape(declaration, function);
         self.stub(declaration, function, stubs::StubOwner::Free);
-        if is_async_fn(function) && self.is_production() {
+        if is_async_fn(function) {
             self.record_async_callable(&key, declaration);
         }
         let decl_extent = (!is_pub || forward.is_some()).then(|| self.function_decl_extent(declaration)).flatten();
@@ -570,9 +520,7 @@ impl Extractor<'_> {
         self.mutation(callee);
         let is_prop_access = callee.kind() == Kind::PropertyAccessExpression;
         let mut callee_sym: Option<Option<P<Symbol>>> = None;
-        if let Some(from) = self.enclosing.clone()
-            && self.is_production()
-        {
+        if let Some(from) = self.enclosing.clone() {
             let target_sym = if is_prop_access {
                 callee.name().and_then(|name| self.resolve(name))
             } else {
@@ -620,7 +568,6 @@ impl Extractor<'_> {
         self.facts.calls.push(Call { callee: key, from: self.enclosing.clone(), at: self.loc(call), args, spread });
         if let Some(declaration) = declaration
             && let Some(generic) = self.generic_declaration(declaration)
-            && !ast::is_node_descendant_of(call, generic)
         {
             self.instantiate(call, declaration, generic);
         }
@@ -645,19 +592,19 @@ impl Extractor<'_> {
         else {
             return;
         };
-        if let Some(generic) = self.generic_declaration(class)
-            && !ast::is_node_descendant_of(new, generic)
-            && self.decl_key(class).is_some_and(|k| !self.public.contains(&k))
-        {
+        if let Some(generic) = self.generic_declaration(class) {
             self.instantiate(new, class, generic);
         }
     }
 
     /// Records the type arguments a call or `new` resolves to, inferred ones included.
     fn instantiate(&mut self, call: P<Node>, declaration: P<Node>, generic: P<Node>) {
+        let Some(target) = self.instantiation_target(call, declaration, generic) else {
+            return;
+        };
         let signature = self.checker.get_resolved_signature_exported(call);
         let arguments = self.checker.get_type_arguments_for_resolved_signature(signature);
-        self.instantiation(call, declaration, generic, arguments);
+        self.instantiation(call, target, generic, arguments);
     }
 
     fn arg_value(&mut self, arg: P<Node>) -> ArgValue {

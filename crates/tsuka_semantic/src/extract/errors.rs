@@ -9,9 +9,6 @@ use crate::facts::{ErrorTextCheck, SymbolKey, TextMatchMethod, ThrownError};
 // korsai-ignore[impl-away-from-type]: this module adds the extractor's methods for one topic
 impl Extractor<'_> {
     pub(super) fn throw_statement(&mut self, stmt: P<Node>) {
-        if !self.is_production() {
-            return;
-        }
         let expr = stmt.as_throw_statement().expression();
         if let Some(thrown) = self.extract_thrown(expr, stmt) {
             self.facts.thrown_errors.push(thrown);
@@ -19,9 +16,6 @@ impl Extractor<'_> {
     }
 
     pub(super) fn promise_reject_call(&mut self, call: P<Node>) {
-        if !self.is_production() {
-            return;
-        }
         let Some(callee) = call.expression().map(ast::skip_parentheses) else {
             return;
         };
@@ -39,9 +33,6 @@ impl Extractor<'_> {
     }
 
     pub(super) fn try_statement(&mut self, try_stmt: P<Node>) {
-        if !self.is_production() {
-            return;
-        }
         let data = try_stmt.as_try_statement();
         let Some(catch) = data.catch_clause else {
             return;
@@ -58,9 +49,6 @@ impl Extractor<'_> {
 
     /// Handles `someCall().catch((e) => { if (e.message.includes("...")) ... })`.
     pub(super) fn dot_catch_call(&mut self, call: P<Node>) {
-        if !self.is_production() {
-            return;
-        }
         let Some(callee) = call.expression().map(ast::skip_parentheses) else {
             return;
         };

@@ -127,20 +127,21 @@ pub fn fix(root: &Path, options: &Options, fixing: &FixOptions) -> Result<Fixed,
     let left = if kept_indices.is_empty() {
         before
     } else {
-        let (texts, verified_facts) = match verified.filter(|verified| verified.chosen == kept_indices) {
-            Some(verified) => (verified.texts, Some(verified.facts)),
+        let after_facts = match verified {
+            Some(verified) => {
+                if !fixing.dry_run {
+                    sources.write_to_disk(&verified.texts).map_err(FixError::Io)?;
+                }
+                verified.facts
+            }
             None => {
                 let draft = build_draft(&mut sources, &plan.changes, &kept_indices).map_err(FixError::Io)?;
-                (draft.texts, None)
-            }
-        };
-        if !fixing.dry_run {
-            sources.write_to_disk(&texts).map_err(FixError::Io)?;
-        }
-        let after_facts = match verified_facts {
-            Some(facts) => facts,
-            None => {
-                let overlay = if fixing.dry_run { texts } else { BTreeMap::new() };
+                let overlay = if fixing.dry_run {
+                    draft.texts
+                } else {
+                    sources.write_to_disk(&draft.texts).map_err(FixError::Io)?;
+                    BTreeMap::new()
+                };
                 tsuka_semantic::analyze_overlay(root, &sem_options, &overlay).map_err(FixError::Analysis)?
             }
         };
@@ -323,7 +324,6 @@ fn build_draft(sources: &mut Sources, changes: &[Change], chosen: &[usize]) -> R
 }
 
 struct Verified {
-    chosen: Vec<usize>,
     texts: BTreeMap<String, Option<String>>,
     facts: ProgramFacts,
 }
@@ -390,7 +390,7 @@ impl Fixer<'_> {
             )));
         }
         if let Some(facts) = facts {
-            self.verified = Some(Verified { chosen: chosen.to_vec(), texts: draft.texts, facts });
+            self.verified = Some(Verified { texts: draft.texts, facts });
         }
         Ok(None)
     }

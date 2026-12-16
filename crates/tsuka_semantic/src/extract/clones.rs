@@ -9,8 +9,9 @@ use crate::facts::BodyShape;
 /// Symbols that a function body declares and that renaming leaves the same.
 const LOCALS: SymbolFlags = SymbolFlags::Variable.union(SymbolFlags::Function).union(SymbolFlags::Class);
 
-/// Must match `semantic-clone`'s thresholds so smaller bodies skip symbol resolution and hashing.
+/// Smaller bodies match by chance or are too short to be worth sharing.
 const MIN_BODY_SIZE: u32 = 40;
+/// Class and object-literal methods have slightly more boilerplate than standalone functions.
 const MIN_METHOD_BODY_SIZE: u32 = 45;
 
 // korsai-ignore[impl-away-from-type]: this module adds the extractor's methods for one topic
@@ -19,9 +20,6 @@ impl Extractor<'_> {
     /// function and a function declaration with the same logic match. Type guards (`x is Foo`) also hash their
     /// predicate target type so two branded guards with identical runtime checks never collide.
     pub(super) fn body_shape(&mut self, declaration: P<Node>, function: P<Node>) {
-        if !self.is_production() {
-            return;
-        }
         let Some(body) = function.body() else {
             return;
         };
@@ -52,7 +50,7 @@ impl Extractor<'_> {
         let Some(key) = self.decl_key(declaration) else {
             return;
         };
-        let mut shape = Shape { function, hasher: DefaultHasher::new(), size: 0, locals: Vec::new() };
+        let mut shape = Shape { function, hasher: DefaultHasher::new(), locals: Vec::new() };
         for &param in function.parameters() {
             self.hash(&mut shape, param);
         }
@@ -80,14 +78,12 @@ impl Extractor<'_> {
             key,
             at: self.loc(declaration.name().unwrap_or(declaration)),
             hash: shape.hasher.finish(),
-            size: shape.size,
             is_method,
             exported,
         });
     }
 
     fn hash(&mut self, shape: &mut Shape, node: P<Node>) {
-        shape.size += 1;
         node.kind().hash(&mut shape.hasher);
         match node.kind() {
             Kind::Identifier | Kind::PrivateIdentifier => self.hash_name(shape, node),
@@ -155,6 +151,5 @@ fn count_nodes_capped(node: P<Node>, limit: u32, count: &mut u32) {
 struct Shape {
     function: P<Node>,
     hasher: DefaultHasher,
-    size: u32,
     locals: Vec<P<Symbol>>,
 }
