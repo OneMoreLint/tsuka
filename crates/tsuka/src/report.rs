@@ -420,10 +420,7 @@ mod tests {
         assert_eq!(finding["fixable"], false);
         assert_eq!(finding["location"]["end_column"], 54);
         assert_eq!(finding["suppress"], "// tsuka-ignore[invariant-argument]: <reason>");
-        assert_eq!(
-            finding["docs_url"],
-            "https://github.com/PfauLabs/tsuka/blob/main/docs/rules/invariant-argument.md"
-        );
+        assert_eq!(finding["docs_url"], "https://github.com/PfauLabs/tsuka/blob/main/docs/rules/invariant-argument.md");
         assert_eq!(report["notes"][0]["location"]["line"], 3);
     }
 
