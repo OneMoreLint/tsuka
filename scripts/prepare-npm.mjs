@@ -54,11 +54,12 @@ function readArgs() {
       version: { type: "string" },
       artifacts: { type: "string" },
       out: { type: "string" },
+      only: { type: "string" },
     },
   });
   if (!values.version || !values.artifacts || !values.out) {
     throw new Error(
-      "Usage: node scripts/prepare-npm.mjs --version <X.Y.Z> --artifacts <dir> --out <dir>"
+      "Usage: node scripts/prepare-npm.mjs --version <X.Y.Z> --artifacts <dir> --out <dir> [--only pkg1,pkg2]"
     );
   }
   return values;
@@ -69,9 +70,18 @@ function writeJson(filePath, data) {
 }
 
 function main() {
-  const { version, artifacts, out } = readArgs();
+  const { version, artifacts, out, only } = readArgs();
   const artifactsDir = path.resolve(artifacts);
   const outDir = path.resolve(out);
+  const onlySet = only
+    ? new Set(only.split(",").map((s) => s.trim()).filter(Boolean))
+    : null;
+  const selectedTargets = onlySet
+    ? TARGETS.filter((t) => onlySet.has(t.pkg))
+    : TARGETS;
+  if (onlySet && selectedTargets.length !== onlySet.size) {
+    throw new Error(`Unknown target in --only=${only}`);
+  }
 
   fs.rmSync(outDir, { recursive: true, force: true });
   fs.mkdirSync(outDir, { recursive: true });
@@ -87,10 +97,10 @@ function main() {
   };
 
   const builtTargets = [];
-  for (const target of TARGETS) {
+  for (const target of selectedTargets) {
     const srcBinary = path.join(artifactsDir, `bin-${target.pkg}`, target.binary);
     if (!fs.existsSync(srcBinary)) {
-      if (target.optional) {
+      if (target.optional && !onlySet) {
         console.warn(`Skipping optional target ${target.pkg} (binary not built: ${srcBinary})`);
         continue;
       }
@@ -128,14 +138,23 @@ function main() {
     writeJson(path.join(pkgDir, "package.json"), pkgJson);
   }
 
-  // Prepare the main @onemorelint/tsuka wrapper package.
+  if (onlySet) {
+    console.log(
+      `Prepared ${builtTargets.length} platform packages (${builtTargets.map((t) => t.pkg).join(", ")}) for @onemorelint/tsuka@${version} in ${outDir}`
+    );
+    return;
+  }
+
+  // Prepare the main @onemorelint/tsuka wrapper package. Always declare all platform
+  // optionalDependencies so a late-finishing macOS job can publish darwin packages
+  // afterwards without re-publishing the wrapper package.
   const mainOutDir = path.join(outDir, "tsuka");
   const mainBinDir = path.join(mainOutDir, "bin");
   fs.mkdirSync(mainBinDir, { recursive: true });
 
   mainPkg.version = version;
   mainPkg.optionalDependencies = Object.fromEntries(
-    builtTargets.map((t) => [`@onemorelint/tsuka-${t.pkg}`, version])
+    TARGETS.map((t) => [`@onemorelint/tsuka-${t.pkg}`, version])
   );
   writeJson(path.join(mainOutDir, "package.json"), mainPkg);
 
