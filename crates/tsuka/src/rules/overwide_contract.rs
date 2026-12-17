@@ -6,8 +6,6 @@ use crate::Finding;
 use crate::fix::FixOp;
 use crate::index::Index;
 
-pub(super) const RULE: &str = "overwide-contract";
-
 pub fn check(index: &Index) -> Vec<Finding> {
     let mut findings = Vec::new();
     for function in index.functions.values() {
@@ -98,7 +96,7 @@ fn param_finding(index: &Index, function: &Function, param: &Param, position: us
         }
     }
     Finding {
-        rule: RULE,
+        rule: &super::OVERWIDE_CONTRACT,
         key: key(&function.key.file, &format!("{name}({})", label.trim_matches('`'))),
         at: param.at.clone(),
         message,
@@ -117,7 +115,7 @@ fn return_finding(function: &Function, returns: &Returns) -> Finding {
         .map(|replacement| vec![FixOp::Replace(returns.at.clone(), replacement)])
         .unwrap_or_default();
     Finding {
-        rule: RULE,
+        rule: &super::OVERWIDE_CONTRACT,
         key: key(&function.key.file, &format!("{name}:return")),
         at: returns.at.clone(),
         message: format!(

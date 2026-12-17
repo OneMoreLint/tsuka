@@ -6,8 +6,6 @@ use super::{key, list_locations};
 use crate::Finding;
 use crate::index::Index;
 
-pub(super) const RULE: &str = "inert-config-field";
-
 /// Fields of configuration types (interfaces, object type aliases, classes, or Zod schemas) that production code
 /// loads/parses but never reads in production.
 pub fn check(index: &Index) -> Vec<Finding> {
@@ -94,7 +92,7 @@ pub fn check(index: &Index) -> Vec<Finding> {
                 ));
             }
             findings.push(Finding {
-                rule: RULE,
+                rule: &super::INERT_CONFIG_FIELD,
                 key: key(&cfg.key.file, &format!("{owner}.{name}")),
                 at: field.at.clone(),
                 message: format!("config field `{owner}.{name}` is loaded in production but never read"),

@@ -4,8 +4,6 @@ use super::{list_locations, list_names};
 use crate::Finding;
 use crate::index::Index;
 
-pub(super) const RULE: &str = "time-in-test";
-
 /// Test files that read the real clock or wait for real time, so they pass or fail with the machine's speed and
 /// the hour they run at. Fake timers in the file, in a setup file or in the Jest configuration silence it.
 pub fn check(index: &Index) -> Vec<Finding> {
@@ -21,7 +19,7 @@ pub fn check(index: &Index) -> Vec<Finding> {
             let first = reads.first()?;
             let calls: BTreeSet<&str> = reads.iter().map(|read| read.call).collect();
             Some(Finding {
-                rule: RULE,
+                rule: &super::TIME_IN_TEST,
                 key: file.path.clone(),
                 at: first.at.clone(),
                 message: format!("{} uses the real clock: {}", file.path, list_names(calls)),

@@ -6,8 +6,6 @@ use super::{list_locations, snippet};
 use crate::Finding;
 use crate::index::Index;
 
-pub(super) const RULE: &str = "speculative-generic";
-
 /// Fewer uses do not show that a type parameter never varies.
 const FEWEST_USES: usize = 3;
 
@@ -54,7 +52,7 @@ fn report(key: &SymbolKey, at: &Location, param: &str, argument: &str, uses: &[&
     let name = &key.name;
     let shown = snippet(argument, 60);
     Finding {
-        rule: RULE,
+        rule: &super::SPECULATIVE_GENERIC,
         key: super::key(&key.file, &format!("{name}<{param}>")),
         at: at.clone(),
         message: format!("type parameter `{param}` of `{name}` is `{shown}` in every use"),

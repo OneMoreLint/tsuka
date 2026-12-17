@@ -6,8 +6,7 @@ use serde::Serialize;
 use serde_json::json;
 use tsuka_semantic::facts::Location;
 
-use crate::rules::Severity;
-use crate::{Finding, Outcome, RULES, Rule, rule};
+use crate::{Outcome, RULES, Severity};
 
 const MAX_SNIPPET_WIDTH: usize = 120;
 const TAB_WIDTH: usize = 4;
@@ -21,11 +20,12 @@ pub fn pretty(root: &Path, outcome: &Outcome, color: bool) -> String {
 
     for finding in &outcome.findings {
         let at = &finding.at;
-        let severity = rule_of(finding).profile.severity();
+        let severity = finding.rule.profile.severity();
         let paint = if severity == Severity::Error { bold_red } else { bold_yellow };
         let gutter = at.line.to_string().len().max(2);
         let pad = " ".repeat(gutter);
-        writeln!(out, "{paint}{}[{}]{reset}{bold}: {}{reset}", severity.name(), finding.rule, finding.message).unwrap();
+        writeln!(out, "{paint}{}[{}]{reset}{bold}: {}{reset}", severity.name(), finding.rule.name, finding.message)
+            .unwrap();
         writeln!(out, "{pad}{bold_cyan}-->{reset} {}:{}:{}", at.file, at.line, at.column).unwrap();
 
         let source =
@@ -144,7 +144,7 @@ pub fn json(outcome: &Outcome) -> String {
         .findings
         .iter()
         .map(|finding| {
-            let rule = rule_of(finding);
+            let rule = finding.rule;
             JsonFinding {
                 rule: rule.name,
                 severity: rule.profile.severity().name(),
@@ -198,7 +198,7 @@ pub fn sarif(outcome: &Outcome) -> String {
         .findings
         .iter()
         .map(|finding| {
-            let rule = rule_of(finding);
+            let rule = finding.rule;
             let evidence: String = finding.evidence.iter().map(|line| format!("\nevidence: {line}")).collect();
             let at = &finding.at;
             json!({
@@ -277,11 +277,6 @@ struct Snippet {
     width: usize,
 }
 
-fn rule_of(finding: &Finding) -> &'static Rule {
-    // korsai-ignore[panic-reachable-from-pub]: every rule takes the names of its findings from its entry in `RULES`
-    rule(finding.rule).expect("findings come from known rules")
-}
-
 fn extract_snippet(source: &str, at: &Location) -> Option<Snippet> {
     let raw = source.lines().nth(at.line.checked_sub(1)? as usize)?;
     let start_char = utf16_offset_to_char_index(raw, at.column.saturating_sub(1) as usize);
@@ -357,7 +352,7 @@ fn utf16_offset_to_char_index(line: &str, utf16_col: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Finding, Note};
+    use crate::{Finding, Note, rule};
 
     fn at(line: u32, column: u32, end_column: u32) -> Location {
         Location { file: "src/api.ts".into(), line, column, end_line: line, end_column }
@@ -365,7 +360,7 @@ mod tests {
 
     fn sample() -> Outcome {
         let finding = Finding {
-            rule: "invariant-argument",
+            rule: rule("invariant-argument").unwrap(),
             key: "src/api.ts#fetchUser(retries)".into(),
             at: at(1, 39, 54),
             message: "every call of `fetchUser` passes `3` as `retries`".into(),

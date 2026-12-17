@@ -6,8 +6,6 @@ use super::{key, list_names};
 use crate::Finding;
 use crate::index::Index;
 
-pub(super) const RULE: &str = "blocking-in-async";
-
 const MAX_CALL_DEPTH: usize = 4;
 
 /// Async functions and methods that call blocking Node.js/lib APIs (`fs.readFileSync`, `execSync`, `pbkdf2Sync`,
@@ -177,7 +175,7 @@ fn report_direct(callable: &AsyncCallable, calls: &[&BlockingCall]) -> Finding {
         evidence.push("startup function: acceptable if this runs once before serving requests".to_owned());
     }
     Finding {
-        rule: RULE,
+        rule: &super::BLOCKING_IN_ASYNC,
         key: key(&callable.key.file, &callable.key.name),
         at: callable.at.clone(),
         message: format!("async `{}` calls blocking API directly: {names}", callable.key.name),
@@ -209,7 +207,7 @@ fn report_transitive(
         );
     }
     Finding {
-        rule: RULE,
+        rule: &super::BLOCKING_IN_ASYNC,
         key: key(&leaf.file, &leaf.name),
         at: first.from_at.clone().unwrap_or_else(|| first.at.clone()),
         message: format!("sync `{}` blocks the event loop via {names} when called from async code", leaf.name),

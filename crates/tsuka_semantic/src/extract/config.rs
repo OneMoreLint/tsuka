@@ -28,7 +28,6 @@ const CONFIG_SUFFIXES: &[&str] = &[
 const ZOD_PARSE_METHODS: &[&str] = &["parse", "safeParse", "parseAsync", "safeParseAsync"];
 const STRONG_CONFIG_LOADERS: &[&str] = &["cleanEnv", "cosmiconfig", "cosmiconfigSync", "convict", "dotenv"];
 
-// korsai-ignore[impl-away-from-type]: this module adds the extractor's methods for one topic
 impl Extractor<'_> {
     pub(super) fn config_interface(&mut self, interface: P<Node>) {
         if interface.flags().contains(NodeFlags::Ambient)

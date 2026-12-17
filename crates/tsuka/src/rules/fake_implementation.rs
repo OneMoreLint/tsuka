@@ -4,8 +4,6 @@ use super::{key, list_names, snippet};
 use crate::Finding;
 use crate::index::Index;
 
-pub(super) const RULE: &str = "fake-implementation";
-
 const STANDIN_PREFIXES: &[&str] =
     &["Fake", "Mock", "Stub", "Dummy", "Noop", "NoOp", "Null", "Empty", "Disabled", "InMemory", "Preview", "Test"];
 const STANDIN_SUFFIXES: &[&str] = &["Fake", "Mock", "Stub", "Noop", "NoOp", "Dummy"];
@@ -145,7 +143,7 @@ fn report(stub: &Stub, comment: &str) -> Finding {
         )
     };
     Finding {
-        rule: RULE,
+        rule: &super::FAKE_IMPLEMENTATION,
         key: key(&stub.key.file, &display_name),
         at: stub.at.clone(),
         message,

@@ -8,8 +8,6 @@ use crate::Finding;
 use crate::fix::FixOp;
 use crate::index::Index;
 
-pub(super) const RULE: &str = "unused-contract-member";
-
 /// Interfaces that classes implement. An interface no class implements describes data, and its unused members
 /// are a matter for other linters.
 pub fn check(index: &Index) -> Vec<Finding> {
@@ -87,7 +85,7 @@ fn unused_interface(
         );
     }
     Finding {
-        rule: RULE,
+        rule: &super::UNUSED_CONTRACT_MEMBER,
         key: key(&interface.key.file, name),
         at: interface.at.clone(),
         message: format!("no member of `{name}` is used through `{name}`"),
@@ -157,7 +155,7 @@ fn unused_member(index: &Index, interface: &Interface, member: &Member, classes:
         )
     };
     Finding {
-        rule: RULE,
+        rule: &super::UNUSED_CONTRACT_MEMBER,
         key: key(&interface.key.file, &format!("{contract}.{name}")),
         at: member.at.clone(),
         message: format!("`{contract}.{name}` is never used through `{contract}`"),

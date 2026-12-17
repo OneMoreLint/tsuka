@@ -8,7 +8,6 @@ use crate::facts::{
     Class, ImplementsEntry, Interface, Member, MemberKind, MethodForward, SharedObject, SymbolKey, Variable,
 };
 
-// korsai-ignore[impl-away-from-type]: this module adds the extractor's methods for one topic
 impl Extractor<'_> {
     pub(super) fn class(&mut self, class: P<Node>) {
         let (Some(key), Some(symbol)) = (self.decl_key(class), class.symbol()) else {

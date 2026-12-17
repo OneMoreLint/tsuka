@@ -7,8 +7,6 @@ use crate::Finding;
 use crate::graph;
 use crate::index::Index;
 
-pub(super) const RULE: &str = "module-cycle";
-
 /// The values one module or directory uses from another.
 struct Edge<'a> {
     symbols: BTreeSet<&'a str>,
@@ -157,7 +155,7 @@ fn report(what: &str, names: &[&str], edges: &Edges, adjacency: &[Vec<usize>], c
     let mut members: Vec<&str> = component.iter().map(|&node| names[node]).collect();
     members.sort_unstable();
     Finding {
-        rule: RULE,
+        rule: &super::MODULE_CYCLE,
         key: format!("{what}:{}", members.join(",")),
         at: weakest.first_use.clone(),
         message: format!("{what} depend on each other in a cycle: {}", path.join(" → ")),

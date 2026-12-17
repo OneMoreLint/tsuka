@@ -7,8 +7,6 @@ use crate::Finding;
 use crate::graph;
 use crate::index::Index;
 
-pub(super) const RULE: &str = "single-impl-abstraction";
-
 pub fn check(index: &Index) -> Vec<Finding> {
     let modules = Modules::new(index);
     let extended: BTreeSet<&SymbolKey> = index.interfaces.values().flat_map(|interface| &interface.extends).collect();
@@ -97,7 +95,7 @@ fn report(index: &Index, abstraction: &SymbolKey, at: &Location, class: &Class) 
         )
     };
     Finding {
-        rule: RULE,
+        rule: &super::SINGLE_IMPL_ABSTRACTION,
         key: key(&abstraction.file, name),
         at: at.clone(),
         message,

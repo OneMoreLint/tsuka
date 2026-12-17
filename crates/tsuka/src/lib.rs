@@ -8,15 +8,82 @@ mod suppress;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-pub use rules::{Profile, RULES, Rule, rule};
+pub use rules::{RULES, rule};
 pub use tsuka_semantic::Error;
 use tsuka_semantic::facts::{Location, ProgramFacts};
 
 use crate::index::Index;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Profile {
+    Slop,
+    Architecture,
+    Experimental,
+}
+
+impl Profile {
+    pub const ALL: [Profile; 3] = [Profile::Slop, Profile::Architecture, Profile::Experimental];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Profile::Slop => "slop",
+            Profile::Architecture => "architecture",
+            Profile::Experimental => "experimental",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Profile::Slop => "the rules with the highest precision on code that coding agents write",
+            Profile::Architecture => "module and state structure; disputable on idiomatic code",
+            Profile::Experimental => "rules still being tuned on the corpus; expect more false positives",
+        }
+    }
+
+    /// Findings of the `slop` rules are errors; the others are warnings.
+    pub(crate) fn severity(self) -> Severity {
+        if self == Profile::Slop { Severity::Error } else { Severity::Warning }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Severity {
+    Error,
+    Warning,
+}
+
+impl Severity {
+    pub fn name(self) -> &'static str {
+        match self {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
+        }
+    }
+}
+
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Rule {
+    pub name: &'static str,
+    pub profile: Profile,
+    pub category: &'static str,
+    pub summary: &'static str,
+}
+
+impl Rule {
+    /// The comment that silences one of its findings.
+    pub(crate) fn suppress(&self) -> String {
+        format!("// tsuka-ignore[{}]: <reason>", self.name)
+    }
+
+    pub(crate) fn docs_url(&self) -> String {
+        format!("https://github.com/PfauLabs/tsuka/blob/main/docs/rules/{}.md", self.name)
+    }
+}
+
 #[derive(Debug)]
 pub struct Finding {
-    pub rule: &'static str,
+    pub rule: &'static Rule,
     /// What the finding is about, such as `src/api.ts#fetchUser(retries)`: no line number, so the fingerprint
     /// survives edits elsewhere in the file.
     pub key: String,
@@ -33,7 +100,7 @@ impl Finding {
     pub fn fingerprint(&self) -> String {
         // FNV-1a: the standard library's hasher may change between Rust releases.
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for &byte in self.rule.as_bytes().iter().chain(b"\0").chain(self.key.as_bytes()) {
+        for &byte in self.rule.name.as_bytes().iter().chain(b"\0").chain(self.key.as_bytes()) {
             hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
         }
         format!("{hash:016x}")
@@ -113,27 +180,28 @@ pub(crate) fn evaluate(facts: &ProgramFacts, options: &Options) -> Outcome {
         .filter(|file| file.generated || file.support || excluded_path(&file.path))
         .map(|file| file.path.as_str())
         .collect();
-    let active: Vec<&Rule> = RULES.iter().filter(|rule| options.rules.contains(rule.name)).collect();
+    let active: Vec<rules::Check> =
+        rules::CHECKS.iter().filter(|(rule, _)| options.rules.contains(rule.name)).map(|(_, check)| *check).collect();
     let mut findings: Vec<Finding> = run_rules(&active, &index)
         .into_iter()
         .filter(|finding| {
             !excluded.contains(finding.at.file.as_str())
-                && (!index.in_test(&finding.at) || rules::TEST_RULES.contains(&finding.rule))
+                && (!index.in_test(&finding.at) || rules::TEST_RULES.contains(&finding.rule.name))
         })
         .collect();
-    findings.sort_by(|a, b| (&a.at, a.rule, &a.message).cmp(&(&b.at, b.rule, &b.message)));
+    findings.sort_by(|a, b| (&a.at, a.rule.name, &a.message).cmp(&(&b.at, b.rule.name, &b.message)));
     let directives =
         facts.files.iter().filter(|file| !excluded.contains(file.path.as_str())).flat_map(|file| &file.directives);
     suppress::apply(findings, directives, &options.rules)
 }
 
-fn run_rules(active: &[&Rule], index: &Index<'_>) -> Vec<Finding> {
+fn run_rules(active: &[rules::Check], index: &Index<'_>) -> Vec<Finding> {
     match active {
         [] => Vec::new(),
-        [only] => (only.check)(index),
+        [only] => only(index),
         [first, rest @ ..] => std::thread::scope(|scope| {
-            let handles: Vec<_> = rest.iter().map(|rule| scope.spawn(move || (rule.check)(index))).collect();
-            let mut findings = (first.check)(index);
+            let handles: Vec<_> = rest.iter().map(|&check| scope.spawn(move || check(index))).collect();
+            let mut findings = first(index);
             for handle in handles {
                 findings.extend(handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
             }

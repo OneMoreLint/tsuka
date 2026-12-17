@@ -4,8 +4,6 @@ use super::{key, list_locations};
 use crate::Finding;
 use crate::index::Index;
 
-pub(super) const RULE: &str = "undistinguished-error";
-
 /// Members every error has; declaring them tells nothing apart.
 const ERROR_MEMBERS: &[&str] = &["name", "message", "stack", "cause"];
 
@@ -22,7 +20,7 @@ pub fn check(index: &Index) -> Vec<Finding> {
         }
         let name = &class.key.name;
         findings.push(Finding {
-            rule: RULE,
+            rule: &super::UNDISTINGUISHED_ERROR,
             key: key(&class.key.file, name),
             at: class.at.clone(),
             message: format!("nothing tells `{name}` apart from other errors"),

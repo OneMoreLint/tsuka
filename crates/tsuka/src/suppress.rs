@@ -26,7 +26,7 @@ pub(crate) fn apply<'a>(
             let (first, last) = directive.lines;
             directive.at.file == finding.at.file
                 && (first..=last).contains(&finding.at.line)
-                && directive.rules.iter().any(|name| name == finding.rule)
+                && directive.rules.iter().any(|name| name == finding.rule.name)
         });
         match covering {
             Some((_, used)) => {
