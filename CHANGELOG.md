@@ -6,6 +6,12 @@ All notable changes to `tsuka` are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `tsuka check` no longer fails on a project without `tsconfig.json`: it falls back to an in-memory strict bundler config that includes `**/*.{ts,tsx,mts,cts}` and excludes `node_modules`, `dist`, and `build`. Entry points still come from `package.json`.
+- Errors from reading `tsconfig.json`, and type errors, now include the compiler's reason text instead of an empty message.
+- `tsuka check --help` and `tsuka fix --help` print usage and exit 0.
+
 ## [0.3.1] - 2026-12-16
 
 ### Added

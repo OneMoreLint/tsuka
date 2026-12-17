@@ -247,7 +247,7 @@ fn to_type_error(root: &str, fallback: P<SourceFile>, diagnostic: P<Diagnostic>)
         end_line: end_line as u32 + 1,
         end_column: end_column + 1,
     };
-    Some(TypeError { at, code: diagnostic.code(), message: diagnostic.message_text().to_owned() })
+    Some(TypeError { at, code: diagnostic.code(), message: diagnostic.localize() })
 }
 
 /// Whether the Jest configuration, in `package.json` or a `jest.config` file, turns fake timers on for every test.
@@ -264,6 +264,20 @@ fn fake_timers_everywhere(root: &str) -> bool {
         ["enableGlobally:true", "timers:fake", "timers:modern"].iter().any(|setting| config.contains(setting))
     })
 }
+
+/// Stands in for a missing `tsconfig.json`, so a project without one is checked as `tsc` checks a strict bundler project.
+const DEFAULT_TSCONFIG: &str = r#"{
+  "compilerOptions": {
+    "strict": true,
+    "target": "esnext",
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "allowImportingTsExtensions": true,
+    "noEmit": true
+  },
+  "include": ["**/*.ts", "**/*.tsx", "**/*.mts", "**/*.cts"],
+  "exclude": ["node_modules", "dist", "build"]
+}"#;
 
 struct ConfigHost {
     cwd: String,
@@ -285,13 +299,21 @@ fn load(root: &str, options: &Options, overlay: &BTreeMap<String, Option<String>
         tsrs_core::fast::set_enabled(true);
         tsrs_compiler::enable_lazy_dts();
     });
-    let fs: Arc<dyn FS> = if overlay.is_empty() {
-        Arc::new(bundled::wrap_fs(osvfs::fs()))
-    } else {
-        Arc::new(bundled::wrap_fs(overlay::OverlayFs::new(osvfs::fs(), root, overlay)))
+    let open_fs = |overlay: &BTreeMap<String, Option<String>>| -> Arc<dyn FS> {
+        if overlay.is_empty() {
+            Arc::new(bundled::wrap_fs(osvfs::fs()))
+        } else {
+            Arc::new(bundled::wrap_fs(overlay::OverlayFs::new(osvfs::fs(), root, overlay)))
+        }
     };
-    let host = ConfigHost { cwd: root.to_string(), fs: Arc::clone(&fs) };
     let tsconfig = tspath::combine_paths(root, &["tsconfig.json"]);
+    let mut fs = open_fs(overlay);
+    if !fs.file_exists(&tsconfig) {
+        let mut with_default = overlay.clone();
+        with_default.insert("tsconfig.json".to_owned(), Some(DEFAULT_TSCONFIG.to_owned()));
+        fs = open_fs(&with_default);
+    }
+    let host = ConfigHost { cwd: root.to_string(), fs: Arc::clone(&fs) };
     let overrides = CompilerOptions {
         checkers: options.checkers.map(|checkers| i64::try_from(checkers).unwrap_or(i64::MAX)),
         skip_lib_check: tsrs_core::Tristate::True,
@@ -299,7 +321,7 @@ fn load(root: &str, options: &Options, overlay: &BTreeMap<String, Option<String>
     };
     let (config, errors) = get_parsed_command_line_of_config_file(&tsconfig, Some(&overrides), None, &host, None);
     let Some(config) = config else {
-        let message = errors.first().map_or("cannot be read", |error| error.message_text()).to_owned();
+        let message = errors.first().map_or_else(|| "cannot be read".to_owned(), |error| error.localize());
         return Err(Error::TsConfig { path: tsconfig, message });
     };
     let compiler_host = new_compiler_host(root, fs, &bundled::default_lib_path(), None, None, None);
@@ -368,6 +390,39 @@ mod tests {
         let facts = analyze(&dir, &Options { checkers: Some(1) });
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(facts.unwrap().files.len(), 1);
+    }
+
+    #[test]
+    fn analyze_without_tsconfig_uses_default_include() {
+        let dir = std::env::temp_dir().join(format!("tsuka-no-tsconfig-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/a.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(dir.join("src/b.mts"), "export const b = 2;\n").unwrap();
+        let facts = analyze(&dir, &Options { checkers: Some(1) });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(facts.unwrap().files.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_tsconfig_error_carries_the_reason() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("tsuka-bad-tsconfig-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tsconfig = dir.join("tsconfig.json");
+        std::fs::write(&tsconfig, "{}").unwrap();
+        std::fs::set_permissions(&tsconfig, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root ignores mode bits, so the file stays readable and the premise does not hold.
+        let readable = std::fs::read(&tsconfig).is_ok();
+        let result = analyze(&dir, &Options { checkers: Some(1) });
+        let _ = std::fs::remove_dir_all(&dir);
+        if readable {
+            return;
+        }
+        match result {
+            Err(Error::TsConfig { message, .. }) => assert!(!message.trim().is_empty()),
+            other => panic!("expected Error::TsConfig, got {other:?}"),
+        }
     }
 
     #[test]
