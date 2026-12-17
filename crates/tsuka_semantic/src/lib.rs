@@ -412,10 +412,17 @@ mod tests {
         let tsconfig = dir.join("tsconfig.json");
         std::fs::write(&tsconfig, "{}").unwrap();
         std::fs::set_permissions(&tsconfig, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root ignores mode bits, so the file stays readable and the premise does not hold.
+        let readable = std::fs::read(&tsconfig).is_ok();
         let result = analyze(&dir, &Options { checkers: Some(1) });
         let _ = std::fs::remove_dir_all(&dir);
-        let error = result.err().unwrap().to_string();
-        assert!(!error.trim_end().ends_with("tsconfig.json:"), "{error}");
+        if readable {
+            return;
+        }
+        match result {
+            Err(Error::TsConfig { message, .. }) => assert!(!message.trim().is_empty()),
+            other => panic!("expected Error::TsConfig, got {other:?}"),
+        }
     }
 
     #[test]
