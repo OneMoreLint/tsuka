@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="https://github.com/PfauLabs/tsuka/releases/latest"><img src="https://img.shields.io/github/v/release/PfauLabs/tsuka" alt="Latest release"></a>
-  <a href="https://www.npmjs.com/package/@onemorelint/tsuka"><img src="https://img.shields.io/npm/v/@onemorelint/tsuka" alt="npm version"></a>
+  <a href="https://www.npmjs.com/package/@pfaulabs/tsuka"><img src="https://img.shields.io/npm/v/@pfaulabs/tsuka" alt="npm version"></a>
   <a href="https://github.com/PfauLabs/tsuka/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/PfauLabs/tsuka/ci.yml?label=CI" alt="CI"></a>
   <a href="#getting-started"><img src="https://img.shields.io/badge/TypeScript%207-tsrs%20%C2%B7%20prebuilt-2f81f7" alt="Built on tsrs (TypeScript 7), prebuilt native binaries"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
@@ -27,10 +27,10 @@
 Run directly in any TypeScript project (no Rust toolchain needed):
 
 ```bash
-npx @onemorelint/tsuka check                # lint the project (all 17 rules)
-npx @onemorelint/tsuka check --profile slop # only the 4 highest-precision rules
-npx @onemorelint/tsuka fix --dry-run        # preview mechanical fixes
-npx @onemorelint/tsuka fix                  # apply fixes, verified with tsrs
+npx @pfaulabs/tsuka check                # lint the project (all 17 rules)
+npx @pfaulabs/tsuka check --profile slop # only the 4 highest-precision rules
+npx @pfaulabs/tsuka fix --dry-run        # preview mechanical fixes
+npx @pfaulabs/tsuka fix                  # apply fixes, verified with tsrs
 ```
 
 Ships prebuilt native binaries for **macOS** (arm64, x64), **Linux** (x64, arm64 glibc), and **Windows** (x64). Works on Node 18+ against any `tsconfig.json`.
@@ -39,7 +39,7 @@ Ships prebuilt native binaries for **macOS** (arm64, x64), **Linux** (x64, arm64
 <summary><b>Other install methods &amp; CLI flags (devDependency, Nix, Cargo, JSON/SARIF, exit codes)</b></summary>
 
 ```bash
-npm install -D @onemorelint/tsuka           # install locally as `npx tsuka`
+npm install -D @pfaulabs/tsuka           # install locally as `npx tsuka`
 nix run github:PfauLabs/tsuka -- check .    # Nix flake (binary cache via pfaulabs.cachix.org)
 cargo install --git https://github.com/PfauLabs/tsuka tsuka
 ```
@@ -88,7 +88,7 @@ agy plugin install https://github.com/PfauLabs/linters-agent-plugins
 
 Without the plugin, add one line to `AGENTS.md` or `CLAUDE.md`:
 
-> After TypeScript changes, run `npx @onemorelint/tsuka check --format json` and fix what it reports (or add `// tsuka-ignore[<rule>]: <reason>` only when `legit if` holds).
+> After TypeScript changes, run `npx @pfaulabs/tsuka check --format json` and fix what it reports (or add `// tsuka-ignore[<rule>]: <reason>` only when `legit if` holds).
 
 ### Honest about real TypeScript builds
 

@@ -6,6 +6,10 @@ All notable changes to `tsuka` are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Moved the npm packages from `@onemorelint/tsuka` to `@pfaulabs/tsuka` (`npx @pfaulabs/tsuka check`).
+
 ### Fixed
 
 - `tsuka check` no longer fails on a project without `tsconfig.json`: it falls back to an in-memory strict bundler config that includes `**/*.{ts,tsx,mts,cts}` and excludes `node_modules`, `dist`, and `build`. Entry points still come from `package.json`.
