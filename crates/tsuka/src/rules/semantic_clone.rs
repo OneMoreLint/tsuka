@@ -6,8 +6,6 @@ use super::{key, list_locations};
 use crate::Finding;
 use crate::index::Index;
 
-pub(super) const RULE: &str = "semantic-clone";
-
 /// Clones in tests and generated code are left alone: that code is not checked.
 pub fn check(index: &Index) -> Vec<Finding> {
     let mut groups: BTreeMap<u64, Vec<&BodyShape>> = BTreeMap::new();
@@ -35,7 +33,7 @@ pub fn check(index: &Index) -> Vec<Finding> {
                 evidence.push(format!("other copies: {}", list_locations(others)));
             }
             findings.push(Finding {
-                rule: RULE,
+                rule: &super::SEMANTIC_CLONE,
                 key: key(&copy.key.file, &copy.key.name),
                 at: copy.at.clone(),
                 message: format!("`{}` repeats the logic of `{kept}` in {}", copy.key.name, at.file),

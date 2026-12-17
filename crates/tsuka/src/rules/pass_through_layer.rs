@@ -6,8 +6,6 @@ use super::{key, list};
 use crate::Finding;
 use crate::index::Index;
 
-pub(super) const RULE: &str = "pass-through-layer";
-
 const MIN_METHODS: usize = 3;
 const FORWARDING_PERCENT: usize = 70;
 
@@ -62,7 +60,7 @@ pub fn check(index: &Index) -> Vec<Finding> {
             let target = &target_owner.name;
             let pairs = list(forwarders.iter().map(|(from, to)| format!("`{from}` → `{target}.{to}`")));
             findings.push(Finding {
-                rule: RULE,
+                rule: &super::PASS_THROUGH_LAYER,
                 key: key(&class.key.file, owner),
                 at: class.at.clone(),
                 message: format!("`{owner}` is a pass-through layer over `{target}`"),

@@ -7,8 +7,6 @@ use crate::Finding;
 use crate::fix::FixOp;
 use crate::index::Index;
 
-pub(super) const RULE: &str = "invariant-argument";
-
 /// What a call passes for one parameter.
 #[derive(PartialEq)]
 enum Passed<'a> {
@@ -178,7 +176,7 @@ fn finding(
 ) -> Finding {
     let (file, function) = (&function.key.file, &function.key.name);
     Finding {
-        rule: RULE,
+        rule: &super::INVARIANT_ARGUMENT,
         key: key(file, &format!("{function}({})", label.trim_matches('`'))),
         at: param.at.clone(),
         message,

@@ -7,8 +7,6 @@ use crate::Finding;
 use crate::fix::FixOp;
 use crate::index::Index;
 
-pub(super) const RULE: &str = "pass-through";
-
 pub fn check(index: &Index) -> Vec<Finding> {
     let wrapped: BTreeSet<&SymbolKey> = index
         .functions
@@ -129,7 +127,7 @@ fn report(index: &Index, head: &Function) -> Option<Finding> {
     };
     let autofix = pass_through_autofix(index, head, &chain, last);
     let key = key(&head.key.file, head_name);
-    Some(Finding { rule: RULE, key, at: head.at.clone(), message, evidence, fix, legit_if, autofix })
+    Some(Finding { rule: &super::PASS_THROUGH, key, at: head.at.clone(), message, evidence, fix, legit_if, autofix })
 }
 
 fn pass_through_autofix(index: &Index, head: &Function, chain: &[&Function], last: &Forward) -> Vec<FixOp> {

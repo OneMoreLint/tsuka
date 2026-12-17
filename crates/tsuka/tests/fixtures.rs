@@ -61,7 +61,7 @@ fn render_text(outcome: &Outcome) -> String {
     let mut out = String::new();
     for finding in &outcome.findings {
         let at = &finding.at;
-        writeln!(out, "error[{}]: {}", finding.rule, finding.message).unwrap();
+        writeln!(out, "error[{}]: {}", finding.rule.name, finding.message).unwrap();
         writeln!(out, "  --> {}:{}:{}", at.file, at.line, at.column).unwrap();
         for evidence in &finding.evidence {
             writeln!(out, "   = evidence: {evidence}").unwrap();

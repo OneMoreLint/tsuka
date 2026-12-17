@@ -14,7 +14,6 @@ const MIN_BODY_SIZE: u32 = 40;
 /// Class and object-literal methods have slightly more boilerplate than standalone functions.
 const MIN_METHOD_BODY_SIZE: u32 = 45;
 
-// korsai-ignore[impl-away-from-type]: this module adds the extractor's methods for one topic
 impl Extractor<'_> {
     /// Hashes a function's parameters and body. An expression body counts as a block that returns it, so an arrow
     /// function and a function declaration with the same logic match. Type guards (`x is Foo`) also hash their

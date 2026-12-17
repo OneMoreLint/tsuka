@@ -6,7 +6,6 @@ use tsrs_core::P;
 use super::{Extractor, source_text, string_literal};
 use crate::facts::{ErrorTextCheck, SymbolKey, TextMatchMethod, ThrownError};
 
-// korsai-ignore[impl-away-from-type]: this module adds the extractor's methods for one topic
 impl Extractor<'_> {
     pub(super) fn throw_statement(&mut self, stmt: P<Node>) {
         let expr = stmt.as_throw_statement().expression();

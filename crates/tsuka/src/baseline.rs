@@ -27,7 +27,7 @@ pub(crate) fn write(path: &Path, findings: &[Finding]) -> Result<(), String> {
     let findings = findings
         .iter()
         .map(|finding| Entry {
-            rule: finding.rule.to_owned(),
+            rule: finding.rule.name.to_owned(),
             key: finding.key.clone(),
             fingerprint: finding.fingerprint(),
         })

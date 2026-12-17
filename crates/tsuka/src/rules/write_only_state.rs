@@ -5,8 +5,6 @@ use crate::Finding;
 use crate::fix::FixOp;
 use crate::index::Index;
 
-pub(super) const RULE: &str = "write-only-state";
-
 pub fn check(index: &Index) -> Vec<Finding> {
     let mut findings = Vec::new();
     for class in index.classes.values() {
@@ -81,7 +79,7 @@ fn pure_autofix(
 /// `exported` is what an entry point would have to export for the state to be read outside the project.
 fn report(key: String, name: &str, at: &Location, writes: &[&Ref], exported: &str, autofix: Vec<FixOp>) -> Finding {
     Finding {
-        rule: RULE,
+        rule: &super::WRITE_ONLY_STATE,
         key,
         at: at.clone(),
         message: format!("`{name}` is written but never read"),

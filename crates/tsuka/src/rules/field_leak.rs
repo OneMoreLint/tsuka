@@ -4,8 +4,6 @@ use super::{key, list_locations, list_names};
 use crate::Finding;
 use crate::index::Index;
 
-pub(super) const RULE: &str = "field-leak";
-
 pub fn check(index: &Index) -> Vec<Finding> {
     let mut findings = Vec::new();
     for class in index.classes.values() {
@@ -45,7 +43,7 @@ fn shared_object_leak(index: &Index, shared: &SharedObject) -> Option<Finding> {
     }
     let name = &shared.key.name;
     Some(Finding {
-        rule: RULE,
+        rule: &super::FIELD_LEAK,
         key: key(&shared.key.file, name),
         at: shared.at.clone(),
         message: format!("`{name}` is changed from other modules"),
@@ -140,7 +138,7 @@ fn class_leaks(index: &Index, class: &Class) -> Vec<Finding> {
         }
         evidence.push(format!("`{owner}` has methods that may rely on it: {}", list_names(methods.iter().copied())));
         findings.push(Finding {
-            rule: RULE,
+            rule: &super::FIELD_LEAK,
             key: key(&field.key.file, &format!("{owner}.{name}")),
             at: field.at.clone(),
             message: format!("`{owner}.{name}` is changed from outside `{owner}`"),

@@ -808,14 +808,11 @@ fn token_pos_in(file: P<SourceFile>, node: P<Node>) -> u32 {
     tsrs_scanner::skip_trivia(file.text(), node.pos().expect_source("parsed nodes have source positions"))
 }
 
-fn source_file_of(node: P<Node>) -> P<SourceFile> {
-    // korsai-ignore[panic-reachable-from-pub]: the extractor reaches nodes only through the source file it walks
-    ast::get_source_file_of_node(node).expect("nodes of a program belong to a source file")
-}
-
 /// The text of `node`, without the trivia before it.
 fn source_text(node: P<Node>) -> &'static str {
-    let file = source_file_of(node);
+    let Some(file) = ast::get_source_file_of_node(node) else {
+        return "";
+    };
     let start = token_pos_in(file, node) as usize;
     let end = (node.end().expect_source("parsed nodes have source positions") as usize).min(file.text().len());
     file.text().get(start..end).unwrap_or("")

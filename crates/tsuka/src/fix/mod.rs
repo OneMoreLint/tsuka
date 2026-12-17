@@ -169,18 +169,20 @@ fn plan(sources: &mut Sources, findings: &[Finding], notes: &[Note]) -> Result<P
     let mut ordered: Vec<&Finding> = findings.iter().filter(|finding| finding.fixable()).collect();
     ordered.sort_by(|a, b| {
         let rank = |rule: &str| FIX_ORDER.iter().position(|&name| name == rule).unwrap_or(FIX_ORDER.len());
-        rank(a.rule).cmp(&rank(b.rule)).then_with(|| (&a.at, a.rule, &a.key).cmp(&(&b.at, b.rule, &b.key)))
+        rank(a.rule.name)
+            .cmp(&rank(b.rule.name))
+            .then_with(|| (&a.at, a.rule.name, &a.key).cmp(&(&b.at, b.rule.name, &b.key)))
     });
 
     let mut proposed: Vec<(Applied, Option<Vec<TextEdit>>)> = Vec::new();
     for finding in ordered {
         let label = format!(
             "{}:{}:{}: {} `{}`",
-            finding.at.file, finding.at.line, finding.at.column, finding.rule, finding.key
+            finding.at.file, finding.at.line, finding.at.column, finding.rule.name, finding.key
         );
         let edits = plan_ops(sources, &finding.autofix)?;
         let files = edits.as_ref().map(|list| list.iter().map(|edit| edit.file.clone()).collect()).unwrap_or_default();
-        let info = Applied { rule: Some(finding.rule), at: finding.at.clone(), label, files };
+        let info = Applied { rule: Some(finding.rule.name), at: finding.at.clone(), label, files };
         proposed.push((info, edits));
     }
 
@@ -508,7 +510,7 @@ pub fn render(fixed: &Fixed) -> String {
             "tsuka: {} left that tsuka could not fix by itself; `tsuka check` lists them",
             counted(fixed.left.findings.len(), "finding")
         );
-        for (rule, count) in by_rule(fixed.left.findings.iter().map(|finding| finding.rule)) {
+        for (rule, count) in by_rule(fixed.left.findings.iter().map(|finding| finding.rule.name)) {
             let _ = writeln!(out, "  {count:>5}  {rule}");
         }
     }

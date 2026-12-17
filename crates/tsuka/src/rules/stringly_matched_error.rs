@@ -6,8 +6,6 @@ use super::{key, list_locations, snippet};
 use crate::Finding;
 use crate::index::Index;
 
-pub(super) const RULE: &str = "stringly-matched-error";
-
 const MAX_CALL_DEPTH: usize = 6;
 
 /// Production `catch` / `.catch` branches that distinguish errors thrown by project code by matching their message
@@ -153,7 +151,7 @@ fn report(check: &ErrorTextCheck, first: &ThrownError, matched: &[&ThrownError])
         ),
     };
     Finding {
-        rule: RULE,
+        rule: &super::STRINGLY_MATCHED_ERROR,
         key: key(&check.at.file, &finding_key),
         at: check.at.clone(),
         message: format!(

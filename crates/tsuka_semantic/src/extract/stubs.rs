@@ -1,7 +1,7 @@
 use tsrs_ast::{self as ast, Kind, ModifierFlags, Node};
 use tsrs_core::P;
 
-use super::{Extractor, literal, own_params, source_file_of, source_text};
+use super::{Extractor, literal, own_params, source_text};
 use crate::facts::{Stub, SymbolKey};
 
 const ROUTE_EXPORTS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
@@ -11,7 +11,6 @@ pub(super) enum StubOwner {
     Method { class: P<Node>, key: SymbolKey, inherited: bool },
 }
 
-// korsai-ignore[impl-away-from-type]: this module adds the extractor's methods for one topic
 impl Extractor<'_> {
     /// Records functions and class methods whose whole body is an empty or constant stub and that carry comments
     /// nearby (the rule decides whether any comment calls it a placeholder).
@@ -32,10 +31,11 @@ impl Extractor<'_> {
             return;
         };
         let comment_anchor = comment_anchor(declaration);
-        let comments = collect_function_comments(comment_anchor, body);
+        let text = self.file.text();
+        let comments = collect_function_comments(text, comment_anchor, body);
         let (owner_class, inherited, class_comments) = match owner {
             StubOwner::Free => (None, false, Vec::new()),
-            StubOwner::Method { class, key, inherited } => (Some(key), inherited, leading_comments(class)),
+            StubOwner::Method { class, key, inherited } => (Some(key), inherited, leading_comments(text, class)),
         };
         if comments.is_empty() && class_comments.is_empty() {
             return;
@@ -233,19 +233,15 @@ fn comment_anchor(declaration: P<Node>) -> P<Node> {
     declaration
 }
 
-fn leading_comments(node: P<Node>) -> Vec<String> {
-    let file = source_file_of(node);
-    let text = file.text();
+fn leading_comments(text: &'static str, node: P<Node>) -> Vec<String> {
     let pos = node.pos().expect_source("parsed nodes have source positions");
     tsrs_scanner::get_leading_comment_ranges(text, pos)
         .filter_map(|range| clean_comment(text.get(range.pos() as usize..range.end() as usize)?))
         .collect()
 }
 
-fn collect_function_comments(anchor: P<Node>, body: P<Node>) -> Vec<String> {
-    let file = source_file_of(anchor);
-    let text = file.text();
-    let mut out = leading_comments(anchor);
+fn collect_function_comments(text: &'static str, anchor: P<Node>, body: P<Node>) -> Vec<String> {
+    let mut out = leading_comments(text, anchor);
     // Comments inside the body: scan raw comment spans between `body`'s token start and end.
     let body_start =
         tsrs_scanner::skip_trivia(text, body.pos().expect_source("parsed nodes have source positions")) as usize;
