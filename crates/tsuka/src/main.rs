@@ -14,7 +14,8 @@ const USAGE: &str = "usage: tsuka check [<project>] [--format text|json|sarif] [
        tsuka --help | --version
 
 Checks or mechanically fixes the TypeScript project whose tsconfig.json is in
-<project>, the current directory by default.";
+<project>, the current directory by default. Without a tsconfig.json, it reads
+every .ts, .tsx, .mts and .cts file below <project> as a strict bundler project.";
 
 enum Format {
     Text,
@@ -224,6 +225,10 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Command>, Stri
             "--write-baseline" if !is_fix => write_baseline = Some(PathBuf::from(value()?)),
             "--dry-run" if is_fix && inline.is_none() => dry_run = true,
             "--allow-dirty" if is_fix && inline.is_none() => allow_dirty = true,
+            "-h" | "--help" if inline.is_none() => {
+                println!("{}", help());
+                return Ok(None);
+            }
             "--profile" => selection.profile = Some(value()?),
             "--only" => rules(&mut selection.only, value()?),
             "--ignore" => rules(&mut selection.ignore, value()?),
