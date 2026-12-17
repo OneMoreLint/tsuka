@@ -13,7 +13,7 @@ const TARGETS = [
     cpu: ["arm64"],
     binary: "tsuka",
     optional: true,
-    description: "macOS arm64 binary for @onemorelint/tsuka",
+    description: "macOS arm64 binary for @pfaulabs/tsuka",
   },
   {
     pkg: "darwin-x64",
@@ -21,7 +21,7 @@ const TARGETS = [
     cpu: ["x64"],
     binary: "tsuka",
     optional: true,
-    description: "macOS x64 binary for @onemorelint/tsuka",
+    description: "macOS x64 binary for @pfaulabs/tsuka",
   },
   {
     pkg: "linux-x64-gnu",
@@ -29,7 +29,7 @@ const TARGETS = [
     cpu: ["x64"],
     libc: ["glibc"],
     binary: "tsuka",
-    description: "Linux x64 (glibc) binary for @onemorelint/tsuka",
+    description: "Linux x64 (glibc) binary for @pfaulabs/tsuka",
   },
   {
     pkg: "linux-arm64-gnu",
@@ -37,14 +37,14 @@ const TARGETS = [
     cpu: ["arm64"],
     libc: ["glibc"],
     binary: "tsuka",
-    description: "Linux arm64 (glibc) binary for @onemorelint/tsuka",
+    description: "Linux arm64 (glibc) binary for @pfaulabs/tsuka",
   },
   {
     pkg: "win32-x64",
     os: ["win32"],
     cpu: ["x64"],
     binary: "tsuka.exe",
-    description: "Windows x64 binary for @onemorelint/tsuka",
+    description: "Windows x64 binary for @pfaulabs/tsuka",
   },
 ];
 
@@ -121,7 +121,7 @@ function main() {
     fs.copyFileSync(licensePath, path.join(pkgDir, "LICENSE"));
 
     const pkgJson = {
-      name: `@onemorelint/tsuka-${target.pkg}`,
+      name: `@pfaulabs/tsuka-${target.pkg}`,
       version,
       description: target.description,
       license: mainPkg.license,
@@ -140,12 +140,12 @@ function main() {
 
   if (onlySet) {
     console.log(
-      `Prepared ${builtTargets.length} platform packages (${builtTargets.map((t) => t.pkg).join(", ")}) for @onemorelint/tsuka@${version} in ${outDir}`
+      `Prepared ${builtTargets.length} platform packages (${builtTargets.map((t) => t.pkg).join(", ")}) for @pfaulabs/tsuka@${version} in ${outDir}`
     );
     return;
   }
 
-  // Prepare the main @onemorelint/tsuka wrapper package. Always declare all platform
+  // Prepare the main @pfaulabs/tsuka wrapper package. Always declare all platform
   // optionalDependencies so a late-finishing macOS job can publish darwin packages
   // afterwards without re-publishing the wrapper package.
   const mainOutDir = path.join(outDir, "tsuka");
@@ -154,7 +154,7 @@ function main() {
 
   mainPkg.version = version;
   mainPkg.optionalDependencies = Object.fromEntries(
-    TARGETS.map((t) => [`@onemorelint/tsuka-${t.pkg}`, version])
+    TARGETS.map((t) => [`@pfaulabs/tsuka-${t.pkg}`, version])
   );
   writeJson(path.join(mainOutDir, "package.json"), mainPkg);
 
@@ -169,16 +169,16 @@ function main() {
     .readFileSync(path.join(REPO_ROOT, "README.md"), "utf8")
     .replace(
       /(src|srcset)="(assets\/[^"]+)"/g,
-      `$1="https://raw.githubusercontent.com/OneMoreLint/tsuka/v${version}/$2"`
+      `$1="https://raw.githubusercontent.com/PfauLabs/tsuka/v${version}/$2"`
     )
     .replace(
       /\((docs\/rules\/[^)]+|AGENTS\.md|LICENSE)\)/g,
-      `(https://github.com/OneMoreLint/tsuka/blob/v${version}/$1)`
+      `(https://github.com/PfauLabs/tsuka/blob/v${version}/$1)`
     );
   fs.writeFileSync(path.join(mainOutDir, "README.md"), readme, "utf8");
 
   console.log(
-    `Prepared @onemorelint/tsuka@${version} and ${builtTargets.length} platform packages in ${outDir}`
+    `Prepared @pfaulabs/tsuka@${version} and ${builtTargets.length} platform packages in ${outDir}`
   );
 }
 

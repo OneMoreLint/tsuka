@@ -4,11 +4,11 @@
 const { spawnSync } = require("node:child_process");
 
 const PLATFORMS = {
-  "darwin-arm64": { pkg: "@onemorelint/tsuka-darwin-arm64", bin: "bin/tsuka" },
-  "darwin-x64": { pkg: "@onemorelint/tsuka-darwin-x64", bin: "bin/tsuka" },
-  "linux-x64": { pkg: "@onemorelint/tsuka-linux-x64-gnu", bin: "bin/tsuka" },
-  "linux-arm64": { pkg: "@onemorelint/tsuka-linux-arm64-gnu", bin: "bin/tsuka" },
-  "win32-x64": { pkg: "@onemorelint/tsuka-win32-x64", bin: "bin/tsuka.exe" },
+  "darwin-arm64": { pkg: "@pfaulabs/tsuka-darwin-arm64", bin: "bin/tsuka" },
+  "darwin-x64": { pkg: "@pfaulabs/tsuka-darwin-x64", bin: "bin/tsuka" },
+  "linux-x64": { pkg: "@pfaulabs/tsuka-linux-x64-gnu", bin: "bin/tsuka" },
+  "linux-arm64": { pkg: "@pfaulabs/tsuka-linux-arm64-gnu", bin: "bin/tsuka" },
+  "win32-x64": { pkg: "@pfaulabs/tsuka-win32-x64", bin: "bin/tsuka.exe" },
 };
 
 function isMuslLinux() {
@@ -55,7 +55,7 @@ function resolveBinary() {
     console.error(
       `tsuka: could not find native binary package ${entry.pkg}.\n` +
         "This usually happens if optional dependencies were skipped (e.g. --omit=optional / --no-optional).\n" +
-        "Reinstall @onemorelint/tsuka with optional dependencies enabled, or install via Cargo:\n" +
+        "Reinstall @pfaulabs/tsuka with optional dependencies enabled, or install via Cargo:\n" +
         "  cargo install --git https://github.com/PfauLabs/tsuka tsuka"
     );
     process.exit(2);
