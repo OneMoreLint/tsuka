@@ -1,6 +1,6 @@
 use tsuka_semantic::facts::{Class, RefKind};
 
-use super::{Check, OVERWIDE, key, list_locations};
+use super::{Check, OVERWIDE, key, list};
 use crate::index::Index;
 use crate::{Finding, Profile, Rule};
 
@@ -34,7 +34,7 @@ fn check(index: &Index<'_>) -> Vec<Finding> {
             at: class.at.clone(),
             message: format!("nothing tells `{name}` apart from other errors"),
             evidence: vec![
-                format!("constructed at {}", list_locations(refs.iter().map(|reference| &reference.at))),
+                format!("constructed at {}", list(refs.iter().map(|reference| &reference.at))),
                 format!(
                     "no code, tests included, checks it with `instanceof`, compares its `name`, names it in a type \
                      or reads a member of its own; `{name}` is not reachable from an entry point"

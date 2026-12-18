@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use tsuka_semantic::facts::{AsyncCallable, BlockingCall, FileFacts, SymbolKey};
 
-use super::{Check, key, list_names};
+use super::{Check, callable_key, list_names};
 use crate::index::Index;
 use crate::{Finding, Profile, Rule};
 
@@ -59,7 +59,7 @@ fn check(index: &Index<'_>) -> Vec<Finding> {
     for &file in &checked_files {
         for callable in &file.async_callables {
             if let Some(direct) = direct_by_fn.get(&callable.key) {
-                findings.push(report_direct(callable, direct));
+                findings.push(report_direct(index, callable, direct));
                 continue;
             }
             if let Some((chain, calls)) = find_transitive(&callable.key, &sync_edges, &sync_by_fn)
@@ -88,7 +88,7 @@ fn check(index: &Index<'_>) -> Vec<Finding> {
     }
     for (leaf, group) in transitive_by_leaf {
         if let Some(&first) = group.calls.first() {
-            findings.push(report_transitive(leaf, first, &group));
+            findings.push(report_transitive(index, leaf, first, &group));
         }
     }
     findings
@@ -139,9 +139,6 @@ fn find_transitive<'a, 'b>(
             let mut cursor = current;
             while let Some(&prev) = parent.get(cursor) {
                 path.push(prev);
-                if prev == root {
-                    break;
-                }
                 cursor = prev;
             }
             path.reverse();
@@ -184,7 +181,7 @@ fn format_calls(calls: &[&BlockingCall]) -> (String, String) {
     (list_names(names), alts)
 }
 
-fn report_direct(callable: &AsyncCallable, calls: &[&BlockingCall]) -> Finding {
+fn report_direct(index: &Index<'_>, callable: &AsyncCallable, calls: &[&BlockingCall]) -> Finding {
     let (names, alts) = format_calls(calls);
     let mut evidence: Vec<String> =
         calls.iter().take(3).map(|c| format!("{}: `{}` blocks the Node.js event loop", c.at, c.call)).collect();
@@ -193,7 +190,7 @@ fn report_direct(callable: &AsyncCallable, calls: &[&BlockingCall]) -> Finding {
     }
     Finding {
         rule: &RULE,
-        key: key(&callable.key.file, &callable.key.name),
+        key: callable_key(index, &callable.key),
         at: callable.at.clone(),
         message: format!("async `{}` calls blocking API directly: {names}", callable.key.name),
         evidence,
@@ -203,7 +200,7 @@ fn report_direct(callable: &AsyncCallable, calls: &[&BlockingCall]) -> Finding {
     }
 }
 
-fn report_transitive(leaf: &SymbolKey, first: &BlockingCall, group: &LeafGroup<'_>) -> Finding {
+fn report_transitive(index: &Index<'_>, leaf: &SymbolKey, first: &BlockingCall, group: &LeafGroup<'_>) -> Finding {
     let (names, alts) = format_calls(group.calls);
     let chain_str = group.shortest_chain.iter().map(|k| k.name.as_str()).collect::<Vec<_>>().join(" → ");
     let mut evidence = vec![
@@ -218,7 +215,7 @@ fn report_transitive(leaf: &SymbolKey, first: &BlockingCall, group: &LeafGroup<'
     }
     Finding {
         rule: &RULE,
-        key: key(&leaf.file, &leaf.name),
+        key: callable_key(index, leaf),
         at: first.from_at.clone(),
         message: format!("sync `{}` blocks the event loop via {names} when called from async code", leaf.name),
         evidence,

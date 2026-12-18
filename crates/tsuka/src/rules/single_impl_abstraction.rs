@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use tsuka_semantic::facts::{Class, Import, Location, RefKind, SymbolKey};
 
-use super::{Check, HOLLOW, key, list_locations};
+use super::{Check, HOLLOW, key, list};
 use crate::graph;
 use crate::index::Index;
 use crate::{Finding, Profile, Rule};
@@ -79,7 +79,7 @@ fn report(index: &Index<'_>, abstraction: &SymbolKey, at: &Location, class: &Cla
         .map(|reference| &reference.at)
         .collect();
     if !named.is_empty() {
-        evidence.push(format!("named as a type at {}", list_locations(named)));
+        evidence.push(format!("named as a type at {}", list(named)));
     }
     let (message, fix) = if is_interface {
         (

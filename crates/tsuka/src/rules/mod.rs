@@ -20,7 +20,7 @@ mod write_only_state;
 
 use std::fmt::{self, Write as _};
 
-use tsuka_semantic::facts::Location;
+use tsuka_semantic::facts::SymbolKey;
 
 use crate::index::Index;
 use crate::{Finding, Rule};
@@ -68,6 +68,22 @@ fn key(file: &str, name: impl fmt::Display) -> String {
     format!("{file}#{name}")
 }
 
+/// The key of a function or method. A class method is named `Class.method`, so methods of the same name in two
+/// classes of one file get different keys.
+fn callable_key(index: &Index<'_>, callable: &SymbolKey) -> String {
+    // A class's name comes before its members, so its owner is among the classes declared earlier in the file.
+    let owner = index
+        .classes
+        .range::<SymbolKey, _>(..callable)
+        .rev()
+        .take_while(|(class, _)| class.file == callable.file)
+        .find(|(_, class)| class.members.iter().any(|member| member.key == *callable));
+    match owner {
+        Some((class, _)) => key(&callable.file, format_args!("{}.{}", class.name, callable.name)),
+        None => key(&callable.file, &callable.name),
+    }
+}
+
 /// Source text on one line, cut to `max_len` characters so it fits in a message.
 fn snippet(text: &str, max_len: usize) -> String {
     let mut line = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -79,8 +95,9 @@ fn snippet(text: &str, max_len: usize) -> String {
 }
 
 /// Up to three items and how many more there are.
-fn list<T: fmt::Display>(items: impl ExactSizeIterator<Item = T>) -> String {
+fn list<T: fmt::Display>(items: impl IntoIterator<Item = T, IntoIter: ExactSizeIterator>) -> String {
     const SHOWN: usize = 3;
+    let items = items.into_iter();
     let total = items.len();
     let mut text = String::new();
     for (index, item) in items.take(SHOWN).enumerate() {
@@ -93,10 +110,6 @@ fn list<T: fmt::Display>(items: impl ExactSizeIterator<Item = T>) -> String {
         let _ = write!(text, ", … (+{})", total - SHOWN);
     }
     text
-}
-
-fn list_locations<'a>(locations: impl IntoIterator<Item = &'a Location, IntoIter: ExactSizeIterator>) -> String {
-    list(locations.into_iter())
 }
 
 fn list_names<'a>(names: impl IntoIterator<Item = &'a str, IntoIter: ExactSizeIterator>) -> String {
@@ -121,5 +134,61 @@ mod tests {
         for rule in RULES {
             assert!(docs.join(format!("{}.md", rule.name)).is_file(), "docs/rules/{}.md is missing", rule.name);
         }
+    }
+
+    #[test]
+    fn methods_of_the_same_name_in_one_file_get_their_own_keys() {
+        let mut source = String::from(
+            r#"import { readFileSync } from "node:fs";
+export class Users { async load() { return readFileSync("users.json"); } }
+export class Orders { async load() { return readFileSync("orders.json"); } }
+"#,
+        );
+        for class in ["Csv", "Tsv", "Ssv"] {
+            let _ = write!(
+                source,
+                r#"export class {class} {{
+  render(rows: string[][]): string {{
+    const out: string[] = [];
+    for (const row of rows) {{
+      out.push(row.map((cell) => cell.replace(/"/g, '""')).join(","));
+    }}
+    return out.join("\n");
+  }}
+}}
+"#
+            );
+        }
+        let root = std::env::temp_dir().join(format!("tsuka-callable-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("tsconfig.json"), r#"{ "compilerOptions": { "strict": true }, "include": ["src"] }"#)
+            .unwrap();
+        std::fs::write(
+            root.join("src/node.d.ts"),
+            r#"declare module "node:fs" { export function readFileSync(path: string): string; }"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("src/classes.ts"), source).unwrap();
+        let outcome = crate::check(&root, &crate::Options::default());
+        let _ = std::fs::remove_dir_all(&root);
+
+        let keys: Vec<(&str, &str)> = outcome
+            .as_ref()
+            .unwrap()
+            .findings
+            .iter()
+            .filter(|finding| matches!(finding.rule.name, "blocking-in-async" | "semantic-clone"))
+            .map(|finding| (finding.rule.name, finding.key.as_str()))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                ("blocking-in-async", "src/classes.ts#Users.load"),
+                ("blocking-in-async", "src/classes.ts#Orders.load"),
+                ("semantic-clone", "src/classes.ts#Tsv.render"),
+                ("semantic-clone", "src/classes.ts#Ssv.render"),
+            ]
+        );
     }
 }

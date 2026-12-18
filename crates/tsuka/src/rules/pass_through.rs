@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 
 use tsuka_semantic::facts::{Forward, Function, Location, SymbolKey, Target};
 
-use super::{Check, HOLLOW, key, list_locations};
+use super::{Check, HOLLOW, key, list};
 use crate::fix::FixOp;
 use crate::index::Index;
 use crate::{Finding, Profile, Rule, ends_with_ignore_ascii_case};
@@ -121,7 +121,7 @@ fn report(index: &Index<'_>, head: &Function) -> Option<Finding> {
 
     let mut evidence = vec![format!("parameter and return types are identical to those of `{call}`")];
     if !callers.is_empty() {
-        evidence.push(format!("callers: {}", list_locations(callers)));
+        evidence.push(format!("callers: {}", list(callers)));
     }
     let legit_if = match target {
         Target::Workspace(_) => format!(

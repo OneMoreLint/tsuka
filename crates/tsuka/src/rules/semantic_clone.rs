@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use tsuka_semantic::facts::BodyShape;
 
-use super::{Check, key, list_locations};
+use super::{Check, callable_key, list};
 use crate::index::Index;
 use crate::{Finding, Profile, Rule};
 
@@ -38,11 +38,11 @@ fn check(index: &Index<'_>) -> Vec<Finding> {
                 "with locals renamed, the parameters and body match `{kept}` at {at}; both use the same declarations"
             )];
             if !others.is_empty() {
-                evidence.push(format!("other copies: {}", list_locations(others)));
+                evidence.push(format!("other copies: {}", list(others)));
             }
             findings.push(Finding {
                 rule: &RULE,
-                key: key(&copy.key.file, &copy.key.name),
+                key: callable_key(index, &copy.key),
                 at: copy.at.clone(),
                 message: format!("`{}` repeats the logic of `{kept}` in {}", copy.key.name, at.file),
                 evidence,

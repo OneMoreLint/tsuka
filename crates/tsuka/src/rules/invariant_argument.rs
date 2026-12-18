@@ -3,7 +3,7 @@ use std::fmt;
 
 use tsuka_semantic::facts::{ArgValue, Call, Function, Param};
 
-use super::{Check, OVERWIDE, key, list_locations, snippet};
+use super::{Check, OVERWIDE, key, list, snippet};
 use crate::fix::FixOp;
 use crate::index::Index;
 use crate::{Finding, Profile, Rule};
@@ -201,11 +201,9 @@ fn default_overridden(
     let autofix = param
         .default
         .as_ref()
-        .and_then(|default| default.tail.as_ref())
-        .iter()
-        .copied()
-        .cloned()
+        .and_then(|default| default.tail.clone())
         .map(|tail| FixOp::Replace(tail, String::new()))
+        .into_iter()
         .collect();
     finding(
         function,
@@ -234,7 +232,7 @@ fn finding(
         at: param.at.clone(),
         message,
         evidence: vec![
-            format!("production calls: {}", list_locations(production.iter().map(|call| &call.at))),
+            format!("production calls: {}", list(production.iter().map(|call| &call.at))),
             format!(
                 "tests do not vary it; `{function}` is not reachable from an entry point and is never used as a value"
             ),
