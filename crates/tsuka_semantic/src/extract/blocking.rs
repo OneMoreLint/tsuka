@@ -99,7 +99,9 @@ fn classify_blocking(symbol: P<Symbol>) -> Option<(&'static str, &'static str)> 
     None
 }
 
-fn declared_in_module(symbol: P<Symbol>, module: &str) -> bool {
+/// Whether `symbol` is declared in Node module `module`: inside `declare module "<module>"` (or `"node:<module>"`),
+/// or in a declaration file at `<module>.d.ts` or `<module>/index.d.ts`.
+pub(super) fn declared_in_module(symbol: P<Symbol>, module: &str) -> bool {
     symbol.declarations().iter().any(|&decl| {
         let mut cur = decl.parent();
         while let Some(node) = cur {

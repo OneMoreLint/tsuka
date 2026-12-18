@@ -1,0 +1,20 @@
+A generic call whose name only spells `toml` across two words (`customLoader`) is not a TOML loader, so a type it returns is not loaded config.
+
+--- src/config.ts
+export interface AppConfig {
++++
+export interface UserPayload {
+--- src/load.ts
+import { type AppConfig, EnvConfigSchema } from "./config.js";
+
+export function start(rawJson: string, rawEnv: unknown): string {
+  const cfg = JSON.parse(rawJson) as AppConfig;
++++
+import { type UserPayload, EnvConfigSchema } from "./config.js";
+
+function customLoader<T>(raw: string): T {
+  return JSON.parse(raw) as T;
+}
+
+export function start(rawJson: string, rawEnv: unknown): string {
+  const cfg = customLoader<UserPayload>(rawJson);

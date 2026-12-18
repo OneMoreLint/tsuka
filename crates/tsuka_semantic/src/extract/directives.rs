@@ -19,7 +19,13 @@ pub(super) fn directives(path: &str, file: P<SourceFile>) -> Vec<Directive> {
     // alone before a closing brace is missed, but it precedes no code to silence.
     let mut comments = BTreeSet::new();
     collect_comments(text, file.as_node(), &mut comments);
-    let lines: Vec<&str> = text.lines().collect();
+    // Lines as `line_and_column` counts them: CR, LS and PS end a line too.
+    let starts = tsrs_scanner::get_ecma_line_starts(&*file);
+    let lines: Vec<&str> = starts
+        .iter()
+        .zip(starts.iter().skip(1).map(|&next| next as usize).chain([text.len()]))
+        .map(|(&start, end)| text.get(start as usize..end).unwrap_or_default())
+        .collect();
     comments
         .into_iter()
         .filter_map(|(pos, end)| {
@@ -38,8 +44,8 @@ pub(super) fn directives(path: &str, file: P<SourceFile>) -> Vec<Directive> {
             let scope = match parsed.scope {
                 Scope::File => DirectiveScope::File,
                 Scope::Lines => {
-                    let code_before =
-                        !text.get(..pos as usize)?.rsplit('\n').next().unwrap_or_default().trim().is_empty();
+                    let line_start = starts.get((line as usize).saturating_sub(1)).map_or(0, |&start| start as usize);
+                    let code_before = !text.get(line_start..pos as usize)?.trim().is_empty();
                     let (first, last) = covered_lines(&lines, code_before, line, end_line);
                     DirectiveScope::Lines(first..=last)
                 }
@@ -85,6 +91,10 @@ fn parse(body: &str) -> Option<ParsedDirective> {
         Some(rest) => (Scope::File, rest),
         None => (Scope::Lines, rest),
     };
+    // A longer word such as `tsuka-ignored` is prose.
+    if rest.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+        return None;
+    }
     let (rules, rest) = match rest.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
         Some((names, rest)) => {
             let mut rules: Vec<String> =
@@ -118,7 +128,10 @@ fn covered_lines(lines: &[&str], code_before: bool, line: u32, end_line: u32) ->
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
+    use crate::{FileOverride, Options, analyze_overlay};
 
     #[test]
     fn parses_rules_scope_and_reason() {
@@ -137,6 +150,23 @@ mod tests {
         assert_eq!(parsed.reason.as_deref(), Some("why"));
 
         assert!(parse("see tsuka-ignore in the README").is_none());
+        assert!(parse("tsuka-ignored until the migration lands").is_none());
+        assert!(parse("tsuka-ignore-files[module-cycle]: typo").is_none());
+        assert!(parse("tsuka-ignore-next-line").is_some());
+    }
+
+    #[test]
+    fn counts_lines_as_ecmascript_does() {
+        let dir = crate::tests::TempDir::new("directive-line-breaks");
+        let source = "export const a = \"\u{2028}\";\r\n// tsuka-ignore[x]: y\r\nexport const b = 1;\r// tsuka-ignore[x]: z\rexport const c = 2;\r\n";
+        let overlay = BTreeMap::from([
+            ("tsconfig.json".to_owned(), FileOverride::Replace(r#"{ "include": ["src"] }"#.to_owned())),
+            ("src/a.ts".to_owned(), FileOverride::Replace(source.to_owned())),
+        ]);
+        let facts = analyze_overlay(dir.path(), &Options { checkers: Some(1) }, &overlay).unwrap();
+        let file = facts.files.iter().find(|file| file.path == "src/a.ts").unwrap();
+        let scopes: Vec<_> = file.directives.iter().map(|directive| directive.scope.clone()).collect();
+        assert_eq!(scopes, [DirectiveScope::Lines(4..=4), DirectiveScope::Lines(6..=6)]);
     }
 
     #[test]

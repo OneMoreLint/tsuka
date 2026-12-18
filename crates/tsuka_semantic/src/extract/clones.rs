@@ -24,10 +24,8 @@ impl Extractor<'_> {
         };
         let is_method = declaration.kind() == Kind::MethodDeclaration;
         let min_size = if is_method { MIN_METHOD_BODY_SIZE } else { MIN_BODY_SIZE };
-        let predicate_target = function
-            .type_node()
-            .filter(|node| node.kind() == Kind::TypePredicate)
-            .and_then(|node| node.as_type_predicate_node().type_());
+        let predicate = function.type_node().filter(|node| node.kind() == Kind::TypePredicate);
+        let predicate_target = predicate.and_then(|node| node.as_type_predicate_node().type_());
         let mut count = 0u32;
         for &param in function.parameters() {
             count_nodes_capped(param, min_size, &mut count);
@@ -53,9 +51,7 @@ impl Extractor<'_> {
         for &param in function.parameters() {
             self.hash(&mut shape, param);
         }
-        if let Some(return_type) = function.type_node()
-            && return_type.kind() == Kind::TypePredicate
-        {
+        if predicate.is_some() {
             Kind::TypePredicate.hash(&mut shape.hasher);
             if let Some(target) = predicate_target {
                 self.hash(&mut shape, target);
@@ -96,6 +92,12 @@ impl Extractor<'_> {
             | Kind::TemplateHead
             | Kind::TemplateMiddle
             | Kind::TemplateTail => source_text(node).hash(&mut shape.hasher),
+            // By words, so that reflowing the text does not tell two copies apart.
+            Kind::JsxText => {
+                for word in node.as_jsx_text().text().split_whitespace() {
+                    word.hash(&mut shape.hasher);
+                }
+            }
             _ => {}
         }
         node.for_each_child(&mut |child| {

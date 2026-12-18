@@ -1,0 +1,1 @@
++ error[semantic-clone]: `StoredBanner` repeats the logic of `SavedBanner` in src/ui/banners.tsx

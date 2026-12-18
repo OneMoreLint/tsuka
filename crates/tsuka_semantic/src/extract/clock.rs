@@ -1,6 +1,7 @@
 use tsrs_ast::{self as ast, Kind, Node, Symbol};
 use tsrs_core::P;
 
+use super::blocking::declared_in_module;
 use super::{Extractor, declared_in_libs, member_or_ident, owner_name, static_member_names, string_literal};
 use crate::facts::ClockRead;
 
@@ -44,9 +45,7 @@ impl Extractor<'_> {
 /// a guard that fails a hanging test or a timeout raced against the real work.
 fn waits(call: P<Node>, timer: &str, symbol: P<Symbol>) -> bool {
     // `setTimeout(ms)` from `timers/promises` takes the delay first.
-    let promised = symbol.declarations().iter().any(|&declaration| {
-        ast::get_source_file_of_node(declaration).is_some_and(|file| file.file_name().contains("timers/promises"))
-    });
+    let promised = declared_in_module(symbol, "timers/promises");
     let Some(delay) = call.arguments().get(usize::from(!promised)).map(|&delay| ast::skip_parentheses(delay)) else {
         return false;
     };
@@ -224,5 +223,38 @@ fn root_name(callee: P<Node>) -> Option<&'static str> {
             Kind::PropertyAccessExpression | Kind::CallExpression => at = at.expression()?,
             _ => return None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use crate::{FileOverride, Options, analyze_overlay};
+
+    #[test]
+    fn promised_set_timeout_takes_the_delay_first() {
+        let dir = crate::tests::TempDir::new("promised-timeout");
+        let overlay = BTreeMap::from([
+            ("tsconfig.json".to_owned(), FileOverride::Replace(r#"{ "include": ["src"] }"#.to_owned())),
+            (
+                "src/timers.d.ts".to_owned(),
+                FileOverride::Replace(
+                    r#"declare module "node:timers/promises" { export function setTimeout(ms: number): Promise<void>; }"#
+                        .to_owned(),
+                ),
+            ),
+            (
+                "src/a.test.ts".to_owned(),
+                FileOverride::Replace(
+                    "import { setTimeout } from 'node:timers/promises';\nexport async function settle() { await setTimeout(50); }\n"
+                        .to_owned(),
+                ),
+            ),
+        ]);
+        let facts = analyze_overlay(dir.path(), &Options { checkers: Some(1) }, &overlay).unwrap();
+        let file = facts.files.iter().find(|file| file.path == "src/a.test.ts").unwrap();
+        let calls: Vec<_> = file.clock_reads.iter().map(|read| read.call).collect();
+        assert_eq!(calls, ["setTimeout"]);
     }
 }
