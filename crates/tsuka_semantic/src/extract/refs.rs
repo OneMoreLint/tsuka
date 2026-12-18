@@ -532,6 +532,11 @@ impl Extractor<'_> {
             return;
         };
         let data = element.as_binding_element();
+        // `{ a, ...rest }` copies every other property, like a spread; `rest` names no property.
+        if data.dot_dot_dot_token().is_some() {
+            self.whole_read(pattern);
+            return;
+        }
         if let Some(name) = data.property_name().or(data.name())
             && matches!(name.kind(), Kind::Identifier | Kind::StringLiteral)
         {
