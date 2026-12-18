@@ -11,7 +11,12 @@ All notable changes to `tsuka` are documented here. The format follows
 - `exclude_paths` entries that name a directory (`src/legacy` or `src/legacy/`) now exclude everything below it, as tsconfig `exclude` does. Globs whose last segment has a wildcard behave as before.
 - An empty `only` list (`--only ""`, `only = []`) is now an error (exit 2). Before, tsuka ran no rules and reported success.
 - `tsuka fix` refuses to edit files git does not track unless `--allow-dirty` is passed, and writes nothing if a file it is about to edit changed on disk during the run.
-- `blocking-in-async` and `semantic-clone` key class methods as `file#Class.method`, so two methods with the same name in one file get separate fingerprints. Baselined method findings of these two rules show up again until you rewrite the baseline.
+- `blocking-in-async` and `semantic-clone` name class methods `Class.method` in keys and messages, so two methods with the same name in one file get separate fingerprints. Baselined method findings of these two rules show up again until you rewrite the baseline.
+- `stringly-matched-error` keys now include the function that checks the message and qualify method producers as `Class.method`. Two checks of the same text in one file used to share a fingerprint. Baselined findings of this rule show up again until you rewrite the baseline.
+- Members declared with quoted or numeric names (`'foo': string`, `"clear"(): void`) are keyed and named without quotes, so they match reads of `foo` in `unused-contract-member`, `write-only-state` and `undistinguished-error`.
+- Findings that tie on location, rule and message are ordered by key.
+- `tsuka fix` reports a fix as left unchanged when another fix deletes only some of its lines. Before, such a fix could end up half applied.
+- A project without `tsconfig.json` and without TypeScript files now fails with an error that says so, instead of one about `tsconfig.json`.
 
 ### Fixed
 
@@ -30,6 +35,17 @@ All notable changes to `tsuka` are documented here. The format follows
 - SARIF `artifactLocation.uri` is percent-encoded, so paths with spaces, `#`, `%` or non-ASCII characters are valid URIs.
 - `tsuka fix` no longer drops a deletion that starts where a smaller edit starts, no longer deletes code that sits before a block comment above the declaration it removes, and normalizes CRLF in replacement text.
 - tsuka no longer panics (exit 101) when it writes an error message to a closed stderr pipe.
+- `tsuka fix` and `--write-baseline` write files atomically, through a temporary file renamed over the target. Symlinks and permissions are kept.
+- `tsuka fix` keeps each line's own ending (LF, CRLF or lone CR) instead of rewriting a mixed file to all CRLF or all LF.
+- `tsuka fix` no longer stops on a non-UTF-8 file that has a TypeScript error but gets no edit.
+- `invariant-argument` treats `= { }` and `= {}` the same, so a spaced empty default is no longer reported as never used and still marks a DI bag.
+- `fake-implementation` no longer misses stubs whose parameters are all destructured.
+- `blocking-in-async` and `time-in-test` catch lib functions that another module re-exports under a different name.
+- `/* tsuka-ignore[…]: … */ code();` silences its own line, and a directive above a multi-line decorator covers the declaration below it. Misspelled forms such as `tsuka-ignore-files[…]` get a note again.
+- A malformed `package.json` in a nested package no longer aborts the analysis; a malformed root `package.json` is still an error.
+- On case-insensitive file systems, files imported through a differently cased path to the project are analyzed as project files.
+- SARIF uses `file://` URIs for files outside the project root.
+- `--baseline=<path>` and other `--flag=<value>` forms accept non-UTF-8 paths on Unix.
 
 ## [0.3.2] - 2026-12-17
 
