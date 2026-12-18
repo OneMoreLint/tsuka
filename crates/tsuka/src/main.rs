@@ -78,6 +78,7 @@ fn main() -> ExitCode {
     let command = match parse(std::env::args_os().skip(1)) {
         Ok(command) => command,
         Err(error) => {
+            // Not `eprintln!`: it panics when stderr is a closed pipe, and the exit code must stay 2.
             let _ = writeln!(std::io::stderr(), "tsuka: {error}\n\n{USAGE}");
             return ExitCode::from(2);
         }
@@ -149,7 +150,6 @@ fn run_fix(command: &FixCommand) -> Result<ExitCode, String> {
 }
 
 /// Writes `output` to stdout; a reader that stops early (such as `tsuka check | head`) closes the pipe without error.
-/// Messages to stderr likewise go through `writeln!` rather than `eprintln!`, which panics on a closed pipe.
 fn write_stdout(output: &str) -> Result<(), String> {
     let mut stdout = std::io::stdout().lock();
     if let Err(error) = stdout.write_all(output.as_bytes()).and_then(|()| stdout.flush())
