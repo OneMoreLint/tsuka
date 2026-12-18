@@ -172,8 +172,7 @@ pub fn check(root: &Path, options: &Options) -> Result<Outcome, Error> {
 
 pub(crate) fn evaluate(facts: &ProgramFacts, options: &Options) -> Outcome {
     let index = Index::new(facts);
-    let exclude_globs: Vec<Vec<&str>> =
-        options.exclude_paths.iter().map(|glob| glob.trim_start_matches("./").split('/').collect()).collect();
+    let exclude_globs: Vec<Vec<&str>> = options.exclude_paths.iter().map(|glob| split_glob(glob)).collect();
     let excluded_path = |path: &str| exclude_globs.iter().any(|glob| glob_segments_match(glob, path));
     // Facts from tests, support files and generated code inform the rules, but only the test rules check tests,
     // and nothing checks generated or support code (stories, fixtures, mocks, benchmarks, examples).
@@ -223,6 +222,18 @@ fn run_rules(active: &[rules::Check], index: &Index<'_>, checkers: Option<usize>
         }
         findings
     })
+}
+
+/// Splits an `exclude_paths` glob into segments. A glob that names a directory, with a trailing `/` or no wildcard in
+/// its last segment, also matches everything below it, as in `tsconfig.json` `exclude`.
+fn split_glob(glob: &str) -> Vec<&str> {
+    let glob = glob.trim_start_matches("./");
+    let (glob, directory) = glob.strip_suffix('/').map_or((glob, false), |dir| (dir, true));
+    let mut segments: Vec<&str> = glob.split('/').collect();
+    if directory || segments.last().is_some_and(|last| !last.contains(['*', '?'])) {
+        segments.push("**");
+    }
+    segments
 }
 
 /// Matches a `/`-separated path against a pre-split glob: `*` and `?` stay within one segment, `**` spans any
@@ -308,8 +319,7 @@ pub(crate) fn ends_with_ignore_ascii_case(text: &str, suffix: &str) -> bool {
 
 #[cfg(test)]
 fn glob_match(glob: &str, path: &str) -> bool {
-    let glob: Vec<&str> = glob.trim_start_matches("./").split('/').collect();
-    glob_segments_match(&glob, path)
+    glob_segments_match(&split_glob(glob), path)
 }
 
 #[cfg(test)]
@@ -327,6 +337,18 @@ mod tests {
         assert!(glob_match("src/?.ts", "src/a.ts"));
         assert!(glob_match("./src/*.ts", "src/a.ts"));
         assert!(glob_match("././src/*.ts", "src/a.ts"));
+    }
+
+    #[test]
+    fn globs_naming_a_directory_match_what_is_below_it() {
+        assert!(glob_match("src/legacy", "src/legacy/a/b.ts"));
+        assert!(glob_match("src/legacy/", "src/legacy/a.ts"));
+        assert!(glob_match("**/__generated__", "src/api/__generated__/client.ts"));
+        assert!(glob_match("src/old.ts", "src/old.ts"));
+        assert!(!glob_match("src/legacy", "src/legacy-v2/a.ts"));
+        assert!(glob_match("src/*/", "src/a/b.ts"));
+        assert!(!glob_match("src/*", "src/a/b.ts"));
+        assert!(!glob_match("**/*.gen.ts", "src/a.ts"));
     }
 
     #[test]

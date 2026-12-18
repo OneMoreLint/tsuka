@@ -197,4 +197,13 @@ mod tests {
         assert_eq!(shortest_path(&adj, 0, 4, |_| true), Some(vec![0, 1, 2, 3, 4]));
         assert_eq!(shortest_path(&adj, 0, 4, |n| n != 2), None);
     }
+
+    #[test]
+    fn long_chains_do_not_overflow_the_stack() {
+        let count = 200_000;
+        let ring: Vec<Vec<usize>> = (0..count).map(|node| vec![(node + 1) % count]).collect();
+        assert_eq!(cycles(&ring), vec![(0..count).collect::<Vec<_>>()]);
+        assert!(can_reach(&ring, 1, 0));
+        assert_eq!(shortest_path(&ring, 0, count - 1, |_| true).map(|path| path.len()), Some(count));
+    }
 }
