@@ -39,6 +39,19 @@ fn allow_dirty() -> FixOptions {
     FixOptions { dry_run: false, allow_dirty: true, baselined: BTreeSet::new() }
 }
 
+fn git(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"])
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?} failed");
+}
+
 #[test]
 fn overwide_contract_fixes_params_returns_cleanups_and_preserves_crlf() {
     let dir = scratch("overwide-contract");
@@ -74,14 +87,24 @@ fn overwide_contract_fixes_params_returns_cleanups_and_preserves_crlf() {
                 "src/crlf.ts",
                 "export function badge(name: string | null): string {\r\n  return name ?? \"anon\";\r\n}\r\n",
             ),
+            // U+2028 ends a line for TypeScript, so the finding below it sits on line 3.
+            (
+                "src/separator.ts",
+                "export const separator = \"\u{2028}\";\n\
+                 export function label(name: string | null): string {\n\
+                 \x20 return name ?? \"anon\";\n\
+                 }\n",
+            ),
             (
                 "src/main.ts",
                 "import { greet, requireUser, shout, type User } from \"./users.js\";\n\
                  import { badge } from \"./crlf.js\";\n\
+                 import { label } from \"./separator.js\";\n\
                  \n\
                  const ada: User = { id: \"1\", name: \"Ada\" };\n\
                  const bob: User = { id: \"2\", name: \"Bob\" };\n\
-                 console.log(greet(ada, \"!\"), greet(bob, \"?\"), requireUser(\"1\"), shout(\"a\"), shout(\"b\"), badge(\"a\"), badge(\"b\"));\n",
+                 console.log(greet(ada, \"!\"), greet(bob, \"?\"), requireUser(\"1\"), shout(\"a\"), shout(\"b\"), badge(\"a\"), badge(\"b\"));\n\
+                 console.log(label(\"a\"), label(\"b\"));\n",
             ),
         ],
     );
@@ -90,7 +113,7 @@ fn overwide_contract_fixes_params_returns_cleanups_and_preserves_crlf() {
     assert!(fixed.broken.is_empty(), "broken: {:?}", fixed.broken);
     assert!(fixed.unmatched.is_empty(), "unmatched: {:?}", fixed.unmatched);
     assert!(fixed.left.findings.is_empty(), "left: {:?}", fixed.left.findings);
-    assert_eq!(fixed.applied.len(), 5);
+    assert_eq!(fixed.applied.len(), 6);
 
     let users = fs::read_to_string(dir.join("src/users.ts")).unwrap();
     assert!(users.contains("export function requireUser(id: string): User {"));
@@ -102,6 +125,9 @@ fn overwide_contract_fixes_params_returns_cleanups_and_preserves_crlf() {
 
     let crlf = fs::read_to_string(dir.join("src/crlf.ts")).unwrap();
     assert_eq!(crlf, "export function badge(name: string): string {\r\n  return name;\r\n}\r\n");
+
+    let separator = fs::read_to_string(dir.join("src/separator.ts")).unwrap();
+    assert!(separator.contains("export function label(name: string): string {\n  return name;\n}"), "{separator}");
 }
 
 #[test]
@@ -327,6 +353,10 @@ fn invariant_argument_removes_only_typed_overridden_defaults() {
     let api = fs::read_to_string(dir.join("src/api.ts")).unwrap();
     assert!(api.contains("export function format(value: number, unit: string): string {"));
     assert!(api.contains("export function untyped(value: number, unit = \"ms\"): string {"));
+
+    let again = fix(&dir, &options, &allow_dirty()).unwrap();
+    assert!(again.applied.is_empty() && again.broken.is_empty() && again.unmatched.is_empty());
+    assert_eq!(fs::read_to_string(dir.join("src/api.ts")).unwrap(), api);
 }
 
 #[test]
@@ -467,30 +497,9 @@ fn cli_supports_dry_run_git_clean_check_baseline_and_check_hints() {
     let _ = fs::remove_file(&baseline);
 
     // Initialize a git repo: dirty tree fails without `--allow-dirty`, clean tree succeeds.
-    let git = |args: &[&str]| {
-        Command::new("git")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .arg("-C")
-            .arg(&dir)
-            .args(args)
-            .status()
-            .unwrap()
-            .success()
-    };
-    assert!(git(&["init", "-q"]));
-    assert!(git(&["add", "."]));
-    assert!(git(&[
-        "-c",
-        "user.name=test",
-        "-c",
-        "user.email=test@example.com",
-        "-c",
-        "commit.gpgsign=false",
-        "commit",
-        "-qm",
-        "init",
-    ]));
+    git(&dir, &["init", "-q"]);
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "init"]);
 
     // An untracked subdirectory inside a git repo must also be refused without `--allow-dirty`.
     let untracked_sub = dir.join("untracked-pkg");
@@ -557,4 +566,32 @@ fn preserves_clean_fixes_alongside_preexisting_ts_error_and_rejects_ts1016() {
     let api = fs::read_to_string(dir.join("src/api.ts")).unwrap();
     assert!(api.contains("export function greet(name: string): string {"));
     assert!(api.contains("export function format(prefix?: string, suffix?: string): string {"));
+}
+
+#[test]
+fn refuses_to_edit_files_git_does_not_track() {
+    let dir = scratch("untracked-file");
+    write_files(
+        &dir,
+        &[
+            ("tsconfig.json", TSCONFIG),
+            ("src/main.ts", "import { badge } from \"./new.js\";\nconsole.log(badge(\"a\"), badge(\"b\"));\n"),
+        ],
+    );
+    git(&dir, &["init", "-q"]);
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "init"]);
+    let source = "export function badge(name: string | null): string {\n  return name ?? \"anon\";\n}\n";
+    write_files(&dir, &[("src/new.ts", source)]);
+
+    let clean = FixOptions { dry_run: false, allow_dirty: false, baselined: BTreeSet::new() };
+    let refused = fix(&dir, &Options::default(), &clean).unwrap_err().to_string();
+    assert!(refused.contains("git does not track") && refused.contains("src/new.ts"), "{refused}");
+    assert_eq!(fs::read_to_string(dir.join("src/new.ts")).unwrap(), source);
+
+    git(&dir, &["add", "src/new.ts"]);
+    git(&dir, &["commit", "-qm", "add"]);
+    let fixed = fix(&dir, &Options::default(), &clean).unwrap();
+    assert_eq!(fixed.applied.len(), 1);
+    assert!(fs::read_to_string(dir.join("src/new.ts")).unwrap().contains("badge(name: string): string"));
 }
