@@ -78,14 +78,14 @@ fn main() -> ExitCode {
     let command = match parse(std::env::args_os().skip(1)) {
         Ok(command) => command,
         Err(error) => {
-            eprintln!("tsuka: {error}\n\n{USAGE}");
+            let _ = writeln!(std::io::stderr(), "tsuka: {error}\n\n{USAGE}");
             return ExitCode::from(2);
         }
     };
     match run(command) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("tsuka: {error}");
+            let _ = writeln!(std::io::stderr(), "tsuka: {error}");
             ExitCode::from(2)
         }
     }
@@ -119,7 +119,8 @@ fn run_check(command: &CheckCommand) -> Result<ExitCode, String> {
     if let Some(path) = &command.write_baseline {
         baseline::write(path, &outcome.findings)?;
         let count = outcome.findings.len();
-        eprintln!("tsuka: wrote {count} {} to {}", if count == 1 { "finding" } else { "findings" }, path.display());
+        let noun = if count == 1 { "finding" } else { "findings" };
+        let _ = writeln!(std::io::stderr(), "tsuka: wrote {count} {noun} to {}", path.display());
         return Ok(ExitCode::SUCCESS);
     }
     if let Some(path) = &command.baseline {
@@ -148,6 +149,7 @@ fn run_fix(command: &FixCommand) -> Result<ExitCode, String> {
 }
 
 /// Writes `output` to stdout; a reader that stops early (such as `tsuka check | head`) closes the pipe without error.
+/// Messages to stderr likewise go through `writeln!` rather than `eprintln!`, which panics on a closed pipe.
 fn write_stdout(output: &str) -> Result<(), String> {
     let mut stdout = std::io::stdout().lock();
     if let Err(error) = stdout.write_all(output.as_bytes()).and_then(|()| stdout.flush())
@@ -365,6 +367,26 @@ mod tests {
 
         let err = parse(os_args(&["check", "--help=1"])).unwrap_err();
         assert!(err.contains("does not take a value"), "{err}");
+    }
+
+    #[test]
+    fn rejects_malformed_flags_and_accumulates_rule_lists() {
+        for (args, expected) in [
+            (&["check", "--format"][..], "`--format` needs a value"),
+            (&["check", "--dry-run"], "unknown option `--dry-run`"),
+            (&["fix", "--format=json"], "unknown option `--format`"),
+            (&["check", "a", "b"], "unexpected argument `b`"),
+        ] {
+            let err = parse(os_args(args)).unwrap_err();
+            assert!(err.contains(expected), "{args:?}: {err}");
+        }
+        let Command::Check(cmd) =
+            parse(os_args(&["check", "--only", "a, b", "--only=c", "--format", "json", "--format=sarif"])).unwrap()
+        else {
+            panic!("expected check command");
+        };
+        assert_eq!(cmd.selection.only, Some(vec!["a".to_owned(), "b".to_owned(), "c".to_owned()]));
+        assert_eq!(cmd.format, Format::Sarif);
     }
 
     #[test]
