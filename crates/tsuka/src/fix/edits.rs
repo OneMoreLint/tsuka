@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use tsuka_semantic::FileOverride;
 use tsuka_semantic::facts::{ImplementsEntry, ImportBinding, Location};
 
-use super::FixError;
+use super::{Draft, FixError, write_atomically};
 use crate::starts_with_ignore_ascii_case;
 
 /// Replaces `[start, end)` (UTF-8 byte offsets in LF-normalized text) of `file` with `text`.
@@ -28,7 +28,7 @@ impl TextEdit {
 }
 
 /// Source files as `tsuka fix` reads and writes them. Inside, text has LF line endings and no UTF-8 BOM;
-/// on disk each file keeps its original line endings and BOM.
+/// on disk each file keeps its BOM and the original ending of every line break the edits leave.
 pub(super) struct Sources {
     root: PathBuf,
     /// `None` for a file that did not exist when first read.
@@ -40,7 +40,8 @@ struct Original {
     raw: Vec<u8>,
     text: String,
     lines: Lines,
-    crlf: bool,
+    /// The ending on disk of each `\n` in `text`; empty when they are all LF.
+    endings: Vec<&'static str>,
     bom: bool,
 }
 
@@ -62,10 +63,10 @@ impl Sources {
         Ok(self.originals.get(file).and_then(Option::as_ref).map(|orig| (orig.text.as_str(), &orig.lines)))
     }
 
-    /// Writes `texts` to disk, deleting files marked `FileOverride::Delete` and preserving original CRLF and BOM.
-    /// Writes nothing if any of the files changed on disk since it was first read.
-    pub(super) fn write_to_disk(&mut self, texts: &BTreeMap<String, FileOverride>) -> Result<(), FixError> {
-        for file in texts.keys() {
+    /// Writes the files of `draft` to disk, deleting those marked `FileOverride::Delete` and restoring each file's
+    /// BOM and line endings. Writes nothing if any of the files changed on disk since it was first read.
+    pub(super) fn write_to_disk(&mut self, draft: &Draft) -> Result<(), FixError> {
+        for file in draft.texts.keys() {
             self.ensure_loaded(file)?;
             let path = self.root.join(file);
             let current = match fs::read(&path) {
@@ -78,7 +79,7 @@ impl Sources {
                 return Err(FixError::Changed { path });
             }
         }
-        for (file, wanted) in texts {
+        for (file, wanted) in &draft.texts {
             let path = self.root.join(file);
             match wanted {
                 FileOverride::Delete => {
@@ -89,20 +90,46 @@ impl Sources {
                     }
                 }
                 FileOverride::Replace(content) => {
-                    let orig = self.originals.get(file).and_then(Option::as_ref);
-                    let crlf = orig.is_some_and(|o| o.crlf);
-                    let bom = orig.is_some_and(|o| o.bom);
-                    let out: Cow<'_, str> = match (bom, crlf) {
-                        (false, false) => Cow::Borrowed(content),
-                        (true, false) => Cow::Owned(format!("\u{feff}{content}")),
-                        (false, true) => Cow::Owned(content.replace('\n', "\r\n")),
-                        (true, true) => Cow::Owned(format!("\u{feff}{}", content.replace('\n', "\r\n"))),
+                    let out = match self.originals.get(file).and_then(Option::as_ref) {
+                        Some(orig) => orig.restore(content, |offset| draft.map_offset(file, offset)),
+                        None => Cow::Borrowed(content.as_str()),
                     };
-                    fs::write(&path, out.as_ref()).map_err(|source| FixError::Io { op: "write", path, source })?;
+                    if let Err(source) = write_atomically(&path, out.as_bytes()) {
+                        return Err(FixError::Io { op: "write", path, source });
+                    }
                 }
             }
         }
         Ok(())
+    }
+}
+
+impl Original {
+    /// `content`, an edit of `text`, as it goes to disk: with the BOM, and each `\n` that `map` carries over from
+    /// `text` back in its original ending. A line break an edit brought in takes the ending of the one before it.
+    fn restore<'a>(&self, content: &'a str, map: impl Fn(usize) -> Option<usize>) -> Cow<'a, str> {
+        if !self.bom && self.endings.is_empty() {
+            return Cow::Borrowed(content);
+        }
+        let mut out = String::with_capacity(content.len() + self.endings.len() + 3);
+        if self.bom {
+            out.push('\u{feff}');
+        }
+        let newlines = self.lines.starts.iter().skip(1).map(|start| start - 1);
+        let kept: BTreeMap<usize, &str> =
+            newlines.zip(self.endings.iter().copied()).filter_map(|(at, ending)| Some((map(at)?, ending))).collect();
+        let mut last = self.endings.first().copied().unwrap_or("\n");
+        let mut newline_at = 0;
+        for (idx, line) in content.split('\n').enumerate() {
+            if idx > 0 {
+                last = kept.get(&newline_at).copied().unwrap_or(last);
+                out.push_str(last);
+                newline_at += 1;
+            }
+            out.push_str(line);
+            newline_at += line.len();
+        }
+        Cow::Owned(out)
     }
 }
 
@@ -115,10 +142,27 @@ fn load_original(path: &Path) -> Result<Option<Original>, FixError> {
     let decoded =
         String::from_utf8(bytes).map_err(|source| FixError::InvalidUtf8 { path: path.to_path_buf(), source })?;
     let bom = decoded.starts_with('\u{feff}');
-    let crlf = decoded.contains("\r\n");
-    let text = normalize_newlines(decoded.strip_prefix('\u{feff}').unwrap_or(&decoded)).into_owned();
+    let unmarked = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
+    let endings = line_endings(unmarked);
+    let text = normalize_newlines(unmarked).into_owned();
     let lines = Lines::new(&text);
-    Ok(Some(Original { raw: decoded.into_bytes(), text, lines, crlf, bom }))
+    Ok(Some(Original { raw: decoded.into_bytes(), text, lines, endings, bom }))
+}
+
+/// The ending of each line break in `text`, in order; empty when they are all LF.
+fn line_endings(text: &str) -> Vec<&'static str> {
+    if !text.contains('\r') {
+        return Vec::new();
+    }
+    let bytes = text.as_bytes();
+    text.match_indices(['\r', '\n'])
+        .filter_map(|(idx, found)| match found {
+            "\n" if idx.checked_sub(1).and_then(|before| bytes.get(before)) == Some(&b'\r') => None,
+            "\n" => Some("\n"),
+            _ if bytes.get(idx + 1) == Some(&b'\n') => Some("\r\n"),
+            _ => Some("\r"),
+        })
+        .collect()
 }
 
 /// `text` with CRLF and lone CR line breaks turned into LF, which keeps TypeScript's line numbers.
@@ -612,12 +656,26 @@ mod tests {
     }
 
     #[test]
+    fn restore_keeps_each_line_ending_around_edits() {
+        let unmarked = "a;\r\nb;\nc;\rd;\n";
+        let text = normalize_newlines(unmarked).into_owned();
+        let original =
+            Original { raw: Vec::new(), lines: Lines::new(&text), endings: line_endings(unmarked), bom: true, text };
+        let delete = TextEdit { file: "src/a.ts".into(), start: 3, end: 6, text: String::new(), lines: true };
+        let replace = TextEdit { file: "src/a.ts".into(), start: 6, end: 8, text: "c1;\nc2;".into(), lines: false };
+        let edited = apply_edits(&original.text, vec![&delete, &replace]);
+        let map = |offset| edited.spans.iter().try_fold(offset, |at, layer| map_offset(at, layer));
+        assert_eq!(original.restore(&edited.text, map), "\u{feff}a;\r\nc1;\r\nc2;\rd;\n");
+    }
+
+    #[test]
     fn write_to_disk_keeps_line_endings_and_refuses_a_file_changed_since_read() {
         let root = std::env::temp_dir().join(format!("tsuka-fix-sources-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(&root).unwrap();
         let path = root.join("a.ts");
-        let wanted = BTreeMap::from([("a.ts".to_owned(), FileOverride::Replace("b;\nc;\n".to_owned()))]);
+        let texts = BTreeMap::from([("a.ts".to_owned(), FileOverride::Replace("b;\nc;\n".to_owned()))]);
+        let wanted = Draft { texts, spans: BTreeMap::new() };
 
         fs::write(&path, "\u{feff}a;\r\nc;\r\n").unwrap();
         let mut sources = Sources::new(&root);
