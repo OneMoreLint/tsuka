@@ -181,6 +181,8 @@ exclude_paths = ["src/legacy/**"]
 enabled = true
 ```
 
+As with tsconfig `exclude`, an `exclude_paths` entry that names a directory (no wildcard in the last segment, or a trailing `/`) excludes everything below it.
+
 **Suppressions** always require a reason; stale ones are reported as notes and removed by `tsuka fix`:
 
 ```ts
