@@ -394,7 +394,7 @@ fn is_generic_config_loader_name(callee: P<Node>) -> bool {
 }
 
 fn is_config_name(name: &str) -> bool {
-    CONFIG_SUFFIXES.iter().any(|suffix| name == *suffix || name.ends_with(suffix))
+    CONFIG_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
 }
 
 fn is_zod_symbol(symbol: P<tsrs_ast::Symbol>) -> bool {
@@ -423,9 +423,42 @@ fn is_env_or_config_input(arg: P<Node>) -> bool {
 
 fn is_strong_loader_text(text: &str) -> bool {
     STRONG_CONFIG_LOADERS.iter().any(|name| text.contains(name))
-        || contains_ascii_ci(text, b"toml")
-        || contains_ascii_ci(text, b"yaml")
+        || contains_word_ci(text, b"toml")
+        || contains_word_ci(text, b"yaml")
         || contains_ascii_ci(text, b"loadconfig")
         || contains_ascii_ci(text, b"readconfig")
         || contains_ascii_ci(text, b"parseconfig")
+}
+
+/// Whether `text` contains the lowercase ASCII `word` as a word of an identifier, in any case: `parseToml`,
+/// `TOML.parse` and `smol_toml` do, `customLoader` does not.
+fn contains_word_ci(text: &str, word: &[u8]) -> bool {
+    let bytes = text.as_bytes();
+    (0..bytes.len()).any(|start| {
+        let Some((head, tail)) = bytes.split_at_checked(start) else {
+            return false;
+        };
+        let Some((window, rest)) = tail.split_at_checked(word.len()) else {
+            return false;
+        };
+        window.eq_ignore_ascii_case(word)
+            && (window.first().is_some_and(u8::is_ascii_uppercase)
+                || head.last().is_none_or(|byte| !byte.is_ascii_lowercase()))
+            && rest.first().is_none_or(|byte| !byte.is_ascii_lowercase())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_strong_loader_text;
+
+    #[test]
+    fn strong_loaders_name_the_format_as_a_word() {
+        for text in ["toml.parse", "TOML.parse", "parseToml", "smol_toml.parse", "jsYaml.load", "parseYAMLFile"] {
+            assert!(is_strong_loader_text(text), "{text}");
+        }
+        for text in ["customLoader", "atomLayer.get", "bottomLine", "Tomlinson.read"] {
+            assert!(!is_strong_loader_text(text), "{text}");
+        }
+    }
 }
