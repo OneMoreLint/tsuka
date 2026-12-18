@@ -6,6 +6,8 @@ All notable changes to `tsuka` are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-18
+
 ### Changed
 
 - `tsuka fix` uses much less memory: it frees each compiler program when it is done with it, so memory no longer grows with every analysis. `tsuka check` also has a slightly lower peak.
@@ -166,7 +168,8 @@ All notable changes to `tsuka` are documented here. The format follows
 - Closed-world public-API awareness reading `package.json` entry points (`exports`, `main`, `module`, `types`, `typings`) across single packages and monorepo workspaces.
 - Prebuilt native binaries via `@onemorelint/tsuka` on npm (`npx @onemorelint/tsuka check`) and GitHub Releases for macOS (arm64, x64), Linux (x64, arm64 glibc), and Windows (x64).
 
-[unreleased]: https://github.com/OneMoreLint/tsuka/compare/v0.4.0...HEAD
+[unreleased]: https://github.com/OneMoreLint/tsuka/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/OneMoreLint/tsuka/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/OneMoreLint/tsuka/compare/v0.3.2...v0.4.0
 [0.3.2]: https://github.com/OneMoreLint/tsuka/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/OneMoreLint/tsuka/compare/v0.3.0...v0.3.1
