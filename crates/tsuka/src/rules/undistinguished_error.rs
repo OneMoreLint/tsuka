@@ -1,13 +1,22 @@
 use tsuka_semantic::facts::{Class, RefKind};
 
-use super::{key, list_locations};
-use crate::Finding;
+use super::{Check, OVERWIDE, key, list_locations};
 use crate::index::Index;
+use crate::{Finding, Profile, Rule};
+
+pub(super) const RULE: Rule = Rule {
+    name: "undistinguished-error",
+    profile: Profile::Slop,
+    category: OVERWIDE,
+    summary: "Internal `Error` subclasses that no code tells apart from other errors.",
+    check: Check(check),
+    checks_tests: false,
+};
 
 /// Members every error has; declaring them tells nothing apart.
 const ERROR_MEMBERS: &[&str] = &["name", "message", "stack", "cause"];
 
-pub fn check(index: &Index) -> Vec<Finding> {
+fn check(index: &Index<'_>) -> Vec<Finding> {
     let mut findings = Vec::new();
     for class in index.classes.values() {
         if !class.error || class.decorated || index.is_public(&class.key) || distinguished(index, class) {
@@ -20,7 +29,7 @@ pub fn check(index: &Index) -> Vec<Finding> {
         }
         let name = &class.key.name;
         findings.push(Finding {
-            rule: &super::UNDISTINGUISHED_ERROR,
+            rule: &RULE,
             key: key(&class.key.file, name),
             at: class.at.clone(),
             message: format!("nothing tells `{name}` apart from other errors"),
@@ -44,7 +53,7 @@ pub fn check(index: &Index) -> Vec<Finding> {
     findings
 }
 
-fn distinguished(index: &Index, class: &Class) -> bool {
+fn distinguished(index: &Index<'_>, class: &Class) -> bool {
     index.read_whole(&class.key)
         || index.name_compared(&class.key.name)
         || class.error_names.iter().any(|name| index.name_compared(name))
@@ -53,7 +62,7 @@ fn distinguished(index: &Index, class: &Class) -> bool {
         || index.ancestors(&class.key).any(|ancestor| has_read_error_fields(index, ancestor))
 }
 
-fn has_read_error_fields(index: &Index, class: &Class) -> bool {
+fn has_read_error_fields(index: &Index<'_>, class: &Class) -> bool {
     class.members.iter().filter(|member| !ERROR_MEMBERS.contains(&member.key.name.as_str())).any(|member| {
         member.inherited
             || index.read_structurally(&member.key.name)

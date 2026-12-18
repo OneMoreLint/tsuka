@@ -3,8 +3,11 @@ use tsrs_checker::Type;
 use tsrs_checker::types::{ContextFlags, ObjectFlags, TypeFlags};
 use tsrs_core::P;
 
-use super::{Extractor, in_declaration_file, resolve_alias, string_literal};
-use crate::facts::{Import, ImportBinding, Location, NullCleanup, NullCleanupKind, Ref, RefKind, SymbolKey};
+use super::{
+    Extractor, KEYED_COLLECTIONS, declared_in_libs, in_declaration_file, is_statement_list, is_top_level_var,
+    member_or_ident, resolve_alias, string_literal,
+};
+use crate::facts::{Import, Location, Ref, RefKind, SymbolKey, WriteMeta};
 
 /// Methods of the lib collections that change the collection they are called on.
 const MUTATORS: &[&str] = &[
@@ -35,16 +38,24 @@ const PRIMITIVE_HANDED_OUT: TypeFlags = TypeFlags::StringLike
     .union(TypeFlags::Never)
     .union(TypeFlags::AnyOrUnknown);
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RefMeta {
     import: Import,
     from_class: Option<SymbolKey>,
-    receiver: Option<SymbolKey>,
-    fresh: bool,
-    mapped_receiver: bool,
-    write_statement: Option<Location>,
+    write: Option<WriteMeta>,
     direct_ident: bool,
-    safe_keys: bool,
+}
+
+enum SymbolKeys {
+    Empty,
+    One(SymbolKey),
+    Many(Vec<SymbolKey>),
+}
+
+impl SymbolKeys {
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
 }
 
 impl Extractor<'_> {
@@ -57,12 +68,10 @@ impl Extractor<'_> {
             return;
         }
         let member = parent.kind() == Kind::PropertyAccessExpression && parent.name() == Some(identifier);
-        let mut kinds = ref_kinds(identifier, if member { parent } else { identifier });
-        let mut safe_keys = false;
+        let reference = if member { parent } else { identifier };
+        let mut kinds = ref_kinds(identifier, reference);
         if kinds == [RefKind::Type] {
-            let (refined, safe) = self.type_use(identifier);
-            kinds = refined;
-            safe_keys = safe;
+            kinds = self.type_use(identifier);
         }
         let raw_symbol = if shorthand {
             self.checker.get_shorthand_assignment_value_symbol(Some(parent))
@@ -85,20 +94,23 @@ impl Extractor<'_> {
         if keys.is_empty() {
             return;
         }
-        if matches!(kinds, [RefKind::Type | RefKind::Keys | RefKind::Implements | RefKind::Extends]) {
+        if matches!(kinds, [RefKind::Type | RefKind::Keys { .. } | RefKind::Implements | RefKind::Extends]) {
             self.type_instantiation(identifier, symbol);
         }
-        let meta = if member && kinds.contains(&RefKind::Write) {
-            parent.expression().map(|object| self.member_write_meta(identifier, object)).unwrap_or_default()
+        let mut meta = if member && kinds.contains(&RefKind::Write) {
+            parent.expression().map_or_default(|object| self.member_write_meta(identifier, object))
         } else {
             let from_class = if member_read { self.class_around(identifier) } else { None };
             RefMeta { from_class, ..RefMeta::default() }
         };
-        let reference = if member { parent } else { identifier };
-        let write_statement =
-            if kinds == [RefKind::Write] { self.pure_write_statement(reference, member) } else { None };
-        let direct_ident = !member && !shorthand;
-        self.push_refs(keys, kinds, identifier, RefMeta { import, write_statement, direct_ident, safe_keys, ..meta });
+        if kinds == [RefKind::Write]
+            && let Some(statement) = self.pure_write_statement(reference, member)
+        {
+            meta.write.get_or_insert_with(WriteMeta::default).statement = Some(statement);
+        }
+        meta.import = import;
+        meta.direct_ident = !member && !shorthand;
+        self.push_refs(keys, kinds, identifier, meta);
     }
 
     /// Whether the reference reaches its target through a static `import` in this file, and whether that import is
@@ -132,239 +144,57 @@ impl Extractor<'_> {
     }
 
     fn member_write_meta(&mut self, site: P<Node>, object: P<Node>) -> RefMeta {
-        RefMeta {
-            import: Import::None,
-            from_class: self.class_around(site),
-            receiver: self.receiver(object),
-            fresh: self.fresh(object),
-            mapped_receiver: self.is_mapped_receiver(object),
-            write_statement: None,
-            direct_ident: false,
-            safe_keys: false,
-        }
+        let receiver = self.receiver(object);
+        let fresh = self.fresh(object);
+        let mapped_receiver = self.is_mapped_receiver(object);
+        let write = (receiver.is_some() || fresh || mapped_receiver).then_some(WriteMeta {
+            receiver,
+            fresh,
+            mapped_receiver,
+            statement: None,
+        });
+        RefMeta { import: Import::None, from_class: self.class_around(site), write, direct_ident: false }
     }
 
-    fn push_refs(&mut self, keys: Vec<SymbolKey>, kinds: &[RefKind], node: P<Node>, meta: RefMeta) {
-        if keys.is_empty() {
-            return;
-        }
-        let at = self.loc(node);
-        for to in keys {
-            for &kind in kinds {
-                self.facts.refs.push(Ref {
-                    to: to.clone(),
-                    kind,
-                    import: meta.import,
-                    at: at.clone(),
-                    from_class: meta.from_class.clone(),
-                    receiver: meta.receiver.clone(),
-                    fresh: meta.fresh,
-                    mapped_receiver: meta.mapped_receiver,
-                    write_statement: meta.write_statement.clone(),
-                    direct_ident: meta.direct_ident,
-                    safe_keys: meta.safe_keys,
-                });
-            }
-        }
+    pub(super) fn push_null_check_ref(&mut self, to: SymbolKey, at: Location) {
+        self.push_single_ref(to, RefKind::NullCheck, at, RefMeta::default());
     }
 
-    /// `Box<string>`, `ns.Box<string>` in a type, or `Base<string>` / `ns.Base<string>` after `extends`, instantiates
-    /// a project generic.
-    fn type_instantiation(&mut self, identifier: P<Node>, symbol: P<Symbol>) {
-        let mut named = identifier;
-        while let Some(parent) = named.parent()
-            && ((parent.kind() == Kind::QualifiedName && parent.as_qualified_name().right == named)
-                || (parent.kind() == Kind::PropertyAccessExpression && parent.name() == Some(named)))
-        {
-            named = parent;
-        }
-        let Some(reference) = named.parent().filter(|parent| match parent.kind() {
-            Kind::TypeReference => parent.as_type_reference_node().type_name == named,
-            Kind::ExpressionWithTypeArguments => parent.expression() == Some(named),
-            _ => false,
-        }) else {
-            return;
-        };
-        let Some(&declaration) = symbol
-            .declarations()
-            .first()
-            .filter(|declaration| matches!(declaration.kind(), Kind::ClassDeclaration | Kind::InterfaceDeclaration))
-        else {
-            return;
-        };
-        let Some(generic) = self.generic_declaration(declaration) else {
-            return;
-        };
-        let Some(target) = self.instantiation_target(reference, declaration, generic) else {
-            return;
-        };
-        let instance = self.checker.get_type_from_type_node_exported(reference);
-        let arguments = self.checker.get_type_arguments_exported(instance).to_vec();
-        self.instantiation(reference, target, generic, arguments);
-    }
-
-    /// `x == null`, `x === undefined`, `typeof x === "undefined"`, `x ?? y`, `x?.y`, `x?.[y]` or `x?.()` on a
-    /// parameter.
-    pub(super) fn null_check(&mut self, node: P<Node>) {
-        let Some(checked) =
-            null_checked(node).map(ast::skip_parentheses).filter(|checked| checked.kind() == Kind::Identifier)
-        else {
-            return;
-        };
-        let Some(to) = self.param_key(checked) else {
-            return;
-        };
-        self.push_refs(vec![to.clone()], &[RefKind::NullCheck], node, RefMeta::default());
-        self.record_null_cleanup(node, to);
-    }
-
-    /// `if (x == null) ...` (without an `else`) on a parameter: dead once `x` is non-nullish.
-    pub(super) fn null_guard(&mut self, node: P<Node>) {
-        let data = node.as_if_statement();
-        if data.else_statement.is_some() || !node.parent().is_some_and(is_statement_list) {
-            return;
-        }
-        let Some(param) = self.null_guard_param(data.expression) else {
-            return;
-        };
-        self.facts.null_cleanups.push(NullCleanup {
-            param,
-            kind: NullCleanupKind::DeleteNullGuard,
-            at: self.loc(node),
+    fn push_single_ref(&mut self, to: SymbolKey, kind: RefKind, at: Location, meta: RefMeta) {
+        let write = matches!(kind, RefKind::Write | RefKind::Mutate).then(|| meta.write.map(Box::new)).flatten();
+        self.facts.refs.push(Ref {
+            to,
+            kind,
+            import: meta.import,
+            at,
+            from_class: meta.from_class,
+            write,
+            direct_ident: meta.direct_ident,
         });
     }
 
-    /// `x!` directly on a parameter identifier.
-    pub(super) fn non_null_assertion(&mut self, node: P<Node>) {
-        let operand = node.as_non_null_expression().expression();
-        let inner = ast::skip_parentheses(operand);
-        if inner.kind() != Kind::Identifier {
-            return;
-        }
-        let Some(param) = self.param_key(inner) else {
+    fn push_refs(&mut self, keys: SymbolKeys, kinds: &[RefKind], node: P<Node>, meta: RefMeta) {
+        let Some((&last_kind, rest_kinds)) = kinds.split_last() else {
             return;
         };
-        let start = operand.end().expect_source("parsed nodes have source positions");
-        let end = node.end().expect_source("parsed nodes have source positions").max(start);
-        self.facts.null_cleanups.push(NullCleanup {
-            param,
-            kind: NullCleanupKind::DeleteSpan,
-            at: self.span_loc(start, end),
-        });
-    }
-
-    /// Named `import { ... }` bindings resolving to project declarations, for cleaning up imports of deleted types,
-    /// plus detection of Node `worker_threads` worker entry files (`parentPort` / `workerData`).
-    pub(super) fn import_declaration(&mut self, node: P<Node>) {
-        let import_data = node.as_import_declaration();
-        let is_worker_module = string_literal(import_data.module_specifier)
-            .is_some_and(|spec| matches!(spec.as_str(), "worker_threads" | "node:worker_threads"));
-        let Some(clause) = import_data.import_clause else {
-            return;
-        };
-        let clause_data = clause.as_import_clause();
-        let Some(named) = clause_data.named_bindings.filter(|bindings| bindings.kind() == Kind::NamedImports) else {
-            return;
-        };
-        let elements = named.as_named_imports().elements().nodes();
-        if is_worker_module
-            && elements
-                .iter()
-                .any(|&spec| spec.name().is_some_and(|name| matches!(name.text(), "parentPort" | "workerData")))
-        {
-            self.facts.is_worker_thread = true;
-        }
-        let sole_in_statement = clause_data.name.is_none() && elements.len() == 1;
-        let statement = self.loc(node);
-        for &specifier in elements {
-            if specifier.as_import_specifier().property_name().is_some() {
-                self.has_aliased_import = true;
+        match keys {
+            SymbolKeys::Empty => {}
+            SymbolKeys::One(to) => {
+                let at = self.loc(node);
+                for &kind in rest_kinds {
+                    self.push_single_ref(to.clone(), kind, at.clone(), meta.clone());
+                }
+                self.push_single_ref(to, last_kind, at, meta);
             }
-            let Some(name) = specifier.name() else {
-                continue;
-            };
-            let Some(symbol) = self.resolve(name) else {
-                continue;
-            };
-            let Some(&declaration) = symbol.declarations().first() else {
-                continue;
-            };
-            let Some(target) = self.decl_key(declaration) else {
-                continue;
-            };
-            self.facts.import_bindings.push(ImportBinding {
-                target,
-                statement: statement.clone(),
-                specifier: self.loc(specifier),
-                sole_in_statement,
-            });
-        }
-    }
-
-    fn record_null_cleanup(&mut self, node: P<Node>, param: SymbolKey) {
-        match node.kind() {
-            Kind::PropertyAccessExpression => {
-                if let Some(qdot) = node.question_dot_token() {
-                    self.facts.null_cleanups.push(NullCleanup {
-                        param,
-                        kind: NullCleanupKind::OptionalDot,
-                        at: self.loc(qdot),
-                    });
+            SymbolKeys::Many(keys) => {
+                let at = self.loc(node);
+                for to in keys {
+                    for &kind in rest_kinds {
+                        self.push_single_ref(to.clone(), kind, at.clone(), meta.clone());
+                    }
+                    self.push_single_ref(to, last_kind, at.clone(), meta.clone());
                 }
             }
-            Kind::ElementAccessExpression | Kind::CallExpression => {
-                if let Some(qdot) = node.question_dot_token() {
-                    self.facts.null_cleanups.push(NullCleanup {
-                        param,
-                        kind: NullCleanupKind::DeleteSpan,
-                        at: self.loc(qdot),
-                    });
-                }
-            }
-            Kind::BinaryExpression => {
-                let data = node.as_binary_expression();
-                if data.operator_token.kind() == Kind::QuestionQuestionToken {
-                    let start = data.left.end().expect_source("parsed nodes have source positions");
-                    let end = node.end().expect_source("parsed nodes have source positions").max(start);
-                    self.facts.null_cleanups.push(NullCleanup {
-                        param,
-                        kind: NullCleanupKind::DeleteSpan,
-                        at: self.span_loc(start, end),
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn param_key(&mut self, identifier: P<Node>) -> Option<SymbolKey> {
-        let &declaration = self
-            .checker
-            .get_symbol_at_location_exported(identifier)
-            .and_then(|symbol| symbol.declarations().first())?;
-        (declaration.kind() == Kind::Parameter).then(|| self.decl_key(declaration))?
-    }
-
-    /// If `expr` is strictly a nullish test of one parameter (`x == null`, `x === undefined`, `typeof x === "undefined"`,
-    /// or `||` of such tests on the same parameter), returns that parameter's key.
-    fn null_guard_param(&mut self, expr: P<Node>) -> Option<SymbolKey> {
-        let expr = ast::skip_parentheses(expr);
-        if expr.kind() != Kind::BinaryExpression {
-            return None;
-        }
-        let data = expr.as_binary_expression();
-        let (left, right) = (data.left, data.right.get());
-        match data.operator_token.kind() {
-            Kind::BarBarToken => {
-                let a = self.null_guard_param(left)?;
-                let b = self.null_guard_param(right)?;
-                (a == b).then_some(a)
-            }
-            Kind::EqualsEqualsToken | Kind::EqualsEqualsEqualsToken => {
-                let target = ast::skip_parentheses(nullish_compared(left, right)?);
-                (target.kind() == Kind::Identifier).then(|| self.param_key(target))?
-            }
-            _ => None,
         }
     }
 
@@ -377,12 +207,7 @@ impl Extractor<'_> {
         {
             return None;
         }
-        let mut target = reference;
-        while let Some(parent) = target.parent()
-            && parent.kind() == Kind::ParenthesizedExpression
-        {
-            target = parent;
-        }
+        let target = skip_parenthesized_ancestors(reference);
         let write_expr = target.parent()?;
         match write_expr.kind() {
             Kind::BinaryExpression => {
@@ -492,8 +317,7 @@ impl Extractor<'_> {
             Kind::NewExpression => {
                 node.arguments().is_empty()
                     && node.expression().map(ast::skip_parentheses).is_some_and(|callee| {
-                        callee.kind() == Kind::Identifier
-                            && matches!(callee.text(), "Map" | "Set" | "WeakMap" | "WeakSet")
+                        callee.kind() == Kind::Identifier && KEYED_COLLECTIONS.contains(&callee.text())
                     })
             }
             _ => false,
@@ -502,12 +326,25 @@ impl Extractor<'_> {
 
     /// The keys of a symbol's declarations. A property of a union type stands for the property of every member,
     /// so it has a key for each declaration.
-    fn keys(&mut self, symbol: P<Symbol>) -> Vec<SymbolKey> {
-        let mut keys: Vec<_> =
-            symbol.declarations().iter().filter_map(|&declaration| self.decl_key(declaration)).collect();
-        keys.sort();
-        keys.dedup();
-        keys
+    fn keys(&mut self, symbol: P<Symbol>) -> SymbolKeys {
+        match symbol.declarations() {
+            [] => SymbolKeys::Empty,
+            [only] => match self.decl_key(*only) {
+                Some(key) => SymbolKeys::One(key),
+                None => SymbolKeys::Empty,
+            },
+            declarations => {
+                let mut keys: Vec<_> =
+                    declarations.iter().filter_map(|&declaration| self.decl_key(declaration)).collect();
+                keys.sort();
+                keys.dedup();
+                if keys.len() <= 1 {
+                    keys.pop().map_or(SymbolKeys::Empty, SymbolKeys::One)
+                } else {
+                    SymbolKeys::Many(keys)
+                }
+            }
+        }
     }
 
     fn class_around(&mut self, node: P<Node>) -> Option<SymbolKey> {
@@ -516,13 +353,8 @@ impl Extractor<'_> {
 
     /// The declared symbol of a property access receiver (`obj` in `obj.prop` or `ns.obj` in `ns.obj.prop`).
     fn receiver(&mut self, object: P<Node>) -> Option<SymbolKey> {
-        let object = ast::skip_parentheses(object);
-        let target = match object.kind() {
-            Kind::Identifier => object,
-            Kind::PropertyAccessExpression => object.name()?,
-            _ => return None,
-        };
-        let &declaration = self.resolve(target)?.declarations().first()?;
+        let target = member_or_ident(object)?;
+        let declaration = self.resolve_decl(target)?;
         self.decl_key(declaration)
     }
 
@@ -565,9 +397,7 @@ impl Extractor<'_> {
     }
 
     /// Refines a use in a type position: whether it reads the type's member names or makes an object of the type.
-    /// The second tuple element is `true` when `RefKind::Keys` comes from a safe wrapper (`Partial`, `Readonly`,
-    /// `Required`) that keeps individual field reads distinct.
-    fn type_use(&mut self, identifier: P<Node>) -> (&'static [RefKind], bool) {
+    fn type_use(&mut self, identifier: P<Node>) -> &'static [RefKind] {
         let mut named = identifier;
         while let Some(parent) = named.parent()
             && parent.kind() == Kind::QualifiedName
@@ -575,7 +405,7 @@ impl Extractor<'_> {
             named = parent;
         }
         let Some(reference) = named.parent().filter(|parent| parent.kind() == Kind::TypeReference) else {
-            return (&[RefKind::Type], false);
+            return &[RefKind::Type];
         };
         let mut outer = reference;
         while let Some(parent) = outer.parent()
@@ -584,34 +414,39 @@ impl Extractor<'_> {
             outer = parent;
         }
         let Some(context) = outer.parent() else {
-            return (&[RefKind::Type], false);
+            return &[RefKind::Type];
         };
-        let (keys, safe_keys) = match context.kind() {
-            Kind::TypeOperator => (context.as_type_operator_node().operator == Kind::KeyOfKeyword, false),
-            Kind::IndexedAccessType => (context.as_indexed_access_type_node().object_type == outer, false),
+        match context.kind() {
+            Kind::TypeOperator if context.as_type_operator_node().operator == Kind::KeyOfKeyword => {
+                &[RefKind::Keys { safe: false }]
+            }
+            Kind::IndexedAccessType if context.as_indexed_access_type_node().object_type == outer => {
+                &[RefKind::Keys { safe: false }]
+            }
             Kind::TypeReference => {
                 let alias = context.as_type_reference_node().type_name;
                 let sym = self.checker.get_symbol_at_location_exported(alias);
-                let is_alias = sym.is_some_and(|symbol| symbol.flags().contains(SymbolFlags::TypeAlias));
-                let safe = is_alias
-                    && sym.is_some_and(|symbol| {
-                        matches!(symbol.name(), "Partial" | "Readonly" | "Required") && super::declared_in_libs(symbol)
-                    });
-                (is_alias, safe)
+                if let Some(symbol) = sym
+                    && symbol.flags().contains(SymbolFlags::TypeAlias)
+                {
+                    let safe = matches!(symbol.name(), "Partial" | "Readonly" | "Required") && declared_in_libs(symbol);
+                    if safe { &[RefKind::Keys { safe: true }] } else { &[RefKind::Keys { safe: false }] }
+                } else {
+                    &[RefKind::Type]
+                }
             }
-            _ => (false, false),
-        };
-        if keys {
-            return (&[RefKind::Keys], safe_keys);
+            Kind::AsExpression | Kind::TypeAssertionExpression
+                if context
+                    .expression()
+                    .is_some_and(|value| ast::skip_parentheses(value).kind() != Kind::ObjectLiteralExpression) =>
+            {
+                &[RefKind::Implements]
+            }
+            Kind::CallExpression | Kind::NewExpression if context.type_arguments().contains(&outer) => {
+                &[RefKind::Implements]
+            }
+            _ => &[RefKind::Type],
         }
-        let made = match context.kind() {
-            Kind::AsExpression | Kind::TypeAssertionExpression => context
-                .expression()
-                .is_some_and(|value| ast::skip_parentheses(value).kind() != Kind::ObjectLiteralExpression),
-            Kind::CallExpression | Kind::NewExpression => context.type_arguments().contains(&outer),
-            _ => false,
-        };
-        (if made { &[RefKind::Implements] } else { &[RefKind::Type] }, false)
     }
 
     /// An object literal that its context types with a project interface or class implements that type.
@@ -682,6 +517,16 @@ impl Extractor<'_> {
         self.push_refs(keys, &[RefKind::Mutate], holder, meta);
     }
 
+    fn read_named_property(&mut self, container_node: P<Node>, prop_name: &str, site: P<Node>) {
+        self.push_structural_read(prop_name);
+        let container = self.checker.get_type_at_location(container_node);
+        let container = self.checker.get_non_nullable_type(container);
+        if let Some(prop) = self.checker.get_property_of_type_exported(container, prop_name) {
+            let keys = self.keys(prop);
+            self.push_refs(keys, &[RefKind::Read], site, RefMeta::default());
+        }
+    }
+
     pub(super) fn destructured(&mut self, element: P<Node>) {
         let Some(pattern) = element.parent().filter(|pattern| pattern.kind() == Kind::ObjectBindingPattern) else {
             return;
@@ -690,27 +535,14 @@ impl Extractor<'_> {
         if let Some(name) = data.property_name().or(data.name())
             && matches!(name.kind(), Kind::Identifier | Kind::StringLiteral)
         {
-            let text = name.text();
-            self.push_structural_read(text);
-            let container = self.checker.get_type_at_location(pattern);
-            let container = self.checker.get_non_nullable_type(container);
-            if let Some(prop) = self.checker.get_property_of_type_exported(container, text) {
-                let keys = self.keys(prop);
-                self.push_refs(keys, &[RefKind::Read], name, RefMeta::default());
-            }
+            self.read_named_property(pattern, name.text(), name);
         }
     }
 
     pub(super) fn element_access(&mut self, access: P<Node>) {
         let data = access.as_element_access_expression();
         if let Some(name) = string_literal(data.argument_expression) {
-            self.push_structural_read(&name);
-            let container = self.checker.get_type_at_location(data.expression);
-            let container = self.checker.get_non_nullable_type(container);
-            if let Some(prop) = self.checker.get_property_of_type_exported(container, &name) {
-                let keys = self.keys(prop);
-                self.push_refs(keys, &[RefKind::Read], data.argument_expression, RefMeta::default());
-            }
+            self.read_named_property(data.expression, name, data.argument_expression);
         } else {
             self.whole_read(data.expression);
         }
@@ -737,10 +569,7 @@ impl Extractor<'_> {
             return;
         };
         let owner = self.checker.get_type_at_location(object);
-        let declared_here = owner
-            .symbol()
-            .and_then(|symbol| symbol.declarations().first().copied())
-            .is_some_and(|declaration| self.decl_key(declaration).is_some());
+        let declared_here = owner.symbol().and_then(|symbol| self.symbol_decl_key(symbol)).is_some();
         if !declared_here {
             self.passed_out(data.right.get());
         }
@@ -783,7 +612,7 @@ impl Extractor<'_> {
             | Kind::NewExpression
             | Kind::CallExpression => {
                 let handed = self.checker.get_type_at_location(value);
-                self.handed_out(handed, 0);
+                self.handed_out(handed);
             }
             _ => {}
         }
@@ -791,7 +620,20 @@ impl Extractor<'_> {
 
     /// Code outside the project may read all of a value of type `t`, and of the values it holds: the members of a
     /// union and the elements of an array, a tuple, a collection or a promise.
-    fn handed_out(&mut self, t: P<Type>, depth: u32) {
+    fn handed_out(&mut self, t: P<Type>) {
+        if let Some(cached) = self.cache.handed_out.get(&t) {
+            self.facts.whole_reads.extend(cached.iter().cloned());
+            return;
+        }
+        let mut keys = Vec::new();
+        self.collect_handed_out(t, 0, &mut keys);
+        keys.sort();
+        keys.dedup();
+        self.facts.whole_reads.extend(keys.iter().cloned());
+        self.cache.handed_out.insert(t, keys);
+    }
+
+    fn collect_handed_out(&mut self, t: P<Type>, depth: u32, out: &mut Vec<SymbolKey>) {
         const DEEPEST: u32 = 4;
         if depth > DEEPEST {
             return;
@@ -802,40 +644,36 @@ impl Extractor<'_> {
         {
             return;
         }
-        if depth == 0 && !self.cache.handed_out.insert(t) {
-            return;
-        }
         let parts = if flags.intersects(TypeFlags::UnionOrIntersection) {
             t.types()
         } else {
-            self.whole_read_type(t);
+            self.collect_whole_read_type(t, out);
             self.reference_arguments(t)
         };
         for &part in parts {
-            self.handed_out(part, depth + 1);
+            self.collect_handed_out(part, depth + 1, out);
         }
     }
 
     pub(super) fn whole_read(&mut self, expression: P<Node>) {
         let t = self.checker.get_type_at_location(expression);
         let t = self.checker.get_non_nullable_type(t);
-        self.whole_read_type(t);
+        let mut keys = Vec::new();
+        self.collect_whole_read_type(t, &mut keys);
+        self.facts.whole_reads.extend(keys);
     }
 
-    fn whole_read_type(&mut self, t: P<Type>) {
+    fn collect_whole_read_type(&mut self, t: P<Type>, out: &mut Vec<SymbolKey>) {
         if let Some(alias) = t.alias().and_then(|alias| alias.symbol())
-            && let Some(&declaration) = alias.declarations().first()
-            && let Some(key) = self.decl_key(declaration)
+            && let Some(key) = self.symbol_decl_key(alias)
         {
-            self.facts.whole_reads.insert(key);
+            out.push(key);
         }
         if let Some(symbol) =
             t.symbol().filter(|symbol| symbol.flags().intersects(SymbolFlags::Class | SymbolFlags::Interface))
         {
-            if let Some(&declaration) = symbol.declarations().first()
-                && let Some(key) = self.decl_key(declaration)
-            {
-                self.facts.whole_reads.insert(key);
+            if let Some(key) = self.symbol_decl_key(symbol) {
+                out.push(key);
             }
             return;
         }
@@ -843,21 +681,17 @@ impl Extractor<'_> {
         // `PropertyAssignment` declarations inside the schema's object literal; mark the enclosing schema variable
         // as read whole when the parsed config object escapes to external code or is spread.
         if t.flags().contains(TypeFlags::Object) {
-            for prop in self.checker.get_properties_of_type_exported(t) {
+            for &prop in self.checker.get_properties_of_type_exported(t) {
                 if let Some(&decl) = prop.declarations().first()
                     && decl.kind() == Kind::PropertyAssignment
                     && let Some(var_decl) = enclosing_top_level_var(decl)
                     && let Some(key) = self.decl_key(var_decl)
                 {
-                    self.facts.whole_reads.insert(key);
+                    out.push(key);
                     break;
                 }
             }
         }
-    }
-
-    pub(super) fn name_compare(&mut self, node: P<Node>) {
-        self.facts.name_compares.extend(compared_name(node));
     }
 }
 
@@ -871,98 +705,23 @@ fn structural(symbol: P<Symbol>) -> bool {
         })
 }
 
-/// The operand that `node` checks for `null` or `undefined`.
-fn null_checked(node: P<Node>) -> Option<P<Node>> {
-    if node.kind() != Kind::BinaryExpression {
-        return node.question_dot_token().and(node.expression());
-    }
-    let data = node.as_binary_expression();
-    let (left, right) = (data.left, data.right.get());
-    match data.operator_token.kind() {
-        Kind::QuestionQuestionToken => Some(left),
-        operator if is_equality(operator) => nullish_compared(left, right),
-        _ => None,
-    }
-}
-
-fn nullish_compared(left: P<Node>, right: P<Node>) -> Option<P<Node>> {
-    if is_nullish(right) {
-        Some(left)
-    } else if is_nullish(left) {
-        Some(right)
-    } else {
-        typeof_undefined(left, right).or_else(|| typeof_undefined(right, left))
-    }
-}
-
-/// `x` in `typeof x === "undefined"`.
-fn typeof_undefined(typeof_side: P<Node>, other: P<Node>) -> Option<P<Node>> {
-    let typeof_side = ast::skip_parentheses(typeof_side);
-    if typeof_side.kind() != Kind::TypeOfExpression || string_literal(other).as_deref() != Some("undefined") {
-        return None;
-    }
-    typeof_side.expression()
-}
-
-/// The string literal that `node` compares some value's `name` with: `error.name === "NotFound"`, or a `case` of
-/// a `switch (error.name)`.
-fn compared_name(node: P<Node>) -> Option<String> {
-    let reads_name = |node: P<Node>| {
-        let node = ast::skip_parentheses(node);
-        node.kind() == Kind::PropertyAccessExpression && node.name().is_some_and(|name| name.text() == "name")
-    };
-    if node.kind() == Kind::CaseClause {
-        let switch = node.parent()?.parent()?;
-        if !switch.expression().is_some_and(reads_name) {
-            return None;
-        }
-        return node.expression().and_then(string_literal);
-    }
-    let data = node.as_binary_expression();
-    if !is_equality(data.operator_token.kind()) {
-        return None;
-    }
-    let (left, right) = (data.left, data.right.get());
-    if reads_name(left) {
-        string_literal(right)
-    } else if reads_name(right) {
-        string_literal(left)
-    } else {
-        None
-    }
-}
-
 fn enclosing_top_level_var(mut node: P<Node>) -> Option<P<Node>> {
     while let Some(parent) = node.parent() {
         if parent.kind() == Kind::VariableDeclaration {
-            return super::is_top_level_var(parent).then_some(parent);
+            return is_top_level_var(parent).then_some(parent);
         }
         node = parent;
     }
     None
 }
 
-fn is_statement_list(node: P<Node>) -> bool {
-    matches!(node.kind(), Kind::Block | Kind::SourceFile | Kind::CaseClause | Kind::DefaultClause | Kind::ModuleBlock)
-}
-
-fn is_equality(operator: Kind) -> bool {
-    matches!(
-        operator,
-        Kind::EqualsEqualsToken
-            | Kind::EqualsEqualsEqualsToken
-            | Kind::ExclamationEqualsToken
-            | Kind::ExclamationEqualsEqualsToken
-    )
-}
-
-fn is_nullish(node: P<Node>) -> bool {
-    let node = ast::skip_parentheses(node);
-    match node.kind() {
-        Kind::NullKeyword | Kind::VoidExpression => true,
-        Kind::Identifier => node.text() == "undefined",
-        _ => false,
+fn skip_parenthesized_ancestors(mut node: P<Node>) -> P<Node> {
+    while let Some(parent) = node.parent()
+        && parent.kind() == Kind::ParenthesizedExpression
+    {
+        node = parent;
     }
+    node
 }
 
 /// How `identifier` uses what it names. `reference` is the expression that names it: the identifier itself, or
@@ -1014,12 +773,7 @@ fn ref_kinds(identifier: P<Node>, reference: P<Node>) -> &'static [RefKind] {
 
 /// Whether the update or compound assignment that `reference` is the target of stands where its value is unused.
 fn result_unused(reference: P<Node>) -> bool {
-    let mut target = reference;
-    while let Some(parent) = target.parent()
-        && parent.kind() == Kind::ParenthesizedExpression
-    {
-        target = parent;
-    }
+    let target = skip_parenthesized_ancestors(reference);
     let Some(update) = target.parent() else {
         return false;
     };

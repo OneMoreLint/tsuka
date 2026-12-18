@@ -1,15 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use tsuka_semantic::facts::{
-    Call, Class, FileFacts, Function, ImportBinding, Interface, Location, NullCleanup, ProgramFacts, Ref, RefKind,
-    SymbolKey,
+    Call, Class, FileFacts, FileKind, Function, ImportBinding, Interface, Location, NullCleanup, ProgramFacts, Ref,
+    RefKind, SymbolKey,
 };
 
-pub struct Index<'a> {
-    pub facts: &'a ProgramFacts,
-    pub functions: BTreeMap<&'a SymbolKey, &'a Function>,
-    pub classes: BTreeMap<&'a SymbolKey, &'a Class>,
-    pub interfaces: BTreeMap<&'a SymbolKey, &'a Interface>,
+pub(crate) struct Index<'a> {
+    pub(crate) facts: &'a ProgramFacts,
+    pub(crate) functions: BTreeMap<&'a SymbolKey, &'a Function>,
+    pub(crate) classes: BTreeMap<&'a SymbolKey, &'a Class>,
+    pub(crate) interfaces: BTreeMap<&'a SymbolKey, &'a Interface>,
+    pub(crate) implementers: BTreeMap<&'a SymbolKey, Vec<&'a Class>>,
+    pub(crate) extended_interfaces: BTreeSet<&'a SymbolKey>,
     tests: BTreeSet<&'a str>,
     calls: BTreeMap<&'a SymbolKey, Vec<&'a Call>>,
     refs: BTreeMap<&'a SymbolKey, Vec<&'a Ref>>,
@@ -21,12 +23,14 @@ pub struct Index<'a> {
 }
 
 impl<'a> Index<'a> {
-    pub fn new(facts: &'a ProgramFacts) -> Self {
+    pub(crate) fn new(facts: &'a ProgramFacts) -> Self {
         let mut index = Index {
             facts,
             functions: BTreeMap::new(),
             classes: BTreeMap::new(),
             interfaces: BTreeMap::new(),
+            implementers: BTreeMap::new(),
+            extended_interfaces: BTreeSet::new(),
             tests: BTreeSet::new(),
             calls: BTreeMap::new(),
             refs: BTreeMap::new(),
@@ -40,7 +44,7 @@ impl<'a> Index<'a> {
             index.functions.extend(file.functions.iter().map(|function| (&function.key, function)));
             index.classes.extend(file.classes.iter().map(|class| (&class.key, class)));
             index.interfaces.extend(file.interfaces.iter().map(|interface| (&interface.key, interface)));
-            if file.test || file.support {
+            if matches!(file.kind, FileKind::Test | FileKind::Support) {
                 index.tests.insert(&file.path);
             }
             for call in &file.calls {
@@ -59,59 +63,72 @@ impl<'a> Index<'a> {
             index.whole_reads.extend(&file.whole_reads);
             index.name_compares.extend(file.name_compares.iter().map(String::as_str));
         }
+        for &class in index.classes.values() {
+            if let Some(base) = &class.extends {
+                index.implementers.entry(base).or_default().push(class);
+            }
+            for entry in &class.implements {
+                index.implementers.entry(&entry.target).or_default().push(class);
+            }
+        }
+        for interface in index.interfaces.values() {
+            index.extended_interfaces.extend(&interface.extends);
+        }
         index
     }
 
     /// Files that are not tests, support code or generated code.
-    pub fn production_files(&self) -> impl Iterator<Item = &'a FileFacts> + use<'a> {
-        self.facts.files.iter().filter(|file| !file.test && !file.support && !file.generated)
+    pub(crate) fn production_files(&self) -> impl Iterator<Item = &'a FileFacts> + use<'a> {
+        self.facts.files.iter().filter(|file| file.is_production())
     }
 
-    pub fn calls_of(&self, key: &SymbolKey) -> &[&'a Call] {
+    pub(crate) fn calls_of(&self, key: &SymbolKey) -> &[&'a Call] {
         self.calls.get(key).map_or(&[], Vec::as_slice)
     }
 
-    pub fn refs_of(&self, key: &SymbolKey) -> &[&'a Ref] {
+    pub(crate) fn refs_of(&self, key: &SymbolKey) -> &[&'a Ref] {
         self.refs.get(key).map_or(&[], Vec::as_slice)
     }
 
-    pub fn null_cleanups_of(&self, key: &SymbolKey) -> &[&'a NullCleanup] {
+    pub(crate) fn null_cleanups_of(&self, key: &SymbolKey) -> &[&'a NullCleanup] {
         self.null_cleanups.get(key).map_or(&[], Vec::as_slice)
     }
 
-    pub fn import_bindings_of(&self, key: &SymbolKey) -> &[&'a ImportBinding] {
+    pub(crate) fn import_bindings_of(&self, key: &SymbolKey) -> &[&'a ImportBinding] {
         self.import_bindings.get(key).map_or(&[], Vec::as_slice)
     }
 
-    pub fn in_test(&self, at: &Location) -> bool {
+    pub(crate) fn in_test(&self, at: &Location) -> bool {
         self.tests.contains(at.file.as_str())
     }
 
-    pub fn is_public(&self, key: &SymbolKey) -> bool {
+    pub(crate) fn is_public(&self, key: &SymbolKey) -> bool {
         self.facts.public.contains(key)
     }
 
-    pub fn used_as_value(&self, key: &SymbolKey) -> bool {
+    pub(crate) fn used_as_value(&self, key: &SymbolKey) -> bool {
         self.refs_of(key).iter().any(|reference| reference.kind == RefKind::Read)
     }
 
     /// Whether code may read the property `name` without naming a particular class member.
-    pub fn read_structurally(&self, name: &str) -> bool {
+    pub(crate) fn read_structurally(&self, name: &str) -> bool {
         self.structural_reads.contains(name)
     }
 
-    pub fn read_whole(&self, class: &SymbolKey) -> bool {
+    pub(crate) fn read_whole(&self, class: &SymbolKey) -> bool {
         self.whole_reads.contains(class)
     }
 
-    pub fn name_compared(&self, name: &str) -> bool {
+    pub(crate) fn name_compared(&self, name: &str) -> bool {
         self.name_compares.contains(name)
     }
 
-    /// Walks `start` and its project `extends` chain up to 32 classes deep.
-    pub fn ancestors(&self, start: &SymbolKey) -> impl Iterator<Item = &'a Class> + use<'_, 'a> {
-        std::iter::successors(self.classes.get(start).copied(), |class| {
-            class.extends.as_ref().and_then(|base| self.classes.get(base).copied())
+    /// Walks `start` and its project `extends` chain up to 32 classes deep, stopping on any cycle.
+    pub(crate) fn ancestors(&self, start: &SymbolKey) -> impl Iterator<Item = &'a Class> + use<'_, 'a> {
+        let mut seen = BTreeSet::new();
+        std::iter::successors(self.classes.get(start).copied(), move |class| {
+            seen.insert(&class.key);
+            class.extends.as_ref().filter(|base| !seen.contains(base)).and_then(|base| self.classes.get(base).copied())
         })
         .take(32)
     }

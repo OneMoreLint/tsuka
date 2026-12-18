@@ -1,14 +1,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use tsuka_semantic::facts::{ConfigType, Location, RefKind, SymbolKey};
+use tsuka_semantic::facts::{ConfigField, ConfigType, Location, RefKind, SymbolKey};
 
-use super::{key, list_locations};
-use crate::Finding;
+use super::{Check, STATE, key, list_locations};
 use crate::index::Index;
+use crate::{Finding, Profile, Rule};
+
+pub(super) const RULE: Rule = Rule {
+    name: "inert-config-field",
+    profile: Profile::Experimental,
+    category: STATE,
+    summary: "Configuration fields loaded in production that no production code ever reads.",
+    check: Check(check),
+    checks_tests: false,
+};
 
 /// Fields of configuration types (interfaces, object type aliases, classes, or Zod schemas) that production code
 /// loads/parses but never reads in production.
-pub fn check(index: &Index) -> Vec<Finding> {
+fn check(index: &Index<'_>) -> Vec<Finding> {
     let mut types_by_key: BTreeMap<&SymbolKey, &ConfigType> = BTreeMap::new();
     for file in &index.facts.files {
         for cfg in &file.config_types {
@@ -56,62 +65,64 @@ pub fn check(index: &Index) -> Vec<Finding> {
         if index.is_public(&cfg.key) || index.read_whole(&cfg.key) || has_unsafe_keys_use(index, &cfg.key) {
             continue;
         }
-        let owner = &cfg.key.name;
+        let sites = load_sites.get(cfg_key).map(Vec::as_slice);
         for field in &cfg.fields {
-            let name = &field.key.name;
-            if field.deprecated || name.starts_with('_') || name.starts_with('$') {
+            if field.deprecated || field.key.name.starts_with(['_', '$']) {
                 continue;
             }
-            let refs = index.refs_of(&field.key);
-            let read_in_prod =
-                refs.iter().any(|r| matches!(r.kind, RefKind::Read | RefKind::Call) && !index.in_test(&r.at));
-            if read_in_prod {
-                continue;
+            let mut test_reads = Vec::new();
+            let mut read_in_prod = false;
+            for r in index.refs_of(&field.key) {
+                if matches!(r.kind, RefKind::Read | RefKind::Call) {
+                    if index.in_test(&r.at) {
+                        test_reads.push(&r.at);
+                    } else {
+                        read_in_prod = true;
+                        break;
+                    }
+                }
             }
-            let test_reads: Vec<&Location> = refs
-                .iter()
-                .filter(|r| matches!(r.kind, RefKind::Read | RefKind::Call) && index.in_test(&r.at))
-                .map(|r| &r.at)
-                .collect();
-            let mut evidence = Vec::new();
-            if let Some(sites) = load_sites.get(cfg_key) {
-                evidence
-                    .push(format!("`{owner}` is loaded in production at {}", list_locations(sites.iter().copied())));
-            } else {
-                evidence.push(format!("`{owner}` is nested inside a loaded production configuration type"));
+            if !read_in_prod {
+                findings.push(report(cfg, field, sites, test_reads));
             }
-            if test_reads.is_empty() {
-                evidence.push(format!(
-                    "no production or test code reads `{owner}.{name}`, and `{owner}` is not read whole or exported \
-                     from an entry point"
-                ));
-            } else {
-                evidence.push(format!(
-                    "only test code reads `{owner}.{name}`, at {}; no production code reads it",
-                    list_locations(test_reads)
-                ));
-            }
-            findings.push(Finding {
-                rule: &super::INERT_CONFIG_FIELD,
-                key: key(&cfg.key.file, &format!("{owner}.{name}")),
-                at: field.at.clone(),
-                message: format!("config field `{owner}.{name}` is loaded in production but never read"),
-                evidence,
-                fix: format!(
-                    "read `{owner}.{name}` where the setting should take effect, or remove `{name}` from `{owner}` \
-                     and its config docs"
-                ),
-                legit_if: format!(
-                    "`{name}` is accepted only for backwards compatibility with older config files, or read by another \
-                     process after serialization"
-                ),
-                autofix: Vec::new(),
-            });
         }
     }
     findings
 }
 
-fn has_unsafe_keys_use(index: &Index, key: &SymbolKey) -> bool {
-    index.refs_of(key).iter().any(|r| r.kind == RefKind::Keys && !r.safe_keys)
+fn report(cfg: &ConfigType, field: &ConfigField, sites: Option<&[&Location]>, test_reads: Vec<&Location>) -> Finding {
+    let owner = &cfg.key.name;
+    let name = &field.key.name;
+    let loaded_line = match sites {
+        Some(sites) => format!("`{owner}` is loaded in production at {}", list_locations(sites.iter().copied())),
+        None => format!("`{owner}` is nested inside a loaded production configuration type"),
+    };
+    let read_line = if test_reads.is_empty() {
+        format!(
+            "no production or test code reads `{owner}.{name}`, and `{owner}` is not read whole or exported from an \
+             entry point"
+        )
+    } else {
+        format!("only test code reads `{owner}.{name}`, at {}; no production code reads it", list_locations(test_reads))
+    };
+    Finding {
+        rule: &RULE,
+        key: key(&cfg.key.file, format_args!("{owner}.{name}")),
+        at: field.at.clone(),
+        message: format!("config field `{owner}.{name}` is loaded in production but never read"),
+        evidence: vec![loaded_line, read_line],
+        fix: format!(
+            "read `{owner}.{name}` where the setting should take effect, or remove `{name}` from `{owner}` and its \
+             config docs"
+        ),
+        legit_if: format!(
+            "`{name}` is accepted only for backwards compatibility with older config files, or read by another \
+             process after serialization"
+        ),
+        autofix: Vec::new(),
+    }
+}
+
+fn has_unsafe_keys_use(index: &Index<'_>, key: &SymbolKey) -> bool {
+    index.refs_of(key).iter().any(|r| r.kind == RefKind::Keys { safe: false })
 }

@@ -3,7 +3,6 @@ use std::fmt::Write;
 use std::path::Path;
 
 use serde::Serialize;
-use serde_json::json;
 use tsuka_semantic::facts::Location;
 
 use crate::{Outcome, RULES, Severity};
@@ -22,33 +21,32 @@ pub fn pretty(root: &Path, outcome: &Outcome, color: bool) -> String {
         let at = &finding.at;
         let severity = finding.rule.profile.severity();
         let paint = if severity == Severity::Error { bold_red } else { bold_yellow };
-        let gutter = at.line.to_string().len().max(2);
-        let pad = " ".repeat(gutter);
-        writeln!(out, "{paint}{}[{}]{reset}{bold}: {}{reset}", severity.name(), finding.rule.name, finding.message)
-            .unwrap();
-        writeln!(out, "{pad}{bold_cyan}-->{reset} {}:{}:{}", at.file, at.line, at.column).unwrap();
+        let gutter = (usize::try_from(at.line.checked_ilog10().unwrap_or(0)).unwrap_or(0) + 1).max(2);
+        let _ =
+            writeln!(out, "{paint}{}[{}]{reset}{bold}: {}{reset}", severity.name(), finding.rule.name, finding.message);
+        let _ = writeln!(out, "{:gutter$}{bold_cyan}-->{reset} {at}", "");
 
         let source =
             sources.entry(&at.file).or_insert_with(|| std::fs::read_to_string(root.join(&at.file)).ok()).as_deref();
         if let Some(snippet) = source.and_then(|text| extract_snippet(text, at)) {
-            let (indent, carets) = (" ".repeat(snippet.offset), "^".repeat(snippet.width));
-            writeln!(out, "{pad} {bold_cyan}|{reset}").unwrap();
-            writeln!(out, "{bold_cyan}{:>gutter$} |{reset} {}", at.line, snippet.line).unwrap();
-            writeln!(out, "{pad} {bold_cyan}|{reset} {indent}{paint}{carets}{reset}").unwrap();
+            let offset = snippet.offset;
+            let width = snippet.width;
+            let _ = writeln!(out, "{:gutter$} {bold_cyan}|{reset}", "");
+            let _ = writeln!(out, "{bold_cyan}{:>gutter$} |{reset} {}", at.line, snippet.line);
+            let _ = writeln!(out, "{:gutter$} {bold_cyan}|{reset} {:offset$}{paint}{:^<width$}{reset}", "", "", "");
         }
 
         for evidence in &finding.evidence {
-            writeln!(out, "{pad} {bold_cyan}= evidence:{reset} {evidence}").unwrap();
+            let _ = writeln!(out, "{:gutter$} {bold_cyan}= evidence:{reset} {evidence}", "");
         }
-        writeln!(out, "{pad} {bold_cyan}={reset} {bold_green}fix:{reset} {}", finding.fix).unwrap();
-        writeln!(out, "{pad} {bold_cyan}={reset} {yellow}legit if:{reset} {}", finding.legit_if).unwrap();
+        let _ = writeln!(out, "{:gutter$} {bold_cyan}={reset} {bold_green}fix:{reset} {}", "", finding.fix);
+        let _ = writeln!(out, "{:gutter$} {bold_cyan}={reset} {yellow}legit if:{reset} {}", "", finding.legit_if);
         out.push('\n');
     }
 
     for note in &outcome.notes {
-        writeln!(out, "{bold_cyan}note{reset}: {}", note.message).unwrap();
-        let at = &note.at;
-        writeln!(out, "  {bold_cyan}-->{reset} {}:{}:{}", at.file, at.line, at.column).unwrap();
+        let _ = writeln!(out, "{bold_cyan}note{reset}: {}", note.message);
+        let _ = writeln!(out, "  {bold_cyan}-->{reset} {}", note.at);
     }
     if !outcome.notes.is_empty() {
         out.push('\n');
@@ -64,15 +62,15 @@ pub fn pretty(root: &Path, outcome: &Outcome, color: bool) -> String {
     let extras = if extras.is_empty() { String::new() } else { format!(" ({})", extras.join(", ")) };
     let count = outcome.findings.len();
     if count == 0 {
-        writeln!(out, "{bold}tsuka: no findings{extras}{reset}").unwrap();
+        let _ = writeln!(out, "{bold}tsuka: no findings{extras}{reset}");
     } else {
         let files = outcome.findings.iter().map(|finding| &finding.at.file).collect::<BTreeSet<_>>().len();
         let finding_word = if count == 1 { "finding" } else { "findings" };
         let file_word = if files == 1 { "file" } else { "files" };
-        writeln!(out, "{bold_red}{count} {finding_word}{reset}{bold} in {files} {file_word}{extras}{reset}").unwrap();
+        let _ = writeln!(out, "{bold_red}{count} {finding_word}{reset}{bold} in {files} {file_word}{extras}{reset}");
     }
     if let Some(hint) = fix_hint(outcome) {
-        writeln!(out, "{hint}").unwrap();
+        let _ = writeln!(out, "{hint}");
     }
     out
 }
@@ -80,7 +78,7 @@ pub fn pretty(root: &Path, outcome: &Outcome, color: bool) -> String {
 /// How many findings and unused suppressions `tsuka fix` can take; `None` when none.
 fn fix_hint(outcome: &Outcome) -> Option<String> {
     let fixable = outcome.findings.iter().filter(|finding| finding.fixable()).count();
-    let unused = outcome.notes.iter().filter(|note| note.fixable()).count();
+    let unused = outcome.notes.iter().filter(|note| note.removable_directive).count();
     let mut parts = Vec::new();
     if fixable > 0 {
         if fixable == outcome.findings.len() {
@@ -117,6 +115,21 @@ struct Tool {
 }
 
 #[derive(Serialize)]
+struct JsonLocation<'a> {
+    file: &'a str,
+    line: u32,
+    column: u32,
+    end_line: u32,
+    end_column: u32,
+}
+
+impl<'a> From<&'a Location> for JsonLocation<'a> {
+    fn from(loc: &'a Location) -> Self {
+        Self { file: &loc.file, line: loc.line, column: loc.column, end_line: loc.end_line, end_column: loc.end_column }
+    }
+}
+
+#[derive(Serialize)]
 struct JsonFinding<'a> {
     rule: &'static str,
     severity: &'static str,
@@ -124,7 +137,7 @@ struct JsonFinding<'a> {
     category: &'static str,
     fingerprint: String,
     message: &'a str,
-    location: &'a Location,
+    location: JsonLocation<'a>,
     evidence: &'a [String],
     fixable: bool,
     fix: &'a str,
@@ -136,7 +149,7 @@ struct JsonFinding<'a> {
 #[derive(Serialize)]
 struct JsonNote<'a> {
     message: &'a str,
-    location: &'a Location,
+    location: JsonLocation<'a>,
 }
 
 pub fn json(outcome: &Outcome) -> String {
@@ -152,7 +165,7 @@ pub fn json(outcome: &Outcome) -> String {
                 category: rule.category,
                 fingerprint: finding.fingerprint(),
                 message: &finding.message,
-                location: &finding.at,
+                location: JsonLocation::from(&finding.at),
                 evidence: &finding.evidence,
                 fixable: finding.fixable(),
                 fix: &finding.fix,
@@ -162,7 +175,11 @@ pub fn json(outcome: &Outcome) -> String {
             }
         })
         .collect();
-    let notes = outcome.notes.iter().map(|note| JsonNote { message: &note.message, location: &note.at }).collect();
+    let notes = outcome
+        .notes
+        .iter()
+        .map(|note| JsonNote { message: &note.message, location: JsonLocation::from(&note.at) })
+        .collect();
     let report = Json {
         schema_version: SCHEMA_VERSION,
         tool: Tool { name: "tsuka", version: VERSION },
@@ -176,38 +193,52 @@ pub fn json(outcome: &Outcome) -> String {
     serde_json::to_string_pretty(&report).expect("reports serialize") + "\n"
 }
 
+fn pascal_case(kebab: &str) -> String {
+    let mut out = String::with_capacity(kebab.len());
+    for word in kebab.split('-') {
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            out.extend(first.to_uppercase());
+            out.push_str(chars.as_str());
+        }
+    }
+    out
+}
+
 /// SARIF 2.1.0, in the shape GitHub code scanning accepts.
 pub fn sarif(outcome: &Outcome) -> String {
-    let rules: Vec<_> = RULES
+    let rules: Vec<serde_json::Value> = RULES
         .iter()
         .map(|rule| {
-            let name: String = rule.name.split('-').flat_map(|word| word.split_at_checked(1)).map(|(head, tail)| head.to_uppercase() + tail).collect();
-            json!({
+            let docs_url = rule.docs_url();
+            let help_text = format!("{} Suppress with `{}`. See {docs_url}", rule.summary, rule.suppress());
+            serde_json::json!({
                 "id": rule.name,
-                "name": name,
+                "name": pascal_case(rule.name),
                 "shortDescription": { "text": rule.summary },
                 "fullDescription": { "text": rule.summary },
-                "helpUri": rule.docs_url(),
-                "help": { "text": format!("{} Suppress with `{}`. See {}", rule.summary, rule.suppress(), rule.docs_url()) },
+                "helpUri": docs_url,
+                "help": { "text": help_text },
                 "defaultConfiguration": { "level": rule.profile.severity().name() },
                 "properties": { "tags": [rule.category, rule.profile.name()] },
             })
         })
         .collect();
-    let results: Vec<_> = outcome
+    let results: Vec<serde_json::Value> = outcome
         .findings
         .iter()
         .map(|finding| {
             let rule = finding.rule;
-            let evidence: String = finding.evidence.iter().map(|line| format!("\nevidence: {line}")).collect();
+            let mut text = String::from(finding.message.as_str());
+            for line in &finding.evidence {
+                let _ = write!(text, "\nevidence: {line}");
+            }
+            let _ = write!(text, "\nfix: {}\nlegit if: {}", finding.fix, finding.legit_if);
             let at = &finding.at;
-            json!({
+            let mut result = serde_json::json!({
                 "ruleId": rule.name,
-                "ruleIndex": RULES.iter().position(|other| other.name == rule.name),
                 "level": rule.profile.severity().name(),
-                "message": {
-                    "text": format!("{}{evidence}\nfix: {}\nlegit if: {}", finding.message, finding.fix, finding.legit_if),
-                },
+                "message": { "text": text },
                 "locations": [{
                     "physicalLocation": {
                         "artifactLocation": { "uri": at.file, "uriBaseId": "%SRCROOT%" },
@@ -220,10 +251,16 @@ pub fn sarif(outcome: &Outcome) -> String {
                     },
                 }],
                 "partialFingerprints": { "tsuka/v1": finding.fingerprint() },
-            })
+            });
+            if let Some(idx) = RULES.iter().position(|other| other.name == rule.name)
+                && let Some(obj) = result.as_object_mut()
+            {
+                obj.insert("ruleIndex".to_owned(), serde_json::Value::from(idx));
+            }
+            result
         })
         .collect();
-    let report = json!({
+    let report = serde_json::json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
         "runs": [{
@@ -236,8 +273,8 @@ pub fn sarif(outcome: &Outcome) -> String {
                     "rules": rules,
                 },
             },
-            "results": results,
             "columnKind": "utf16CodeUnits",
+            "results": results,
         }],
     });
     format!("{report:#}\n")
@@ -278,11 +315,14 @@ struct Snippet {
 }
 
 fn extract_snippet(source: &str, at: &Location) -> Option<Snippet> {
-    let raw = source.lines().nth(at.line.checked_sub(1)? as usize)?;
-    let start_char = utf16_offset_to_char_index(raw, at.column.saturating_sub(1) as usize);
+    let line_idx = usize::try_from(at.line.checked_sub(1)?).ok()?;
+    let raw = source.lines().nth(line_idx)?;
+    let start_col = usize::try_from(at.column.saturating_sub(1)).ok()?;
+    let start_char = utf16_offset_to_char_index(raw, start_col);
     // A node that spans lines is underlined to the end of its first line.
     let end_char = if at.end_line == at.line {
-        utf16_offset_to_char_index(raw, at.end_column.saturating_sub(1) as usize)
+        let end_col = usize::try_from(at.end_column.saturating_sub(1)).ok()?;
+        utf16_offset_to_char_index(raw, end_col)
     } else {
         raw.chars().count()
     };
@@ -340,19 +380,44 @@ fn extract_snippet(source: &str, at: &Location) -> Option<Snippet> {
 
 fn utf16_offset_to_char_index(line: &str, utf16_col: usize) -> usize {
     let mut utf16 = 0;
-    for (idx, ch) in line.chars().enumerate() {
+    let mut count = 0;
+    for ch in line.chars() {
         if utf16 >= utf16_col {
-            return idx;
+            return count;
         }
         utf16 += ch.len_utf16();
+        count += 1;
     }
-    line.chars().count()
+    count
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Finding, Note, rule};
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let base =
+                option_env!("CARGO_TARGET_TMPDIR").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+            let path = base.join(format!("tsuka-report-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn at(line: u32, column: u32, end_column: u32) -> Location {
         Location { file: "src/api.ts".into(), line, column, end_line: line, end_column }
@@ -370,22 +435,22 @@ mod tests {
             autofix: Vec::new(),
         };
         let note =
-            Note { at: at(3, 1, 30), message: "unused tsuka-ignore[pass-through]".into(), unused_directive: None };
+            Note { at: at(3, 1, 30), message: "unused tsuka-ignore[pass-through]".into(), removable_directive: false };
         Outcome { findings: vec![finding], suppressed: 2, baselined: 0, notes: vec![note] }
     }
 
     #[test]
     fn pretty_renders_snippet_notes_and_summary() {
-        let dir = std::env::temp_dir().join(format!("tsuka-report-test-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let dir = TempDir::new("pretty");
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
         std::fs::write(
-            dir.join("src/api.ts"),
+            dir.path().join("src/api.ts"),
             "export function fetchUser(id: string, retries: number): string {\n  return `${id}:${retries}`;\n}\n",
         )
         .unwrap();
 
         let outcome = sample();
-        let plain = pretty(&dir, &outcome, false);
+        let plain = pretty(dir.path(), &outcome, false);
         assert!(plain.starts_with("warning[invariant-argument]: "));
         assert!(plain.contains(" 1 | export function fetchUser(id: string, retries: number): string {\n"));
         assert!(plain.contains("   |                                       ^^^^^^^^^^^^^^^\n"));
@@ -393,13 +458,12 @@ mod tests {
         assert!(plain.ends_with("1 finding in 1 file (2 suppressed)\n"));
         assert!(!plain.contains('\x1b'));
 
-        let colored = pretty(&dir, &outcome, true);
-        let _ = std::fs::remove_dir_all(&dir);
+        let colored = pretty(dir.path(), &outcome, true);
         assert!(colored.contains("\x1b[1;33mwarning[invariant-argument]\x1b[0m"));
         assert!(colored.contains("\x1b[1;33m^^^^^^^^^^^^^^^\x1b[0m"));
 
         let clean = Outcome { baselined: 1, ..Outcome::default() };
-        assert_eq!(pretty(&dir, &clean, false), "tsuka: no findings (1 baselined)\n");
+        assert_eq!(pretty(dir.path(), &clean, false), "tsuka: no findings (1 baselined)\n");
     }
 
     #[test]
@@ -417,6 +481,25 @@ mod tests {
         assert_eq!(finding["suppress"], "// tsuka-ignore[invariant-argument]: <reason>");
         assert_eq!(finding["docs_url"], "https://github.com/PfauLabs/tsuka/blob/main/docs/rules/invariant-argument.md");
         assert_eq!(report["notes"][0]["location"]["line"], 3);
+    }
+
+    #[test]
+    fn sarif_preserves_contract_and_key_order() {
+        let raw = sarif(&sample());
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        // Round-tripping through `serde_json::Value` (alphabetical BTreeMap order) must be byte-identical.
+        assert_eq!(raw, format!("{parsed:#}\n"));
+        assert_eq!(parsed["version"], "2.1.0");
+        assert_eq!(parsed["runs"][0]["columnKind"], "utf16CodeUnits");
+        let result = &parsed["runs"][0]["results"][0];
+        assert_eq!(result["ruleId"], "invariant-argument");
+        assert!(result["ruleIndex"].is_u64());
+        assert_eq!(result["level"], "warning");
+        assert_eq!(result["partialFingerprints"]["tsuka/v1"], sample().findings[0].fingerprint());
+        assert_eq!(result["locations"][0]["physicalLocation"]["artifactLocation"]["uri"], "src/api.ts");
+        assert_eq!(result["locations"][0]["physicalLocation"]["region"]["endColumn"], 54);
+        assert_eq!(pascal_case("invariant-argument"), "InvariantArgument");
+        assert_eq!(pascal_case("über-rule"), "ÜberRule");
     }
 
     #[test]

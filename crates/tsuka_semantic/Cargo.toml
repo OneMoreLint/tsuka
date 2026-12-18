@@ -19,4 +19,3 @@ tsrs_tsoptions.workspace = true
 tsrs_vfs.workspace = true
 tsrs_scanner.workspace = true
 serde_json.workspace = true
-serde.workspace = true

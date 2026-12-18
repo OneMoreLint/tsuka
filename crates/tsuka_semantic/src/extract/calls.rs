@@ -1,0 +1,353 @@
+use tsrs_ast::{self as ast, Kind, ModifierFlags, Node, SymbolFlags};
+use tsrs_core::P;
+
+use super::{
+    Extractor, callee_function, callee_function_or_method, implementation, is_async_fn, literal, own_params,
+    single_var_statement, source_text, stubs, types,
+};
+use crate::facts::{
+    Arg, ArgValue, Call, CallEdge, Forward, Function, Location, Param, ParamDefault, SymbolKey, Target, TypeReplacement,
+};
+
+impl Extractor<'_> {
+    pub(super) fn function(&mut self, declaration: P<Node>, function: P<Node>) -> Option<(SymbolKey, Location)> {
+        let key = self.decl_key(declaration)?;
+        let at = self.name_loc(declaration);
+        let is_pub = self.public.contains(&key);
+        let params =
+            if is_pub { Vec::new() } else { own_params(function).iter().map(|&param| self.param(param)).collect() };
+        let forward = self.forward(declaration, function);
+        let returns = if is_pub { None } else { self.returns(function) };
+        self.body_shape(declaration, function);
+        self.stub(declaration, function, stubs::StubOwner::Free);
+        if is_async_fn(function) {
+            self.record_async_callable(&key, &at);
+        }
+        let decl_extent = (!is_pub || forward.is_some()).then(|| self.function_decl_extent(declaration)).flatten();
+        let type_params = if is_pub { Vec::new() } else { types::type_params(function) };
+        self.facts.functions.push(Function {
+            at: at.clone(),
+            decl_extent,
+            key: key.clone(),
+            deprecated: ast::is_deprecated_declaration(declaration),
+            type_params,
+            params,
+            forward,
+            returns,
+        });
+        Some((key, at))
+    }
+
+    fn param(&mut self, param: P<Node>) -> Param {
+        let data = param.as_parameter_declaration();
+        let question_token = data.question_token();
+        let initializer = data.initializer();
+        let type_node = param.type_node();
+        let empty_object_default = initializer.is_some_and(|value| source_text(value).trim() == "{}");
+        let di_bag = (question_token.is_some() || empty_object_default) && self.is_di_bag(param);
+        let default = initializer.map(|init| {
+            let text = source_text(init).to_string();
+            let ambient = !self.is_static_default(init, 0) || (empty_object_default && di_bag);
+            let tail = type_node.map(|type_node| self.tail_loc(type_node, init));
+            ParamDefault { text, ambient, tail }
+        });
+        let named = param.name().is_some_and(|name| name.kind() == Kind::Identifier);
+        let non_nullish_type = type_node.and_then(|node| {
+            types::strip_nullish_type_text(node).map(|text| TypeReplacement { at: self.loc(node), text })
+        });
+        Param {
+            key: if named { self.decl_key(param) } else { None },
+            at: self.loc(param),
+            default,
+            di_bag: question_token.is_some() && di_bag,
+            rest: data.dot_dot_dot_token().is_some(),
+            nullable: self.nullable_param(param),
+            question: question_token.map(|token| self.loc(token)),
+            non_nullish_type,
+        }
+    }
+
+    /// Full declaration span of a standalone function declaration or single-declarator variable statement.
+    fn function_decl_extent(&self, declaration: P<Node>) -> Option<Location> {
+        match declaration.kind() {
+            Kind::FunctionDeclaration => {
+                (!ast::has_syntactic_modifier(declaration, ModifierFlags::Default)).then(|| self.loc(declaration))
+            }
+            Kind::VariableDeclaration => single_var_statement(declaration).map(|stmt| self.loc(stmt)),
+            _ => None,
+        }
+    }
+
+    /// The call this function's body consists of, if it passes every parameter on, unchanged and in order.
+    /// Nested/local closures (such as DOM event listeners or React `useEffectEvent` wrappers) are left out.
+    fn forward(&mut self, declaration: P<Node>, function: P<Node>) -> Option<Forward> {
+        if ast::get_containing_function(declaration).is_some()
+            || declaration.symbol().is_some_and(|symbol| symbol.declarations().len() > 1)
+        {
+            return None;
+        }
+        let call = self.single_forwarded_call(function)?;
+        let callee = ast::skip_parentheses(call.expression()?);
+        if !self.names_function(callee) {
+            return None;
+        }
+        let callee_text = source_text(callee).to_string();
+        let plain_identifier = callee.kind() == Kind::Identifier;
+        let target = match self.resolve(callee).and_then(|symbol| self.callable_key(symbol)) {
+            Some(key) => Target::Workspace(key),
+            None => Target::External(callee_text.clone()),
+        };
+        Some(Forward { target, construct: call.kind() == Kind::NewExpression, callee_text, plain_identifier })
+    }
+
+    /// The single call or `new` expression that `function`'s body consists of (unwrapping `return` and `await`),
+    /// if every parameter is passed unchanged and in order and the callee has an identical signature.
+    pub(super) fn single_forwarded_call(&mut self, function: P<Node>) -> Option<P<Node>> {
+        let body = function.body()?;
+        let returned = if body.kind() == Kind::Block {
+            let [statement] = body.statements() else {
+                return None;
+            };
+            if !matches!(statement.kind(), Kind::ReturnStatement | Kind::ExpressionStatement) {
+                return None;
+            }
+            statement.expression()?
+        } else {
+            body
+        };
+        let mut call = ast::skip_parentheses(returned);
+        if call.kind() == Kind::AwaitExpression {
+            call = ast::skip_parentheses(call.expression()?);
+        }
+        if !matches!(call.kind(), Kind::CallExpression | Kind::NewExpression) {
+            return None;
+        }
+        if !self.params_match_args(function, call) {
+            return None;
+        }
+        (self.same_signature(function, call) && !self.specializes(call)).then_some(call)
+    }
+
+    fn params_match_args(&mut self, function: P<Node>, call: P<Node>) -> bool {
+        let params = own_params(function);
+        let args = call.arguments();
+        if params.len() != args.len() {
+            return false;
+        }
+        for (&param, &arg) in params.iter().zip(args) {
+            let data = param.as_parameter_declaration();
+            if data.initializer().is_some() || param.name().is_none_or(|name| name.kind() != Kind::Identifier) {
+                return false;
+            }
+            let passed = if data.dot_dot_dot_token().is_some() {
+                if arg.kind() != Kind::SpreadElement {
+                    return false;
+                }
+                let Some(inner) = arg.expression() else {
+                    return false;
+                };
+                inner
+            } else {
+                arg
+            };
+            let passed = ast::skip_parentheses(passed);
+            if passed.kind() != Kind::Identifier
+                || self.checker.get_symbol_at_location_exported(passed) != param.symbol()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether the call fixes a type argument of a generic callee to a concrete type, as typed hooks such as
+    /// `useAppDispatch = () => useDispatch<AppDispatch>()` do: a direct call of the callee would not get that type.
+    fn specializes(&mut self, call: P<Node>) -> bool {
+        let signature = self.checker.get_resolved_signature_exported(call);
+        let arguments = self.checker.get_type_arguments_for_resolved_signature(signature);
+        arguments.into_iter().any(|argument| !self.opaque(argument, 0))
+    }
+
+    /// Whether `callee` is a plain name or a member of a namespace import, as opposed to a method of some value.
+    fn names_function(&mut self, callee: P<Node>) -> bool {
+        match callee.kind() {
+            Kind::Identifier => true,
+            Kind::PropertyAccessExpression => {
+                callee.expression().and_then(|object| self.resolve(object)).is_some_and(|symbol| {
+                    symbol.flags().intersects(SymbolFlags::ValueModule | SymbolFlags::NamespaceModule)
+                })
+            }
+            _ => false,
+        }
+    }
+
+    fn same_signature(&mut self, function: P<Node>, call: P<Node>) -> bool {
+        let checker = &mut *self.checker;
+        let own = checker.get_signature_from_declaration_exported(function);
+        let called = checker.get_resolved_signature_exported(call);
+        if own.parameters().len() != called.parameters().len()
+            || own.min_argument_count() != called.min_argument_count()
+            || own.has_rest_parameter() != called.has_rest_parameter()
+        {
+            return false;
+        }
+        for (&a, &b) in own.parameters().iter().zip(called.parameters()) {
+            let a = checker.get_type_of_symbol_exported(a);
+            let b = checker.get_type_of_symbol_exported(b);
+            if !checker.is_type_identical_to(a, b) {
+                return false;
+            }
+        }
+        let a = checker.get_return_type_of_signature(own);
+        let b = checker.get_return_type_of_signature(called);
+        checker.is_type_identical_to(a, b)
+    }
+
+    pub(super) fn call(&mut self, call: P<Node>) {
+        let Some(callee) = call.expression().map(ast::skip_parentheses) else {
+            return;
+        };
+        self.mutation(callee);
+        let is_prop_access = callee.kind() == Kind::PropertyAccessExpression;
+        let direct_sym = if is_prop_access { None } else { self.resolve(callee) };
+        if self.enclosing.is_some() {
+            let target_sym =
+                if is_prop_access { callee.name().and_then(|name| self.resolve(name)) } else { direct_sym };
+            if let Some(target_sym) = target_sym
+                && let Some(to) = self.callable_or_method_key(target_sym)
+                && let Some((from, _)) = &self.enclosing
+            {
+                let from = from.clone();
+                let to_async = implementation(target_sym).and_then(callee_function_or_method).is_some_and(is_async_fn);
+                self.facts.call_edges.push(CallEdge { from, to, to_async });
+            }
+        }
+        let sym = if is_prop_access { self.resolve(callee) } else { direct_sym };
+        let resolved = sym.and_then(|symbol| Some((symbol, self.callable_key(symbol)?)));
+        let Some((symbol, key)) = resolved else {
+            self.pass_out(call);
+            return;
+        };
+        if self.public.contains(&key) {
+            self.facts.calls.push(Call {
+                callee: key,
+                from: self.enclosing_key().cloned(),
+                at: self.loc(call),
+                args: Vec::new(),
+                spread: false,
+            });
+            return;
+        }
+        let declaration = implementation(symbol);
+        let params = declaration.and_then(callee_function).map_or(&[][..], own_params);
+        let mut args = Vec::new();
+        let mut spread = false;
+        for (position, &arg) in call.arguments().iter().enumerate() {
+            if arg.kind() == Kind::SpreadElement {
+                spread = true;
+                break;
+            }
+            args.push(self.argument(arg, params.get(position).copied()));
+        }
+        self.facts.calls.push(Call {
+            callee: key,
+            from: self.enclosing_key().cloned(),
+            at: self.loc(call),
+            args,
+            spread,
+        });
+        if let Some(declaration) = declaration
+            && let Some(generic) = types::generic_declaration(declaration)
+        {
+            self.instantiate(call, declaration, generic);
+        }
+    }
+
+    fn argument(&mut self, arg: P<Node>, param: Option<P<Node>>) -> Arg {
+        let value = self.arg_value(arg);
+        let nullable = param.is_some_and(|param| self.nullable_param(param));
+        let maybe_nullish = nullable && self.may_be_nullish(arg);
+        let has_default = param.is_some_and(|param| param.as_parameter_declaration().initializer().is_some());
+        let maybe_undefined = has_default && self.may_be_undefined(arg);
+        Arg { value, maybe_nullish, maybe_undefined }
+    }
+
+    pub(super) fn new_expression(&mut self, new: P<Node>) {
+        self.pass_out(new);
+        let Some(class) = new
+            .expression()
+            .and_then(|class| self.resolve_decl(class))
+            .filter(|declaration| declaration.kind() == Kind::ClassDeclaration)
+        else {
+            return;
+        };
+        if let Some(generic) = types::generic_declaration(class) {
+            self.instantiate(new, class, generic);
+        }
+    }
+
+    /// Records the type arguments a call or `new` resolves to, inferred ones included.
+    fn instantiate(&mut self, call: P<Node>, declaration: P<Node>, generic: P<Node>) {
+        let Some(target) = self.instantiation_target(call, declaration, generic) else {
+            return;
+        };
+        let signature = self.checker.get_resolved_signature_exported(call);
+        let arguments = self.checker.get_type_arguments_for_resolved_signature(signature);
+        self.instantiation(call, target, generic, &arguments);
+    }
+
+    fn arg_value(&mut self, arg: P<Node>) -> ArgValue {
+        let arg = ast::skip_parentheses(arg);
+        if let Some(literal) = literal(arg) {
+            return ArgValue::Literal(literal);
+        }
+        match arg.kind() {
+            Kind::Identifier if arg.text() == "undefined" => ArgValue::Literal("undefined".into()),
+            Kind::Identifier | Kind::PropertyAccessExpression => {
+                match self.resolve(arg).and_then(|symbol| self.constant_key(symbol)) {
+                    Some(key) => ArgValue::Constant { key, written: source_text(arg).to_string() },
+                    None => ArgValue::Other,
+                }
+            }
+            _ => ArgValue::Other,
+        }
+    }
+
+    fn is_static_default(&mut self, node: P<Node>, depth: u32) -> bool {
+        const MAX_DEPTH: u32 = 32;
+        if depth > MAX_DEPTH {
+            return false;
+        }
+        let node = ast::skip_parentheses(node);
+        if literal(node).is_some() {
+            return true;
+        }
+        match node.kind() {
+            Kind::Identifier if node.text() == "undefined" => true,
+            Kind::Identifier | Kind::PropertyAccessExpression => {
+                self.resolve(node).and_then(|symbol| self.constant_key(symbol)).is_some()
+            }
+            Kind::PrefixUnaryExpression => self.is_static_default(node.as_prefix_unary_expression().operand, depth + 1),
+            Kind::BinaryExpression => {
+                let data = node.as_binary_expression();
+                self.is_static_default(data.left, depth + 1) && self.is_static_default(data.right.get(), depth + 1)
+            }
+            Kind::AsExpression | Kind::SatisfiesExpression => {
+                node.expression().is_some_and(|operand| self.is_static_default(operand, depth + 1))
+            }
+            Kind::ArrayLiteralExpression => node
+                .as_array_literal_expression()
+                .elements
+                .nodes()
+                .iter()
+                .all(|&element| element.kind() != Kind::SpreadElement && self.is_static_default(element, depth + 1)),
+            Kind::ObjectLiteralExpression => {
+                node.as_object_literal_expression().properties.nodes().iter().all(|&property| {
+                    property.kind() == Kind::PropertyAssignment
+                        && property.initializer().is_some_and(|value| self.is_static_default(value, depth + 1))
+                })
+            }
+            _ => false,
+        }
+    }
+}

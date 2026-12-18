@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use tsrs_ast::{Kind, SourceFile, Symbol, SymbolFlags};
@@ -9,16 +8,18 @@ use tsrs_core::P;
 use tsrs_core::context::Context;
 use tsrs_core::tspath;
 use tsrs_tsoptions::outputpaths::{ForceEmitPaths, get_output_paths_for};
+use tsrs_vfs::FS;
 
+use crate::Error;
 use crate::extract::{key_of_declaration, resolve_alias};
 use crate::facts::SymbolKey;
-use crate::{Error, normalize_fs_path};
 
 const ASSET_EXTENSIONS: &[&str] = &[
     ".json", ".css", ".scss", ".less", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".wasm", ".md", ".txt",
     ".html", ".map",
 ];
 const SOURCE_EXTENSIONS: &[&str] = &[".ts", ".tsx", ".mts", ".cts"];
+const NON_SOURCE_MODULE_EXTENSIONS: &[&str] = &[".d.ts", ".d.mts", ".d.cts", ".js", ".mjs", ".cjs"];
 const EMIT_PREFIXES: &[&str] = &["dist/", "lib/", "build/", "out/"];
 
 const SERVER_DEPS: &[&str] = &[
@@ -47,11 +48,12 @@ pub(crate) struct PackageSurface {
 /// entry points in `package.json`, plus packages that declare `"bin"` without any server/HTTP/realtime dependency.
 pub(crate) fn public_declarations(
     root: &str,
-    program: &'static Program,
+    fs: &dyn FS,
+    program: &Program,
     ctx: &Context,
     files: &[P<SourceFile>],
 ) -> Result<PackageSurface, Error> {
-    let packages = group_by_package(root, files);
+    let packages = group_by_package(root, fs, files);
     if packages.is_empty() {
         return Ok(PackageSurface { public: BTreeSet::new(), cli_only_packages: BTreeSet::new() });
     }
@@ -61,10 +63,8 @@ pub(crate) fn public_declarations(
     let mut cli_only_packages = BTreeSet::new();
     for (pkg_dir, pkg_files) in &packages {
         let manifest_path = tspath::combine_paths(pkg_dir, &["package.json"]);
-        let text = match std::fs::read_to_string(&manifest_path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(source) => return Err(Error::Io { path: manifest_path, source }),
+        let Some(text) = fs.read_file(&manifest_path) else {
+            continue;
         };
         let manifest =
             serde_json::from_str::<Value>(&text).map_err(|source| Error::Manifest { path: manifest_path, source })?;
@@ -79,11 +79,15 @@ pub(crate) fn public_declarations(
         collect_package_entries(pkg_dir, &manifest, private, pkg_files, &by_output, &mut entries);
     }
 
+    if entries.is_empty() {
+        return Ok(PackageSurface { public: BTreeSet::new(), cli_only_packages });
+    }
+
     let mut checker = program.get_type_checker(ctx);
     let mut public = BTreeSet::new();
-    let mut visited = BTreeSet::new();
+    let mut visited: BTreeSet<&'static str> = BTreeSet::new();
     for file in entries {
-        if visited.insert(file.file_name().to_string())
+        if visited.insert(file.get().file_name())
             && let Some(module) = file.symbol()
         {
             collect_exports(root, &mut checker, module, &mut visited, &mut public);
@@ -106,27 +110,54 @@ fn is_cli_only_manifest(manifest: &Value) -> bool {
 }
 
 /// Groups each source file under the nearest ancestor directory (up to `root`) that contains a `package.json`.
-fn group_by_package(root: &str, files: &[P<SourceFile>]) -> BTreeMap<String, Vec<P<SourceFile>>> {
-    let root = Path::new(root);
-    let mut package_of_dir: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
+fn group_by_package(root: &str, fs: &dyn FS, files: &[P<SourceFile>]) -> BTreeMap<String, Vec<P<SourceFile>>> {
+    let mut package_of_dir: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut packages: BTreeMap<String, Vec<P<SourceFile>>> = BTreeMap::new();
     for &file in files {
-        let Some(dir) = Path::new(file.file_name()).parent() else {
+        let dir = tspath::get_directory_path(file.file_name());
+        if dir == file.file_name() {
             continue;
-        };
-        if let Some(package) = package_of_dir.entry(dir.to_path_buf()).or_insert_with(|| nearest_package(root, dir)) {
-            packages.entry(package.clone()).or_default().push(file);
+        }
+        if let Some(package) = nearest_package(root, fs, &dir, &mut package_of_dir) {
+            packages.entry(package).or_default().push(file);
         }
     }
     packages
 }
 
-/// The nearest directory from `dir` up to `root` that holds a `package.json`.
-fn nearest_package(root: &Path, dir: &Path) -> Option<String> {
-    dir.ancestors()
-        .take_while(|ancestor| ancestor.starts_with(root))
-        .find(|ancestor| ancestor.join("package.json").is_file())
-        .map(normalize_fs_path)
+/// The nearest directory from `dir` up to `root` that holds a `package.json`, caching every visited ancestor.
+fn nearest_package(root: &str, fs: &dyn FS, dir: &str, cache: &mut BTreeMap<String, Option<String>>) -> Option<String> {
+    if let Some(cached) = cache.get(dir) {
+        return cached.clone();
+    }
+    let mut visited = Vec::new();
+    let mut cur = dir.to_owned();
+    let found = loop {
+        if cur != root && crate::under_root(root, &cur).is_none() {
+            break None;
+        }
+        if let Some(cached) = cache.get(&cur) {
+            break cached.clone();
+        }
+        let manifest = tspath::combine_paths(&cur, &["package.json"]);
+        if fs.file_exists(&manifest) {
+            visited.push(cur.clone());
+            break Some(cur);
+        }
+        visited.push(cur.clone());
+        if cur == root {
+            break None;
+        }
+        let parent = tspath::get_directory_path(&cur);
+        if parent == cur {
+            break None;
+        }
+        cur = parent;
+    };
+    for ancestor in visited {
+        cache.insert(ancestor, found.clone());
+    }
+    found
 }
 
 fn collect_package_entries(
@@ -137,7 +168,7 @@ fn collect_package_entries(
     by_output: &BTreeMap<String, P<SourceFile>>,
     entries: &mut Vec<P<SourceFile>>,
 ) {
-    let mut groups: Vec<Vec<String>> = Vec::new();
+    let mut groups: Vec<Vec<&str>> = Vec::new();
     let mut root_group = Vec::new();
     for field in ["main", "module", "types", "typings"] {
         if let Some(value) = manifest.get(field) {
@@ -156,7 +187,7 @@ fn collect_package_entries(
     if let Some(bin) = manifest.get("bin") {
         let mut bins = Vec::new();
         collect_strings(bin, &mut bins);
-        for specifier in &bins {
+        for specifier in bins {
             if !specifier.contains('*')
                 && let Some(file) = resolve_entry(pkg_dir, specifier, by_output)
             {
@@ -166,7 +197,7 @@ fn collect_package_entries(
     }
 
     for group in &groups {
-        let code: Vec<&str> = group.iter().map(String::as_str).filter(|s| is_code_specifier(s)).collect();
+        let code: Vec<&str> = group.iter().copied().filter(|s| is_code_specifier(s)).collect();
         if code.is_empty() {
             continue;
         }
@@ -189,8 +220,8 @@ fn collect_package_entries(
 }
 
 /// One group for each subpath of a subpath map (`{ ".": ..., "./utils": ... }`), or one for the whole field.
-fn collect_export_groups(exports: &Value, groups: &mut Vec<Vec<String>>) {
-    let subpaths: Vec<&Value> = match exports {
+fn collect_export_groups<'a>(exports: &'a Value, groups: &mut Vec<Vec<&'a str>>) {
+    let subpaths: Vec<&'a Value> = match exports {
         Value::Object(map) if map.keys().any(|key| key.starts_with('.')) => map.values().collect(),
         _ => vec![exports],
     };
@@ -204,12 +235,18 @@ fn collect_export_groups(exports: &Value, groups: &mut Vec<Vec<String>>) {
 }
 
 fn is_code_specifier(specifier: &str) -> bool {
-    let lower = specifier.to_ascii_lowercase();
-    !ASSET_EXTENSIONS.iter().any(|ext| lower.ends_with(ext))
+    let bytes = specifier.as_bytes();
+    !ASSET_EXTENSIONS.iter().any(|ext| {
+        bytes
+            .len()
+            .checked_sub(ext.len())
+            .and_then(|start| bytes.get(start..))
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(ext.as_bytes()))
+    })
 }
 
 fn resolve_entry(pkg_dir: &str, specifier: &str, by_output: &BTreeMap<String, P<SourceFile>>) -> Option<P<SourceFile>> {
-    let path = tspath::normalize_path(&format!("{pkg_dir}/{specifier}"));
+    let path = tspath::normalize_path(&tspath::combine_paths(pkg_dir, &[specifier]));
     if let Some(&file) = by_output.get(&path).or_else(|| by_output.get(&format!("{path}.js"))) {
         return Some(file);
     }
@@ -217,7 +254,8 @@ fn resolve_entry(pkg_dir: &str, specifier: &str, by_output: &BTreeMap<String, P<
     let stem = strip_module_extension(rel);
     let try_stem = |candidate: &str| {
         SOURCE_EXTENSIONS.iter().find_map(|ext| {
-            let full = tspath::normalize_path(&format!("{pkg_dir}/{candidate}{ext}"));
+            let file_rel = format!("{candidate}{ext}");
+            let full = tspath::normalize_path(&tspath::combine_paths(pkg_dir, &[&file_rel]));
             by_output.get(&full).copied()
         })
     };
@@ -238,15 +276,16 @@ fn resolve_entry(pkg_dir: &str, specifier: &str, by_output: &BTreeMap<String, P<
 }
 
 fn strip_module_extension(path: &str) -> &str {
-    [".d.ts", ".d.mts", ".d.cts", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"]
-        .into_iter()
+    NON_SOURCE_MODULE_EXTENSIONS
+        .iter()
+        .chain(SOURCE_EXTENSIONS)
         .find_map(|extension| path.strip_suffix(extension))
         .unwrap_or(path)
 }
 
-fn collect_strings(value: &Value, out: &mut Vec<String>) {
+fn collect_strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
     match value {
-        Value::String(text) => out.push(text.clone()),
+        Value::String(text) => out.push(text.as_str()),
         Value::Object(map) => map.values().for_each(|value| collect_strings(value, out)),
         Value::Array(items) => items.iter().for_each(|value| collect_strings(value, out)),
         _ => {}
@@ -254,7 +293,7 @@ fn collect_strings(value: &Value, out: &mut Vec<String>) {
 }
 
 /// Each source file under its own path and the paths of the JavaScript and declarations emitted for it.
-fn files_by_output_path(program: &'static Program, files: &[P<SourceFile>]) -> BTreeMap<String, P<SourceFile>> {
+fn files_by_output_path(program: &Program, files: &[P<SourceFile>]) -> BTreeMap<String, P<SourceFile>> {
     let options = program.options();
     let mut by_path = BTreeMap::new();
     for &file in files {
@@ -278,7 +317,7 @@ fn collect_exports(
     root: &str,
     checker: &mut Checker,
     module: P<Symbol>,
-    visited: &mut BTreeSet<String>,
+    visited: &mut BTreeSet<&'static str>,
     public: &mut BTreeSet<SymbolKey>,
 ) {
     for export in checker.get_exports_of_module_exported(module) {
@@ -287,7 +326,7 @@ fn collect_exports(
             continue;
         };
         if declaration.kind() == Kind::SourceFile {
-            if visited.insert(declaration.as_source_file_p().file_name().to_string()) {
+            if visited.insert(declaration.as_source_file_p().get().file_name()) {
                 collect_exports(root, checker, target, visited, public);
             }
         } else if let Some(key) = key_of_declaration(root, declaration)

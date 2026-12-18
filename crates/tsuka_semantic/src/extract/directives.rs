@@ -3,14 +3,14 @@ use std::collections::BTreeSet;
 use tsrs_ast::{Node, SourceFile};
 use tsrs_core::P;
 
-use super::line_and_column;
-use crate::facts::{Directive, Location};
-use crate::relative;
+use super::node_pos;
+use crate::facts::{Directive, DirectiveScope, Location};
+use crate::line_and_column;
 
 const MARKER: &str = "tsuka-ignore";
 
 /// The `tsuka-ignore` comments of `file`, in source order.
-pub(super) fn directives(root: &str, file: P<SourceFile>) -> Vec<Directive> {
+pub(super) fn directives(path: &str, file: P<SourceFile>) -> Vec<Directive> {
     let text = file.text();
     if !text.contains(MARKER) {
         return Vec::new();
@@ -26,30 +26,40 @@ pub(super) fn directives(root: &str, file: P<SourceFile>) -> Vec<Directive> {
             let comment = text.get(pos as usize..end as usize)?;
             let body = match comment.strip_prefix("//") {
                 Some(body) => body,
-                None => comment.trim_start_matches("/*").trim_end_matches("*/").trim_start_matches('*'),
+                None => {
+                    let inner = comment.strip_prefix("/*").unwrap_or(comment);
+                    let inner = inner.strip_suffix("*/").unwrap_or(inner);
+                    inner.trim_start_matches('*')
+                }
             };
-            let (scope, rules, reason) = parse(body.trim())?;
+            let parsed = parse(body.trim())?;
             let (line, column) = line_and_column(file, pos);
             let (end_line, end_column) = line_and_column(file, end);
-            let lines = match scope {
-                Scope::File => (1, u32::MAX),
+            let scope = match parsed.scope {
+                Scope::File => DirectiveScope::File,
                 Scope::Lines => {
                     let code_before =
                         !text.get(..pos as usize)?.rsplit('\n').next().unwrap_or_default().trim().is_empty();
-                    covered_lines(&lines, code_before, line, end_line)
+                    let (first, last) = covered_lines(&lines, code_before, line, end_line);
+                    DirectiveScope::Lines(first..=last)
                 }
             };
-            let at = Location { file: relative(root, file.file_name()), line, column, end_line, end_column };
-            Some(Directive { at, file_wide: scope == Scope::File, rules, reason, lines })
+            let at = Location { file: path.to_owned(), line, column, end_line, end_column };
+            Some(Directive { at, scope, rules: parsed.rules, reason: parsed.reason })
         })
         .collect()
 }
 
 fn collect_comments(text: &'static str, node: P<Node>, comments: &mut BTreeSet<(u32, u32)>) {
-    let pos = node.pos().expect_source("parsed nodes have source positions");
+    let pos = node_pos(node);
     let found =
         tsrs_scanner::get_trailing_comment_ranges(text, pos).chain(tsrs_scanner::get_leading_comment_ranges(text, pos));
-    comments.extend(found.map(|range| (range.pos(), range.end())));
+    for range in found {
+        let (start, end) = (range.pos(), range.end());
+        if text.get(start as usize..end as usize).is_some_and(|raw| raw.contains(MARKER)) {
+            comments.insert((start, end));
+        }
+    }
     node.for_each_child(&mut |child| {
         collect_comments(text, child, comments);
         false
@@ -62,8 +72,14 @@ enum Scope {
     File,
 }
 
+struct ParsedDirective {
+    scope: Scope,
+    rules: Vec<String>,
+    reason: Option<String>,
+}
+
 /// Reads `tsuka-ignore[a, b]: reason` or `tsuka-ignore-file[a]: reason` from a comment's text.
-fn parse(body: &str) -> Option<(Scope, Vec<String>, Option<String>)> {
+fn parse(body: &str) -> Option<ParsedDirective> {
     let rest = body.strip_prefix(MARKER)?;
     let (scope, rest) = match rest.strip_prefix("-file") {
         Some(rest) => (Scope::File, rest),
@@ -79,7 +95,7 @@ fn parse(body: &str) -> Option<(Scope, Vec<String>, Option<String>)> {
         None => (Vec::new(), rest),
     };
     let reason = rest.trim_start().strip_prefix(':').unwrap_or(rest).trim();
-    Some((scope, rules, (!reason.is_empty()).then(|| reason.to_owned())))
+    Some(ParsedDirective { scope, rules, reason: (!reason.is_empty()).then(|| reason.to_owned()) })
 }
 
 /// The comment's own line when code comes before it on that line. Otherwise the next line of code, through the
@@ -94,8 +110,10 @@ fn covered_lines(lines: &[&str], code_before: bool, line: u32, end_line: u32) ->
         return (line, line);
     };
     let decorators = lines.iter().skip(first).take_while(|line| line.trim_start().starts_with('@')).count();
-    let last = (first + decorators).min(lines.len() - 1);
-    (first as u32 + 1, last as u32 + 1)
+    let last = (first + decorators).min(lines.len().saturating_sub(1));
+    let start = u32::try_from(first).unwrap_or(u32::MAX - 1) + 1;
+    let end = u32::try_from(last).unwrap_or(u32::MAX - 1) + 1;
+    (start, end)
 }
 
 #[cfg(test)]
@@ -104,19 +122,19 @@ mod tests {
 
     #[test]
     fn parses_rules_scope_and_reason() {
-        let (scope, rules, reason) = parse("tsuka-ignore[pass-through, field-leak]: the hook pins the type").unwrap();
-        assert!(scope == Scope::Lines);
-        assert_eq!(rules, ["field-leak", "pass-through"]);
-        assert_eq!(reason.as_deref(), Some("the hook pins the type"));
+        let parsed = parse("tsuka-ignore[pass-through, field-leak]: the hook pins the type").unwrap();
+        assert!(parsed.scope == Scope::Lines);
+        assert_eq!(parsed.rules, ["field-leak", "pass-through"]);
+        assert_eq!(parsed.reason.as_deref(), Some("the hook pins the type"));
 
-        let (scope, rules, reason) = parse("tsuka-ignore-file[module-cycle]").unwrap();
-        assert!(scope == Scope::File);
-        assert_eq!(rules, ["module-cycle"]);
-        assert_eq!(reason, None);
+        let parsed = parse("tsuka-ignore-file[module-cycle]").unwrap();
+        assert!(parsed.scope == Scope::File);
+        assert_eq!(parsed.rules, ["module-cycle"]);
+        assert_eq!(parsed.reason, None);
 
-        let (_, rules, reason) = parse("tsuka-ignore: why").unwrap();
-        assert!(rules.is_empty());
-        assert_eq!(reason.as_deref(), Some("why"));
+        let parsed = parse("tsuka-ignore: why").unwrap();
+        assert!(parsed.rules.is_empty());
+        assert_eq!(parsed.reason.as_deref(), Some("why"));
 
         assert!(parse("see tsuka-ignore in the README").is_none());
     }

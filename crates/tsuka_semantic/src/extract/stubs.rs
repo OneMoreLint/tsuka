@@ -1,8 +1,13 @@
-use tsrs_ast::{self as ast, Kind, ModifierFlags, Node};
+use std::collections::BTreeSet;
+
+use tsrs_ast::{self as ast, Kind, ModifierFlags, Node, SourceFile};
 use tsrs_core::P;
 
-use super::{Extractor, literal, own_params, source_text};
-use crate::facts::{Stub, SymbolKey};
+use super::{
+    Extractor, KEYED_COLLECTIONS, contains_ascii_ci, literal, member_or_ident, node_end, node_pos, own_params,
+    single_var_statement, source_text, static_member_names, token_pos_in,
+};
+use crate::facts::{MethodOwner, Stub, SymbolKey};
 
 const ROUTE_EXPORTS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
@@ -30,14 +35,17 @@ impl Extractor<'_> {
         let Some(key) = self.decl_key(declaration) else {
             return;
         };
-        let comment_anchor = comment_anchor(declaration);
+        let comment_anchor = single_var_statement(declaration).unwrap_or(declaration);
         let text = self.file.text();
-        let comments = collect_function_comments(text, comment_anchor, body);
-        let (owner_class, inherited, class_comments) = match owner {
-            StubOwner::Free => (None, false, Vec::new()),
-            StubOwner::Method { class, key, inherited } => (Some(key), inherited, leading_comments(text, class)),
+        let comments = collect_function_comments(self.file, comment_anchor, body);
+        let owner = match owner {
+            StubOwner::Free => None,
+            StubOwner::Method { class, key, inherited } => {
+                Some(MethodOwner { class: key, inherited, class_comments: leading_comments(text, class) })
+            }
         };
-        if comments.is_empty() && class_comments.is_empty() {
+        let has_class_comments = owner.as_ref().is_some_and(|o| !o.class_comments.is_empty());
+        if comments.is_empty() && !has_class_comments {
             return;
         }
         let params = own_params(function);
@@ -52,25 +60,23 @@ impl Extractor<'_> {
                 && ROUTE_EXPORTS.contains(&key.name.as_str()));
         self.facts.stubs.push(Stub {
             key,
-            at: self.loc(declaration.name().unwrap_or(declaration)),
-            owner_class,
-            inherited,
+            at: self.name_loc(declaration),
+            owner,
             returns,
             unused_params,
             param_count: params.len(),
             comments,
-            class_comments,
             is_default_or_route_export,
         });
     }
 
-    /// Returns `Some(summary)` when `body` is empty or returns a constant/empty container (after optional
-    /// logging, `void param`, or simulated `setTimeout` sleep).
-    fn constant_stub_return(&mut self, body: P<Node>) -> Option<String> {
+    /// Returns `Some(summary)` when `body` is empty (`Some(None)`) or returns a constant/empty container
+    /// (`Some(Some(text))`) after optional logging, `void param`, or simulated `setTimeout` sleep.
+    fn constant_stub_return(&mut self, body: P<Node>) -> Option<Option<String>> {
         if body.kind() != Kind::Block {
-            return self.const_value_summary(body, 0);
+            return self.const_value_summary(body, 0).map(Some);
         }
-        let mut returned: Option<String> = None;
+        let mut returned: Option<Option<String>> = None;
         for &stmt in body.statements() {
             if returned.is_some() {
                 return None;
@@ -85,14 +91,14 @@ impl Extractor<'_> {
                 }
                 Kind::ReturnStatement => {
                     returned = Some(match stmt.expression() {
-                        Some(expr) => self.const_value_summary(expr, 0)?,
-                        None => String::new(),
+                        Some(expr) => Some(self.const_value_summary(expr, 0)?),
+                        None => None,
                     });
                 }
                 _ => return None,
             }
         }
-        Some(returned.unwrap_or_default())
+        Some(returned.flatten())
     }
 
     fn const_value_summary(&mut self, node: P<Node>, depth: u32) -> Option<String> {
@@ -136,7 +142,7 @@ impl Extractor<'_> {
             Kind::NewExpression => {
                 let callee = node.expression().map(ast::skip_parentheses)?;
                 if callee.kind() == Kind::Identifier
-                    && matches!(callee.text(), "Map" | "Set" | "WeakMap" | "WeakSet")
+                    && KEYED_COLLECTIONS.contains(&callee.text())
                     && node.arguments().is_empty()
                 {
                     Some(format!("new {}()", callee.text()))
@@ -145,14 +151,7 @@ impl Extractor<'_> {
                 }
             }
             Kind::CallExpression => {
-                let callee = node.expression().map(ast::skip_parentheses)?;
-                if callee.kind() == Kind::PropertyAccessExpression
-                    && callee
-                        .expression()
-                        .map(ast::skip_parentheses)
-                        .is_some_and(|obj| obj.kind() == Kind::Identifier && obj.text() == "Promise")
-                    && callee.name().is_some_and(|name| name.text() == "resolve")
-                {
+                if node.expression().and_then(static_member_names) == Some(("Promise", "resolve")) {
                     match node.arguments() {
                         [] => Some("Promise.resolve()".to_owned()),
                         [only] => {
@@ -197,18 +196,10 @@ fn is_logging_call(call: P<Node>) -> bool {
     if !matches!(method, "log" | "info" | "warn" | "debug" | "trace" | "error") {
         return false;
     }
-    let Some(receiver) = callee.expression().map(ast::skip_parentheses) else {
+    let Some(owner) = callee.expression().and_then(member_or_ident).map(|name| name.text()) else {
         return false;
     };
-    let owner = match receiver.kind() {
-        Kind::Identifier => Some(receiver.text()),
-        Kind::PropertyAccessExpression => receiver.name().map(|name| name.text()),
-        _ => None,
-    };
-    owner.is_some_and(|name| {
-        let lower = name.to_ascii_lowercase();
-        lower == "console" || lower == "log" || lower.contains("logger")
-    })
+    owner.eq_ignore_ascii_case("console") || owner.eq_ignore_ascii_case("log") || contains_ascii_ci(owner, b"logger")
 }
 
 fn is_simulated_delay(expr: P<Node>) -> bool {
@@ -221,92 +212,81 @@ fn is_simulated_delay(expr: P<Node>) -> bool {
         && source_text(expr).contains("setTimeout")
 }
 
-/// For `export const foo = () => ...`, comments live above the enclosing `VariableStatement`.
-fn comment_anchor(declaration: P<Node>) -> P<Node> {
-    if declaration.kind() == Kind::VariableDeclaration
-        && let Some(list) = declaration.parent().filter(|p| p.kind() == Kind::VariableDeclarationList)
-        && list.as_variable_declaration_list().declarations.nodes().len() == 1
-        && let Some(stmt) = list.parent().filter(|p| p.kind() == Kind::VariableStatement)
-    {
-        return stmt;
-    }
-    declaration
-}
-
 fn leading_comments(text: &'static str, node: P<Node>) -> Vec<String> {
-    let pos = node.pos().expect_source("parsed nodes have source positions");
-    tsrs_scanner::get_leading_comment_ranges(text, pos)
+    tsrs_scanner::get_leading_comment_ranges(text, node_pos(node))
         .filter_map(|range| clean_comment(text.get(range.pos() as usize..range.end() as usize)?))
         .collect()
 }
 
-fn collect_function_comments(text: &'static str, anchor: P<Node>, body: P<Node>) -> Vec<String> {
-    let mut out = leading_comments(text, anchor);
-    // Comments inside the body: scan raw comment spans between `body`'s token start and end.
-    let body_start =
-        tsrs_scanner::skip_trivia(text, body.pos().expect_source("parsed nodes have source positions")) as usize;
-    let body_end = (body.end().expect_source("parsed nodes have source positions") as usize).min(text.len());
-    if let Some(slice) = text.get(body_start..body_end) {
-        extract_comments_in_slice(slice, &mut out);
+fn collect_function_comments(file: P<SourceFile>, anchor: P<Node>, body: P<Node>) -> Vec<String> {
+    let text = file.text();
+    let mut ranges = BTreeSet::new();
+    for range in tsrs_scanner::get_leading_comment_ranges(text, node_pos(anchor)) {
+        ranges.insert((range.pos(), range.end()));
     }
-    // Trailing comment on the closing line of the anchor.
-    for range in tsrs_scanner::get_trailing_comment_ranges(text, body_end as u32) {
-        if let Some(clean) = text.get(range.pos() as usize..range.end() as usize).and_then(clean_comment) {
-            out.push(clean);
+    let body_open = token_pos_in(file, body);
+    let body_end = node_end(body);
+    if body.kind() == Kind::Block {
+        if text.as_bytes().get(body_open as usize) == Some(&b'{') {
+            push_comments_in(text, body_open + 1, body_open, body_end, &mut ranges);
+        }
+        for &stmt in body.statements() {
+            collect_node_comments_in(file, stmt, body_open, body_end, &mut ranges);
+            push_comments_in(text, node_end(stmt), body_open, body_end, &mut ranges);
+        }
+    } else {
+        collect_node_comments_in(file, body, node_pos(body), body_end, &mut ranges);
+    }
+    for range in tsrs_scanner::get_trailing_comment_ranges(text, body_end) {
+        ranges.insert((range.pos(), range.end()));
+    }
+    let anchor_end = node_end(anchor);
+    if anchor_end != body_end {
+        for range in tsrs_scanner::get_trailing_comment_ranges(text, anchor_end) {
+            ranges.insert((range.pos(), range.end()));
         }
     }
-    out
+    ranges.into_iter().filter_map(|(pos, end)| text.get(pos as usize..end as usize).and_then(clean_comment)).collect()
 }
 
-fn extract_comments_in_slice(slice: &str, out: &mut Vec<String>) {
-    let bytes = slice.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' | b'\'' | b'`' => {
-                let quote = bytes[i];
-                i += 1;
-                while i < bytes.len() && bytes[i] != quote {
-                    if bytes[i] == b'\\' {
-                        i += 1;
-                    }
-                    i += 1;
-                }
-                i = (i + 1).min(bytes.len());
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                let start = i;
-                i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                if let Some(clean) = slice.get(start..i).and_then(clean_comment) {
-                    out.push(clean);
-                }
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                let start = i;
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                let end = (i + 2).min(bytes.len());
-                if let Some(clean) = slice.get(start..end).and_then(clean_comment) {
-                    out.push(clean);
-                }
-                i = end;
-            }
-            _ => i += 1,
+fn push_comments_in(text: &'static str, pos: u32, min_pos: u32, max_end: u32, ranges: &mut BTreeSet<(u32, u32)>) {
+    for range in
+        tsrs_scanner::get_trailing_comment_ranges(text, pos).chain(tsrs_scanner::get_leading_comment_ranges(text, pos))
+    {
+        if range.pos() >= min_pos && range.end() <= max_end {
+            ranges.insert((range.pos(), range.end()));
         }
     }
+}
+
+fn collect_node_comments_in(
+    file: P<SourceFile>,
+    node: P<Node>,
+    min_pos: u32,
+    max_end: u32,
+    ranges: &mut BTreeSet<(u32, u32)>,
+) {
+    let text = file.text();
+    push_comments_in(text, node_pos(node), min_pos, max_end, ranges);
+    if matches!(node.kind(), Kind::ObjectLiteralExpression | Kind::ArrayLiteralExpression) {
+        let open = token_pos_in(file, node);
+        if matches!(text.as_bytes().get(open as usize), Some(b'{' | b'[')) {
+            push_comments_in(text, open + 1, min_pos, max_end, ranges);
+        }
+    }
+    node.for_each_child(&mut |child| {
+        collect_node_comments_in(file, child, min_pos, max_end, ranges);
+        false
+    });
 }
 
 fn clean_comment(raw: &str) -> Option<String> {
     let body = if let Some(rest) = raw.strip_prefix("//") {
         rest.trim().to_owned()
     } else {
-        raw.trim_start_matches("/*")
-            .trim_end_matches("*/")
+        let inner = raw.strip_prefix("/*").unwrap_or(raw);
+        let inner = inner.strip_suffix("*/").unwrap_or(inner);
+        inner
             .lines()
             .map(|line| line.trim().trim_start_matches('*').trim())
             .filter(|line| !line.is_empty())
@@ -314,4 +294,18 @@ fn clean_comment(raw: &str) -> Option<String> {
             .join(" ")
     };
     (!body.is_empty() && !body.starts_with("tsuka-ignore")).then_some(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clean_comment;
+
+    #[test]
+    fn strips_single_block_delimiters_and_skips_directives() {
+        assert_eq!(clean_comment("// TODO: wire up").as_deref(), Some("TODO: wire up"));
+        assert_eq!(clean_comment("/** TODO */").as_deref(), Some("TODO"));
+        assert_eq!(clean_comment("/*/* nested */").as_deref(), Some("/* nested"));
+        assert_eq!(clean_comment("/**/"), None);
+        assert_eq!(clean_comment("// tsuka-ignore[fake-implementation]: ok"), None);
+    }
 }

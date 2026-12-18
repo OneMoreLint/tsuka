@@ -1,16 +1,25 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use tsuka_semantic::facts::{ErrorTextCheck, SymbolKey, TextMatchMethod, ThrownError};
+use tsuka_semantic::facts::{ErrorMessage, ErrorTextCheck, SymbolKey, TextMatchMethod, ThrownError};
 
-use super::{key, list_locations, snippet};
-use crate::Finding;
+use super::{Check, OVERWIDE, key, list_locations, snippet};
 use crate::index::Index;
+use crate::{Finding, Profile, Rule, ends_with_ignore_ascii_case, starts_with_ignore_ascii_case};
+
+pub(super) const RULE: Rule = Rule {
+    name: "stringly-matched-error",
+    profile: Profile::Experimental,
+    category: OVERWIDE,
+    summary: "Catch branches that distinguish project errors by matching message text instead of error types or codes.",
+    check: Check(check),
+    checks_tests: false,
+};
 
 const MAX_CALL_DEPTH: usize = 6;
 
 /// Production `catch` / `.catch` branches that distinguish errors thrown by project code by matching their message
 /// text (`e.message.includes(...)`, `.startsWith(...)`, `===`, etc.) instead of structured error classes or codes.
-pub fn check(index: &Index) -> Vec<Finding> {
+fn check(index: &Index<'_>) -> Vec<Finding> {
     let mut call_graph: BTreeMap<&SymbolKey, BTreeSet<&SymbolKey>> = BTreeMap::new();
     let mut throws_by_fn: BTreeMap<&SymbolKey, Vec<&ThrownError>> = BTreeMap::new();
     for file in index.production_files() {
@@ -32,9 +41,7 @@ pub fn check(index: &Index) -> Vec<Finding> {
             if check.needle.len() < 3 || !check.needle.chars().any(|c| c.is_ascii_alphanumeric()) {
                 continue;
             }
-            let reachable = reachable_throws(check, &call_graph, &throws_by_fn);
-            let matched: Vec<&ThrownError> =
-                reachable.into_iter().filter(|thrown| matches_thrown(check, thrown)).collect();
+            let matched = reachable_throws(check, &call_graph, &throws_by_fn);
             let Some(&first) = matched.first() else {
                 continue;
             };
@@ -44,18 +51,9 @@ pub fn check(index: &Index) -> Vec<Finding> {
     findings
 }
 
-fn add_sole_interface_edges<'a>(
-    index: &'a Index<'a>,
-    call_graph: &mut BTreeMap<&'a SymbolKey, BTreeSet<&'a SymbolKey>>,
-) {
-    let mut implementers: BTreeMap<&SymbolKey, Vec<&tsuka_semantic::facts::Class>> = BTreeMap::new();
-    for &class in index.classes.values() {
-        for entry in &class.implements {
-            implementers.entry(&entry.target).or_default().push(class);
-        }
-    }
+fn add_sole_interface_edges<'a>(index: &Index<'a>, call_graph: &mut BTreeMap<&'a SymbolKey, BTreeSet<&'a SymbolKey>>) {
     for interface in index.interfaces.values() {
-        let Some([only]) = implementers.get(&interface.key).map(Vec::as_slice) else {
+        let Some([only]) = index.implementers.get(&interface.key).map(Vec::as_slice) else {
             continue;
         };
         for iface_member in &interface.members {
@@ -71,7 +69,8 @@ fn reachable_throws<'a>(
     call_graph: &BTreeMap<&'a SymbolKey, BTreeSet<&'a SymbolKey>>,
     throws_by_fn: &BTreeMap<&'a SymbolKey, Vec<&'a ThrownError>>,
 ) -> Vec<&'a ThrownError> {
-    let mut out: Vec<&'a ThrownError> = check.inline_throws.iter().collect();
+    let mut out: Vec<&'a ThrownError> =
+        check.inline_throws.iter().filter(|thrown| matches_thrown(check, thrown)).collect();
     let mut visited: BTreeSet<&SymbolKey> = BTreeSet::new();
     let mut queue: VecDeque<(&SymbolKey, usize)> = VecDeque::new();
     for callee in &check.try_callees {
@@ -81,7 +80,7 @@ fn reachable_throws<'a>(
     }
     while let Some((current, depth)) = queue.pop_front() {
         if let Some(throws) = throws_by_fn.get(current) {
-            out.extend(throws.iter().copied());
+            out.extend(throws.iter().copied().filter(|thrown| matches_thrown(check, thrown)));
         }
         if depth >= MAX_CALL_DEPTH {
             continue;
@@ -97,65 +96,61 @@ fn reachable_throws<'a>(
     out
 }
 
+fn matches_part(check: &ErrorTextCheck, part: &str) -> bool {
+    let needle = check.needle.as_str();
+    match (check.method, check.case_insensitive) {
+        (TextMatchMethod::Equals, false) => part == needle,
+        (TextMatchMethod::Equals, true) => part.eq_ignore_ascii_case(needle),
+        (TextMatchMethod::StartsWith, false) => part.starts_with(needle),
+        (TextMatchMethod::StartsWith, true) => starts_with_ignore_ascii_case(part, needle),
+        (TextMatchMethod::EndsWith, false) => part.ends_with(needle),
+        (TextMatchMethod::EndsWith, true) => ends_with_ignore_ascii_case(part, needle),
+        (TextMatchMethod::Includes | TextMatchMethod::RegexTest, false) => part.contains(needle),
+        (TextMatchMethod::Includes | TextMatchMethod::RegexTest, true) => {
+            needle.is_empty()
+                || part.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+        }
+    }
+}
+
 fn matches_thrown(check: &ErrorTextCheck, thrown: &ThrownError) -> bool {
-    let cmp = |text: &str, needle: &str, method: TextMatchMethod| -> bool {
-        match method {
-            TextMatchMethod::Includes | TextMatchMethod::RegexTest => text.contains(needle),
-            TextMatchMethod::StartsWith => text.starts_with(needle),
-            TextMatchMethod::EndsWith => text.ends_with(needle),
-            TextMatchMethod::Equals => text == needle,
-        }
-    };
-    let check_part = |part: &str, method: TextMatchMethod| -> bool {
-        if check.case_insensitive {
-            cmp(&part.to_ascii_lowercase(), &check.needle.to_ascii_lowercase(), method)
-        } else {
-            cmp(part, &check.needle, method)
-        }
-    };
     match check.method {
-        TextMatchMethod::Equals => {
-            thrown.exact_message.as_deref().is_some_and(|m| check_part(m, TextMatchMethod::Equals))
-        }
-        TextMatchMethod::StartsWith => {
-            thrown.message_parts.first().is_some_and(|first| check_part(first, TextMatchMethod::StartsWith))
-        }
-        TextMatchMethod::EndsWith => {
-            thrown.message_parts.last().is_some_and(|last| check_part(last, TextMatchMethod::EndsWith))
-        }
+        TextMatchMethod::Equals => match &thrown.message {
+            ErrorMessage::Exact(msg) => matches_part(check, msg),
+            ErrorMessage::Parts(_) => false,
+        },
+        TextMatchMethod::StartsWith => thrown.message.parts().first().is_some_and(|first| matches_part(check, first)),
+        TextMatchMethod::EndsWith => thrown.message.parts().last().is_some_and(|last| matches_part(check, last)),
         TextMatchMethod::Includes | TextMatchMethod::RegexTest => {
-            thrown.message_parts.iter().any(|part| check_part(part, check.method))
+            thrown.message.parts().iter().any(|part| matches_part(check, part))
         }
     }
 }
 
 fn report(check: &ErrorTextCheck, first: &ThrownError, matched: &[&ThrownError]) -> Finding {
-    let producer =
-        first.from.as_ref().map(|k| format!("`{}`", k.name)).unwrap_or_else(|| format!("`{}`", first.at.file));
+    let producer = first.from.as_ref().map_or(first.at.file.as_str(), |k| k.name.as_str());
     let needle = snippet(&check.needle, 40);
-    let key_owner = first
-        .from
-        .as_ref()
-        .or(check.holder.as_ref())
-        .map(|k| format!("{}#{}", k.file, k.name))
-        .unwrap_or_else(|| check.at.file.clone());
-    let finding_key = format!("{key_owner}:{}", check.needle.to_ascii_lowercase());
+    let needle_lower = check.needle.to_ascii_lowercase();
+    let finding_key = match first.from.as_ref().or(check.holder.as_ref()) {
+        Some(owner) => key(&check.at.file, format_args!("{}#{}:{needle_lower}", owner.file, owner.name)),
+        None => key(&check.at.file, format_args!("{}:{needle_lower}", check.at.file)),
+    };
     let fix = match first.error_class.as_ref() {
         Some(cls) => format!(
             "match on `instanceof {}` or a typed `code` field on `{}` instead of its message text",
             cls.name, cls.name
         ),
         None => format!(
-            "throw a dedicated `Error` subclass (or attach a typed `code` field) from {producer} and check it instead \
-             of matching the message text"
+            "throw a dedicated `Error` subclass (or attach a typed `code` field) from `{producer}` and check it \
+             instead of matching the message text"
         ),
     };
     Finding {
-        rule: &super::STRINGLY_MATCHED_ERROR,
-        key: key(&check.at.file, &finding_key),
+        rule: &RULE,
+        key: finding_key,
         at: check.at.clone(),
         message: format!(
-            "distinguishes errors from {producer} by matching message text `\"{needle}\"` with `{}`",
+            "distinguishes errors from `{producer}` by matching message text `\"{needle}\"` with `{}`",
             check.method.label()
         ),
         evidence: vec![

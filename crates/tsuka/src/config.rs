@@ -10,28 +10,28 @@ pub(crate) const CONFIG_FILE: &str = "tsuka.toml";
 /// `tsuka.toml` in the project directory. An unknown key, profile or rule is an error, never a silent default.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Config {
-    pub profile: Option<String>,
-    pub only: Option<Vec<String>>,
-    pub ignore: Option<Vec<String>>,
+pub(crate) struct Config {
+    pub(crate) profile: Option<String>,
+    pub(crate) only: Option<Vec<String>>,
+    pub(crate) ignore: Option<Vec<String>>,
     #[serde(default)]
-    pub exclude_paths: Vec<String>,
+    pub(crate) exclude_paths: Vec<String>,
     #[serde(default)]
-    pub rules: BTreeMap<String, RuleConfig>,
+    pub(crate) rules: BTreeMap<String, RuleConfig>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RuleConfig {
-    pub enabled: bool,
+pub(crate) struct RuleConfig {
+    pub(crate) enabled: bool,
 }
 
 /// What the command line asks for; `None` leaves the choice to the config file.
 #[derive(Debug, Default)]
-pub struct Selection {
-    pub profile: Option<String>,
-    pub only: Option<Vec<String>>,
-    pub ignore: Option<Vec<String>>,
+pub(crate) struct Selection {
+    pub(crate) profile: Option<String>,
+    pub(crate) only: Option<Vec<String>>,
+    pub(crate) ignore: Option<Vec<String>>,
 }
 
 impl Config {
@@ -47,7 +47,7 @@ impl Config {
             known_rule(name).map_err(|error| format!("{CONFIG_FILE}: {error}"))?;
         }
         if let Some(profile) = &config.profile {
-            profile_rules(profile).map_err(|error| format!("{CONFIG_FILE}: {error}"))?;
+            parse_profile(profile).map_err(|error| format!("{CONFIG_FILE}: {error}"))?;
         }
         Ok(config)
     }
@@ -55,13 +55,13 @@ impl Config {
     /// The rules to run. The command line wins: `--profile` sets the config's `only` aside, and `--only` its
     /// `ignore`. `[rules.<rule>] enabled` adjusts a profile, not an `only` list.
     pub(crate) fn select(&self, cli: &Selection) -> Result<BTreeSet<&'static str>, String> {
-        let profile = cli.profile.as_ref().or(self.profile.as_ref()).map_or("all", String::as_str);
-        let mut rules = profile_rules(profile)?;
+        let profile = parse_profile(cli.profile.as_ref().or(self.profile.as_ref()).map_or("all", String::as_str))?;
         let only = cli.only.as_ref().or(self.only.as_ref().filter(|_| cli.profile.is_none()));
         let ignore = cli.ignore.as_ref().or(self.ignore.as_ref().filter(|_| cli.only.is_none()));
-        if let Some(only) = only {
-            rules = only.iter().map(|name| known_rule(name)).collect::<Result<_, _>>()?;
+        let mut rules = if let Some(only) = only {
+            only.iter().map(|name| known_rule(name)).collect::<Result<_, _>>()?
         } else {
+            let mut rules = expand_profile(profile);
             for (name, config) in &self.rules {
                 let name = known_rule(name)?;
                 if config.enabled {
@@ -70,7 +70,8 @@ impl Config {
                     rules.remove(name);
                 }
             }
-        }
+            rules
+        };
         for name in ignore.into_iter().flatten() {
             rules.remove(known_rule(name)?);
         }
@@ -85,19 +86,18 @@ fn known_rule(name: &str) -> Result<&'static str, String> {
     })
 }
 
-fn profile_rules(name: &str) -> Result<BTreeSet<&'static str>, String> {
-    let profile = match name {
-        "all" => None,
-        _ => Some(Profile::ALL.into_iter().find(|profile| profile.name() == name).ok_or_else(|| {
+fn parse_profile(name: &str) -> Result<Option<Profile>, String> {
+    match name {
+        "all" => Ok(None),
+        _ => Profile::ALL.into_iter().find(|profile| profile.name() == name).map(Some).ok_or_else(|| {
             let names: Vec<&str> = Profile::ALL.iter().map(|profile| profile.name()).collect();
             format!("unknown profile `{name}`; profiles are {} and all", names.join(", "))
-        })?),
-    };
-    Ok(RULES
-        .iter()
-        .filter(|rule| profile.is_none_or(|profile| rule.profile == profile))
-        .map(|rule| rule.name)
-        .collect())
+        }),
+    }
+}
+
+fn expand_profile(profile: Option<Profile>) -> BTreeSet<&'static str> {
+    RULES.iter().filter(|rule| profile.is_none_or(|profile| rule.profile == profile)).map(|rule| rule.name).collect()
 }
 
 #[cfg(test)]

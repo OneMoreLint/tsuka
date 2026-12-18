@@ -2,12 +2,21 @@ use std::collections::BTreeMap;
 
 use tsuka_semantic::facts::BodyShape;
 
-use super::{key, list_locations};
-use crate::Finding;
+use super::{Check, key, list_locations};
 use crate::index::Index;
+use crate::{Finding, Profile, Rule};
+
+pub(super) const RULE: Rule = Rule {
+    name: "semantic-clone",
+    profile: Profile::Slop,
+    category: "Duplication",
+    summary: "Functions and methods whose bodies match once locals are renamed.",
+    check: Check(check),
+    checks_tests: false,
+};
 
 /// Clones in tests and generated code are left alone: that code is not checked.
-pub fn check(index: &Index) -> Vec<Finding> {
+fn check(index: &Index<'_>) -> Vec<Finding> {
     let mut groups: BTreeMap<u64, Vec<&BodyShape>> = BTreeMap::new();
     for file in index.production_files() {
         for body in &file.bodies {
@@ -18,29 +27,28 @@ pub fn check(index: &Index) -> Vec<Finding> {
     for mut copies in groups.into_values().filter(|copies| copies.len() > 1) {
         // Keep the public or exported copy, else the first.
         copies.sort_by_key(|&body| (!index.is_public(&body.key), !body.exported, &body.at));
-        let keeper = copies[0];
+        let Some((&keeper, rest)) = copies.split_first() else {
+            continue;
+        };
         let kept = &keeper.key.name;
         let at = &keeper.at;
-        for copy in &copies[1..] {
-            let others: Vec<_> =
-                copies[1..].iter().filter(|other| other.key != copy.key).map(|other| &other.at).collect();
+        for &copy in rest {
+            let others: Vec<_> = rest.iter().filter(|other| other.key != copy.key).map(|other| &other.at).collect();
             let mut evidence = vec![format!(
-                "with locals renamed, the parameters and body match `{kept}` at {}:{}:{}; both use the same \
-                 declarations",
-                at.file, at.line, at.column
+                "with locals renamed, the parameters and body match `{kept}` at {at}; both use the same declarations"
             )];
             if !others.is_empty() {
                 evidence.push(format!("other copies: {}", list_locations(others)));
             }
             findings.push(Finding {
-                rule: &super::SEMANTIC_CLONE,
+                rule: &RULE,
                 key: key(&copy.key.file, &copy.key.name),
                 at: copy.at.clone(),
                 message: format!("`{}` repeats the logic of `{kept}` in {}", copy.key.name, at.file),
                 evidence,
                 fix: fix(keeper, copy),
                 legit_if: "the copies are meant to change apart, for example in features owned by different teams"
-                    .into(),
+                    .to_owned(),
                 autofix: Vec::new(),
             });
         }

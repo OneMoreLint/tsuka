@@ -1,25 +1,36 @@
 use std::collections::BTreeSet;
 
-use super::{list_locations, list_names};
-use crate::Finding;
+use tsuka_semantic::facts::FileKind;
+
+use super::{Check, list_locations, list_names};
 use crate::index::Index;
+use crate::{Finding, Profile, Rule};
+
+pub(super) const RULE: Rule = Rule {
+    name: "time-in-test",
+    profile: Profile::Experimental,
+    category: "Tests",
+    summary: "Unit tests that read the real clock or wait for real time without fake timers.",
+    check: Check(check),
+    checks_tests: true,
+};
 
 /// Test files that read the real clock or wait for real time, so they pass or fail with the machine's speed and
 /// the hour they run at. Fake timers in the file, in a setup file or in the Jest configuration silence it.
-pub fn check(index: &Index) -> Vec<Finding> {
-    let tests = || index.facts.files.iter().filter(|file| file.test);
+fn check(index: &Index<'_>) -> Vec<Finding> {
+    let tests = || index.facts.files.iter().filter(|file| file.kind == FileKind::Test);
     if index.facts.fake_timers_everywhere || tests().any(|file| file.fake_timers && !file.test_cases) {
         return Vec::new();
     }
     tests()
-        .filter(|file| file.test_cases && !file.fake_timers && !file.generated)
+        .filter(|file| file.test_cases && !file.fake_timers)
         .filter_map(|file| {
             let reads: Vec<_> =
                 file.clock_reads.iter().filter(|read| !(file.date_mocked && read.call == "Date.now")).collect();
             let first = reads.first()?;
             let calls: BTreeSet<&str> = reads.iter().map(|read| read.call).collect();
             Some(Finding {
-                rule: &super::TIME_IN_TEST,
+                rule: &RULE,
                 key: file.path.clone(),
                 at: first.at.clone(),
                 message: format!("{} uses the real clock: {}", file.path, list_names(calls)),

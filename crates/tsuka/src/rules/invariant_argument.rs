@@ -1,11 +1,21 @@
 use std::collections::BTreeSet;
+use std::fmt;
 
 use tsuka_semantic::facts::{ArgValue, Call, Function, Param};
 
-use super::{key, list_locations, snippet};
-use crate::Finding;
+use super::{Check, OVERWIDE, key, list_locations, snippet};
 use crate::fix::FixOp;
 use crate::index::Index;
+use crate::{Finding, Profile, Rule};
+
+pub(super) const RULE: Rule = Rule {
+    name: "invariant-argument",
+    profile: Profile::Experimental,
+    category: OVERWIDE,
+    summary: "Parameters that get the same value in every call, are never passed, or always override their default.",
+    check: Check(check),
+    checks_tests: false,
+};
 
 /// What a call passes for one parameter.
 #[derive(PartialEq)]
@@ -20,7 +30,35 @@ enum Invariant<'a> {
     DefaultOverridden(&'a str),
 }
 
-pub fn check(index: &Index) -> Vec<Finding> {
+/// How messages and finding keys name a parameter.
+pub(super) struct ParamLabel<'a> {
+    name: Option<&'a str>,
+    position: usize,
+}
+
+impl<'a> ParamLabel<'a> {
+    pub(super) fn new(param: &'a Param, position: usize) -> Self {
+        ParamLabel { name: param.key.as_ref().map(|key| key.name.as_str()), position }
+    }
+
+    pub(super) fn finding_key(&self, file: &str, function: &str) -> String {
+        match self.name {
+            Some(name) => key(file, format_args!("{function}({name})")),
+            None => key(file, format_args!("{function}(parameter {})", self.position + 1)),
+        }
+    }
+}
+
+impl fmt::Display for ParamLabel<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.name {
+            Some(name) => write!(f, "`{name}`"),
+            None => write!(f, "parameter {}", self.position + 1),
+        }
+    }
+}
+
+fn check(index: &Index<'_>) -> Vec<Finding> {
     let mut findings = Vec::new();
     for function in index.functions.values() {
         let Some((production, in_tests)) = split_calls(index, function) else {
@@ -30,7 +68,7 @@ pub fn check(index: &Index) -> Vec<Finding> {
             let Some(kind) = classify_param(position, param, &production, &in_tests) else {
                 continue;
             };
-            let label = label(param, position);
+            let label = ParamLabel::new(param, position);
             findings.push(match kind {
                 Invariant::NeverPassed => never_passed(function, param, &label, &production),
                 Invariant::AlwaysSame(value) => always_same(function, param, &label, value, &production),
@@ -44,7 +82,7 @@ pub fn check(index: &Index) -> Vec<Finding> {
 }
 
 /// Positions of parameters on `function` that `invariant-argument` already reports.
-pub(super) fn invariant_positions(index: &Index, function: &Function) -> BTreeSet<usize> {
+pub(super) fn invariant_positions(index: &Index<'_>, function: &Function) -> BTreeSet<usize> {
     let Some((production, in_tests)) = split_calls(index, function) else {
         return BTreeSet::new();
     };
@@ -58,7 +96,7 @@ pub(super) fn invariant_positions(index: &Index, function: &Function) -> BTreeSe
         .collect()
 }
 
-fn split_calls<'a>(index: &'a Index<'a>, function: &Function) -> Option<(Vec<&'a Call>, Vec<&'a Call>)> {
+fn split_calls<'a>(index: &Index<'a>, function: &Function) -> Option<(Vec<&'a Call>, Vec<&'a Call>)> {
     if index.is_public(&function.key) || index.used_as_value(&function.key) {
         return None;
     }
@@ -73,10 +111,12 @@ fn classify_param<'a>(
     production: &[&'a Call],
     in_tests: &[&'a Call],
 ) -> Option<Invariant<'a>> {
-    let first = passed_at(production.first()?, position)?;
+    let (&first_call, rest_production) = production.split_first()?;
+    let first = passed_at(first_call, position)?;
     let mut uniform = true;
     let mut any_absent = first == Passed::Absent;
-    for &call in production[1..].iter().chain(in_tests) {
+    let mut any_maybe_undefined = first_call.args.get(position).is_some_and(|arg| arg.maybe_undefined);
+    for &call in rest_production.iter().chain(in_tests) {
         let value = passed_at(call, position)?;
         if value != first {
             uniform = false;
@@ -84,16 +124,15 @@ fn classify_param<'a>(
         if value == Passed::Absent {
             any_absent = true;
         }
+        any_maybe_undefined |= call.args.get(position).is_some_and(|arg| arg.maybe_undefined);
     }
-    let any_maybe_undefined =
-        production.iter().chain(in_tests).any(|call| call.args.get(position).is_some_and(|arg| arg.maybe_undefined));
-    let empty_container_default = param.default.as_deref().is_some_and(|text| matches!(text.trim(), "{}" | "[]"));
+    let ambient_default = param.di_bag || param.default.as_ref().is_some_and(|default| default.ambient);
     let ignored_placeholder = param.key.as_ref().is_some_and(|key| key.name.starts_with('_'));
     match first {
         Passed::Absent
             if uniform
                 && (param.question.is_some() || param.default.is_some())
-                && !param.ambient_default
+                && !ambient_default
                 && !ignored_placeholder =>
         {
             Some(Invariant::NeverPassed)
@@ -103,17 +142,11 @@ fn classify_param<'a>(
         }
         _ => param
             .default
-            .as_deref()
-            .filter(|_| !param.ambient_default && !empty_container_default && !any_maybe_undefined && !any_absent)
-            .map(Invariant::DefaultOverridden),
-    }
-}
-
-/// How messages name a parameter.
-pub(super) fn label(param: &Param, position: usize) -> String {
-    match &param.key {
-        Some(key) => format!("`{}`", key.name),
-        None => format!("parameter {}", position + 1),
+            .as_ref()
+            .filter(|default| {
+                !default.ambient && !matches!(default.text.trim(), "{}" | "[]") && !any_maybe_undefined && !any_absent
+            })
+            .map(|default| Invariant::DefaultOverridden(&default.text)),
     }
 }
 
@@ -127,57 +160,77 @@ fn passed_at(call: &Call, position: usize) -> Option<Passed<'_>> {
     }
 }
 
-fn always_same(function: &Function, param: &Param, label: &str, value: &str, production: &[&Call]) -> Finding {
+fn always_same(
+    function: &Function,
+    param: &Param,
+    label: &ParamLabel<'_>,
+    value: &str,
+    production: &[&Call],
+) -> Finding {
     let value = snippet(value, 40);
     let name = &function.key.name;
     finding(
-        param,
-        format!("every call of `{name}` passes `{value}` as {label}"),
-        production,
-        format!("remove {label} and use `{value}` inside `{name}`"),
         function,
+        param,
         label,
+        production,
+        format!("every call of `{name}` passes `{value}` as {label}"),
+        format!("remove {label} and use `{value}` inside `{name}`"),
         Vec::new(),
     )
 }
 
-fn never_passed(function: &Function, param: &Param, label: &str, production: &[&Call]) -> Finding {
+fn never_passed(function: &Function, param: &Param, label: &ParamLabel<'_>, production: &[&Call]) -> Finding {
     let name = &function.key.name;
     let fix = match &param.default {
-        Some(default) => format!("remove {label} and use its default `{}` inside `{name}`", snippet(default, 40)),
+        Some(default) => format!("remove {label} and use its default `{}` inside `{name}`", snippet(&default.text, 40)),
         None => format!("remove {label} and the code that handles it being `undefined`"),
     };
-    finding(param, format!("no call of `{name}` passes {label}"), production, fix, function, label, Vec::new())
+    finding(function, param, label, production, format!("no call of `{name}` passes {label}"), fix, Vec::new())
 }
 
-fn default_overridden(function: &Function, param: &Param, label: &str, default: &str, production: &[&Call]) -> Finding {
+fn default_overridden(
+    function: &Function,
+    param: &Param,
+    label: &ParamLabel<'_>,
+    default: &str,
+    production: &[&Call],
+) -> Finding {
     let name = &function.key.name;
     let default = snippet(default, 40);
-    let autofix = param.default_tail.clone().map(|tail| vec![FixOp::Replace(tail, String::new())]).unwrap_or_default();
+    let autofix = param
+        .default
+        .as_ref()
+        .and_then(|default| default.tail.as_ref())
+        .iter()
+        .copied()
+        .cloned()
+        .map(|tail| FixOp::Replace(tail, String::new()))
+        .collect();
     finding(
-        param,
-        format!("every call of `{name}` passes {label}, so its default `{default}` is never used"),
-        production,
-        format!("remove the default and make {label} required"),
         function,
+        param,
         label,
+        production,
+        format!("every call of `{name}` passes {label}, so its default `{default}` is never used"),
+        format!("remove the default and make {label} required"),
         autofix,
     )
 }
 
 fn finding(
-    param: &Param,
-    message: String,
-    production: &[&Call],
-    fix: String,
     function: &Function,
-    label: &str,
+    param: &Param,
+    label: &ParamLabel<'_>,
+    production: &[&Call],
+    message: String,
+    fix: String,
     autofix: Vec<FixOp>,
 ) -> Finding {
     let (file, function) = (&function.key.file, &function.key.name);
     Finding {
-        rule: &super::INVARIANT_ARGUMENT,
-        key: key(file, &format!("{function}({})", label.trim_matches('`'))),
+        rule: &RULE,
+        key: label.finding_key(file, function),
         at: param.at.clone(),
         message,
         evidence: vec![

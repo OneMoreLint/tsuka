@@ -1,8 +1,17 @@
 use tsuka_semantic::facts::Stub;
 
-use super::{key, list_names, snippet};
-use crate::Finding;
+use super::{Check, HOLLOW, key, list_names, snippet};
 use crate::index::Index;
+use crate::{Finding, Profile, Rule, starts_with_ignore_ascii_case};
+
+pub(super) const RULE: Rule = Rule {
+    name: "fake-implementation",
+    profile: Profile::Experimental,
+    category: HOLLOW,
+    summary: "Reachable production functions that return a constant or do nothing under a placeholder comment.",
+    check: Check(check),
+    checks_tests: false,
+};
 
 const STANDIN_PREFIXES: &[&str] =
     &["Fake", "Mock", "Stub", "Dummy", "Noop", "NoOp", "Null", "Empty", "Disabled", "InMemory", "Preview", "Test"];
@@ -21,14 +30,12 @@ const ON_PURPOSE_PHRASES: &[&str] = &[
     "unsupported",
 ];
 
-const PLACEHOLDER_PHRASES: &[&str] = &[
+const STRONG_PLACEHOLDER_PHRASES: &[&str] = &[
     "in a real",
-    "in production",
     "real implementation",
     "actual implementation",
     "proper implementation",
     "full implementation",
-    "for now",
     "placeholder",
     "stubbed",
     "simulated",
@@ -49,8 +56,16 @@ const PLACEHOLDER_PHRASES: &[&str] = &[
     "replace this with",
     "replace it with",
     "replace with",
-    "temporarily",
+    "stub",
+    "stubs",
+    "mock",
+    "fake",
+    "faked",
 ];
+
+const SOFT_PLACEHOLDER_PHRASES: &[&str] = &["for now", "temporarily", "temporary"];
+
+const PRODUCTION_MODALS: &[&str] = &["would", "should", "will", "needs", "must"];
 
 const CLASS_PLACEHOLDER_PHRASES: &[&str] = &[
     "for now",
@@ -64,32 +79,43 @@ const CLASS_PLACEHOLDER_PHRASES: &[&str] = &[
 
 /// Reachable production functions and methods whose whole body is a constant or empty stub under a comment that
 /// calls it a placeholder.
-pub fn check(index: &Index) -> Vec<Finding> {
+fn check(index: &Index<'_>) -> Vec<Finding> {
     let mut findings = Vec::new();
     for file in index.production_files() {
         for stub in &file.stubs {
             if is_standin_name(&stub.key.name)
-                || stub.owner_class.as_ref().is_some_and(|cls| is_standin_name(&cls.name))
+                || stub.owner.as_ref().is_some_and(|owner| is_standin_name(&owner.class.name))
             {
                 continue;
             }
             if !is_reachable_in_production(index, stub) {
                 continue;
             }
-            if stub.comments.iter().chain(&stub.class_comments).any(|c| is_on_purpose(c)) {
+            let stub_comments: Vec<(&str, String)> =
+                stub.comments.iter().map(|c| (c.as_str(), c.to_ascii_lowercase())).collect();
+            let class_comments: Vec<(&str, String)> = stub
+                .owner
+                .as_ref()
+                .map_or(&[][..], |owner| owner.class_comments.as_slice())
+                .iter()
+                .map(|c| (c.as_str(), c.to_ascii_lowercase()))
+                .collect();
+            if stub_comments.iter().chain(&class_comments).any(|(_, lower)| is_on_purpose(lower)) {
                 continue;
             }
             let all_underscore_params =
                 stub.param_count > 0 && stub.unused_params.iter().all(|name| name.starts_with('_'));
-            let matched_comment = stub
-                .comments
+            let matched_comment = stub_comments
                 .iter()
-                .find(|c| if all_underscore_params { is_strong_placeholder(c) } else { is_placeholder(c) })
+                .find(|(raw, lower)| {
+                    if all_underscore_params { is_strong_placeholder(raw, lower) } else { is_placeholder(raw, lower) }
+                })
                 .or_else(|| {
-                    (!stub.returns.is_empty() && !all_underscore_params)
-                        .then(|| stub.class_comments.iter().find(|c| is_class_placeholder(c)))
+                    (stub.returns.is_some() && !all_underscore_params)
+                        .then(|| class_comments.iter().find(|(raw, lower)| is_class_placeholder(raw, lower)))
                         .flatten()
-                });
+                })
+                .map(|&(raw, _)| raw);
             let Some(comment) = matched_comment else {
                 continue;
             };
@@ -99,7 +125,7 @@ pub fn check(index: &Index) -> Vec<Finding> {
     findings
 }
 
-fn is_reachable_in_production(index: &Index, stub: &Stub) -> bool {
+fn is_reachable_in_production(index: &Index<'_>, stub: &Stub) -> bool {
     if stub.is_default_or_route_export || index.is_public(&stub.key) {
         return true;
     }
@@ -107,11 +133,11 @@ fn is_reachable_in_production(index: &Index, stub: &Stub) -> bool {
     if has_prod_ref(&stub.key) {
         return true;
     }
-    if let Some(cls_key) = &stub.owner_class
-        && stub.inherited
-        && (index.is_public(cls_key)
-            || has_prod_ref(cls_key)
-            || index.classes.get(cls_key).is_some_and(|cls| cls.decorated))
+    if let Some(owner) = &stub.owner
+        && owner.inherited
+        && (index.is_public(&owner.class)
+            || has_prod_ref(&owner.class)
+            || index.classes.get(&owner.class).is_some_and(|cls| cls.decorated))
     {
         return true;
     }
@@ -119,31 +145,31 @@ fn is_reachable_in_production(index: &Index, stub: &Stub) -> bool {
 }
 
 fn report(stub: &Stub, comment: &str) -> Finding {
-    let display_name = match &stub.owner_class {
-        Some(cls) => format!("{}.{}", cls.name, stub.key.name),
+    let display_name = match &stub.owner {
+        Some(owner) => format!("{}.{}", owner.class.name, stub.key.name),
         None => stub.key.name.clone(),
     };
-    let returns_desc = if stub.returns.is_empty() {
-        "does nothing".to_owned()
-    } else {
-        format!("always returns `{}`", snippet(&stub.returns, 40))
+    let returns_desc = match &stub.returns {
+        None => "does nothing".to_owned(),
+        Some(returns) => format!("always returns `{}`", snippet(returns, 40)),
     };
-    let message = if stub.unused_params.is_empty() {
-        format!("`{display_name}` {returns_desc} under a placeholder comment")
+    let (message, fix) = if stub.unused_params.is_empty() {
+        (
+            format!("`{display_name}` {returns_desc} under a placeholder comment"),
+            format!("implement `{display_name}`, or throw an error so the placeholder fails loudly"),
+        )
     } else {
         let params = list_names(stub.unused_params.iter().map(String::as_str));
-        format!("`{display_name}` ignores {params} and {returns_desc}")
-    };
-    let fix = if stub.unused_params.is_empty() {
-        format!("implement `{display_name}`, or throw an error so the placeholder fails loudly")
-    } else {
-        let params = list_names(stub.unused_params.iter().map(String::as_str));
-        format!(
-            "implement `{display_name}` so it uses {params}; until then, throw an error so the placeholder fails loudly"
+        (
+            format!("`{display_name}` ignores {params} and {returns_desc}"),
+            format!(
+                "implement `{display_name}` so it uses {params}; until then, throw an error so the placeholder fails \
+                 loudly"
+            ),
         )
     };
     Finding {
-        rule: &super::FAKE_IMPLEMENTATION,
+        rule: &RULE,
         key: key(&stub.key.file, &display_name),
         at: stub.at.clone(),
         message,
@@ -165,72 +191,52 @@ fn is_standin_name(name: &str) -> bool {
     {
         return true;
     }
-    let lower = name.to_ascii_lowercase();
-    ["noop", "no_op", "mock", "fake", "stub", "dummy"]
-        .iter()
-        .any(|word| lower.starts_with(word) && !lower.starts_with("stubborn"))
+    !starts_with_ignore_ascii_case(name, "stubborn")
+        && ["noop", "no_op", "mock", "fake", "stub", "dummy"]
+            .iter()
+            .any(|word| starts_with_ignore_ascii_case(name, word))
 }
 
-fn is_on_purpose(comment: &str) -> bool {
-    let lower = comment.to_ascii_lowercase();
-    ON_PURPOSE_PHRASES.iter().any(|phrase| contains_phrase(&lower, phrase))
+fn contains_any(haystack: &str, phrases: &[&str]) -> bool {
+    phrases.iter().any(|phrase| contains_phrase(haystack, phrase))
 }
 
-fn is_strong_placeholder(comment: &str) -> bool {
-    if has_todo_marker(comment) {
-        return true;
-    }
-    let lower = comment.to_ascii_lowercase();
-    PLACEHOLDER_PHRASES
-        .iter()
-        .filter(|&&p| !matches!(p, "for now" | "temporarily" | "in production"))
-        .any(|phrase| contains_phrase(&lower, phrase))
-        || ["stub", "stubs", "mock", "fake", "faked"].iter().any(|word| contains_phrase(&lower, word))
+fn is_on_purpose(lower: &str) -> bool {
+    contains_any(lower, ON_PURPOSE_PHRASES)
 }
 
-fn is_placeholder(comment: &str) -> bool {
-    if has_todo_marker(comment) {
-        return true;
-    }
-    let lower = comment.to_ascii_lowercase();
-    if PLACEHOLDER_PHRASES.iter().any(|phrase| contains_phrase(&lower, phrase)) {
+fn is_strong_placeholder(raw: &str, lower: &str) -> bool {
+    has_todo_marker(raw, lower) || contains_any(lower, STRONG_PLACEHOLDER_PHRASES)
+}
+
+fn is_placeholder(raw: &str, lower: &str) -> bool {
+    is_strong_placeholder(raw, lower)
+        || contains_any(lower, SOFT_PLACEHOLDER_PHRASES)
         // "in production" alone describes deployed behavior; require modal intent like "would"/"should"/"will"/"needs".
-        if lower.contains("in production")
-            && !PLACEHOLDER_PHRASES
-                .iter()
-                .filter(|&&p| p != "in production")
-                .any(|phrase| contains_phrase(&lower, phrase))
-        {
-            return ["would", "should", "will", "needs", "must"].iter().any(|modal| contains_phrase(&lower, modal));
-        }
-        return true;
-    }
-    ["stub", "stubs", "mock", "fake", "faked", "temporary"].iter().any(|word| contains_phrase(&lower, word))
+        || (contains_phrase(lower, "in production") && contains_any(lower, PRODUCTION_MODALS))
 }
 
-fn is_class_placeholder(comment: &str) -> bool {
-    if has_todo_marker(comment) {
-        return true;
-    }
-    let lower = comment.to_ascii_lowercase();
-    CLASS_PLACEHOLDER_PHRASES.iter().any(|phrase| contains_phrase(&lower, phrase))
+fn is_class_placeholder(raw: &str, lower: &str) -> bool {
+    has_todo_marker(raw, lower) || contains_any(lower, CLASS_PLACEHOLDER_PHRASES)
 }
 
-fn has_todo_marker(comment: &str) -> bool {
-    contains_phrase(comment, "TODO")
-        || contains_phrase(comment, "FIXME")
-        || contains_phrase(&comment.to_ascii_lowercase(), "todo:")
-        || contains_phrase(&comment.to_ascii_lowercase(), "fixme:")
+fn has_todo_marker(raw: &str, lower: &str) -> bool {
+    contains_phrase(raw, "TODO")
+        || contains_phrase(raw, "FIXME")
+        || contains_phrase(lower, "todo:")
+        || contains_phrase(lower, "fixme:")
 }
 
 fn contains_phrase(haystack: &str, phrase: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let skip_after = phrase.ends_with([' ', ':']);
     haystack.match_indices(phrase).any(|(start, _)| {
-        let before = haystack.get(..start).and_then(|s| s.chars().next_back());
-        let after = haystack.get(start + phrase.len()..).and_then(|s| s.chars().next());
-        !before.is_some_and(is_word_char) && (phrase.ends_with([' ', ':']) || !after.is_some_and(is_word_char))
+        let before_ok = start.checked_sub(1).and_then(|i| bytes.get(i)).is_none_or(|&b| !is_word_byte(b));
+        let after_ok = skip_after || bytes.get(start + phrase.len()).is_none_or(|&b| !is_word_byte(b));
+        before_ok && after_ok
     })
 }
 
-fn is_word_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_'
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
 }

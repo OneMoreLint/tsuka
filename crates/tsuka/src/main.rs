@@ -1,7 +1,11 @@
+#![forbid(unsafe_code)]
+
 mod baseline;
 mod config;
 
-use std::io::{IsTerminal, Write};
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::io::{IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -17,12 +21,14 @@ Checks or mechanically fixes the TypeScript project whose tsconfig.json is in
 <project>, the current directory by default. Without a tsconfig.json, it reads
 every .ts, .tsx, .mts and .cts file below <project> as a strict bundler project.";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Format {
     Text,
     Json,
     Sarif,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Color {
     Auto,
     Always,
@@ -41,11 +47,15 @@ impl Color {
     }
 }
 
+#[derive(Debug)]
 enum Command {
     Check(CheckCommand),
     Fix(FixCommand),
+    Help,
+    Version,
 }
 
+#[derive(Debug)]
 struct CheckCommand {
     root: Option<PathBuf>,
     format: Format,
@@ -55,6 +65,7 @@ struct CheckCommand {
     write_baseline: Option<PathBuf>,
 }
 
+#[derive(Debug)]
 struct FixCommand {
     root: Option<PathBuf>,
     selection: config::Selection,
@@ -64,9 +75,8 @@ struct FixCommand {
 }
 
 fn main() -> ExitCode {
-    let command = match parse(std::env::args().skip(1)) {
-        Ok(Some(command)) => command,
-        Ok(None) => return ExitCode::SUCCESS,
+    let command = match parse(std::env::args_os().skip(1)) {
+        Ok(command) => command,
         Err(error) => {
             eprintln!("tsuka: {error}\n\n{USAGE}");
             return ExitCode::from(2);
@@ -83,19 +93,28 @@ fn main() -> ExitCode {
 
 fn run(command: Command) -> Result<ExitCode, String> {
     match command {
-        Command::Check(command) => run_check(command),
-        Command::Fix(command) => run_fix(command),
+        Command::Check(command) => run_check(&command),
+        Command::Fix(command) => run_fix(&command),
+        Command::Help => {
+            write_stdout(&help())?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Version => {
+            write_stdout(&format!("tsuka {}\n", env!("CARGO_PKG_VERSION")))?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
-fn run_check(command: CheckCommand) -> Result<ExitCode, String> {
-    let root = command.root.as_deref().unwrap_or(Path::new("."));
+fn load_options(root: &Path, selection: &config::Selection) -> Result<tsuka::Options, String> {
     let config = config::Config::load(root)?;
-    let options = tsuka::Options {
-        rules: config.select(&command.selection)?,
-        exclude_paths: config.exclude_paths.clone(),
-        ..tsuka::Options::default()
-    };
+    let rules = config.select(selection)?;
+    Ok(tsuka::Options { rules, exclude_paths: config.exclude_paths, ..tsuka::Options::default() })
+}
+
+fn run_check(command: &CheckCommand) -> Result<ExitCode, String> {
+    let root = command.root.as_deref().unwrap_or(Path::new("."));
+    let options = load_options(root, &command.selection)?;
     let mut outcome = tsuka::check(root, &options).map_err(|error| error.to_string())?;
     if let Some(path) = &command.write_baseline {
         baseline::write(path, &outcome.findings)?;
@@ -115,14 +134,9 @@ fn run_check(command: CheckCommand) -> Result<ExitCode, String> {
     Ok(ExitCode::from(u8::from(!outcome.findings.is_empty())))
 }
 
-fn run_fix(command: FixCommand) -> Result<ExitCode, String> {
+fn run_fix(command: &FixCommand) -> Result<ExitCode, String> {
     let root = command.root.as_deref().unwrap_or(Path::new("."));
-    let config = config::Config::load(root)?;
-    let options = tsuka::Options {
-        rules: config.select(&command.selection)?,
-        exclude_paths: config.exclude_paths.clone(),
-        ..tsuka::Options::default()
-    };
+    let options = load_options(root, &command.selection)?;
     let baselined = match &command.baseline {
         Some(path) => baseline::read(path)?,
         None => std::collections::BTreeSet::new(),
@@ -145,15 +159,17 @@ fn write_stdout(output: &str) -> Result<(), String> {
 }
 
 fn help() -> String {
-    let mut text = format!("{USAGE}\n\nprofiles (default: all):\n");
+    let mut text = String::new();
+    let _ = writeln!(text, "{USAGE}\n\nprofiles (default: all):");
     for profile in tsuka::Profile::ALL {
-        text += &format!("  {:<14} {}\n", profile.name(), profile.description());
+        let _ = writeln!(text, "  {:<14} {}", profile.name(), profile.description());
     }
-    text += &format!("  {:<14} every rule\n\nrules:\n", "all");
+    let _ = writeln!(text, "  {:<14} every rule\n\nrules:", "all");
     for rule in tsuka::RULES {
-        text += &format!("  {:<25} {:<14} {}\n", rule.name, rule.profile.name(), rule.summary);
+        let _ = writeln!(text, "  {:<25} {:<14} {}", rule.name, rule.profile.name(), rule.summary);
     }
-    text += &format!(
+    let _ = writeln!(
+        text,
         "\nfix:        tsuka fix makes mechanical edits for overwide-contract, write-only-state,
             unused-contract-member, invariant-argument (unused defaults), pass-through
             (public re-exports and same-file wrappers), and unused suppressions, keeps
@@ -169,79 +185,214 @@ exit codes: 0 no findings, 1 findings, 2 error",
     text
 }
 
-/// Reads the arguments after the program name. `Ok(None)` means help or the version was printed.
-fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Command>, String> {
+/// Reads the arguments after the program name.
+fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, String> {
     let mut args = args.into_iter();
-    let is_fix = match args.next().as_deref() {
-        Some("-h" | "--help") => {
-            println!("{}", help());
-            return Ok(None);
-        }
-        Some("-V" | "--version") => {
-            println!("tsuka {}", env!("CARGO_PKG_VERSION"));
-            return Ok(None);
-        }
-        Some("check") => false,
-        Some("fix") => true,
-        Some(other) => return Err(format!("unknown command `{other}`")),
-        None => return Err("no command".to_owned()),
+    let Some(first) = args.next() else {
+        return Err("no command".to_owned());
     };
-    let mut root = None;
+    let subcommand = first.into_string().map_err(|raw| format!("invalid UTF-8 command `{}`", raw.to_string_lossy()))?;
+    match subcommand.as_str() {
+        "-h" | "--help" => Ok(Command::Help),
+        "-V" | "--version" => Ok(Command::Version),
+        "check" => parse_check(&mut args),
+        "fix" => parse_fix(&mut args),
+        other => Err(format!("unknown command `{other}`")),
+    }
+}
+
+#[derive(Default)]
+struct CommonFlags {
+    root: Option<PathBuf>,
+    selection: config::Selection,
+    baseline: Option<PathBuf>,
+}
+
+fn parse_check(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
     let mut format = Format::Text;
     let mut color = Color::Auto;
-    let mut selection = config::Selection::default();
-    let mut baseline = None;
     let mut write_baseline = None;
-    let mut dry_run = false;
-    let mut allow_dirty = false;
-    while let Some(arg) = args.next() {
-        let (flag, inline) = match arg.split_once('=') {
-            Some((flag, value)) if flag.starts_with('-') => (flag, Some(value)),
-            _ => (arg.as_str(), None),
-        };
-        let mut value =
-            || inline.map(str::to_owned).or_else(|| args.next()).ok_or_else(|| format!("`{flag}` needs a value"));
-        let rules = |list: &mut Option<Vec<String>>, value: String| {
-            list.get_or_insert_default()
-                .extend(value.split(',').map(str::trim).filter(|rule| !rule.is_empty()).map(str::to_owned));
-        };
+    let Some(common) = parse_flags(args, |flag, inline, rest| {
         match flag {
-            "--format" if !is_fix => {
-                format = match value()?.as_str() {
+            "--format" => {
+                format = match take_string(flag, inline, rest)?.as_str() {
                     "text" => Format::Text,
                     "json" => Format::Json,
                     "sarif" => Format::Sarif,
                     other => return Err(format!("unknown format `{other}`")),
                 };
             }
-            "--color" if !is_fix => {
-                color = match value()?.as_str() {
+            "--color" => {
+                color = match take_string(flag, inline, rest)?.as_str() {
                     "auto" => Color::Auto,
                     "always" => Color::Always,
                     "never" => Color::Never,
                     other => return Err(format!("unknown color mode `{other}`")),
                 };
             }
-            "--write-baseline" if !is_fix => write_baseline = Some(PathBuf::from(value()?)),
-            "--dry-run" if is_fix && inline.is_none() => dry_run = true,
-            "--allow-dirty" if is_fix && inline.is_none() => allow_dirty = true,
-            "-h" | "--help" if inline.is_none() => {
-                println!("{}", help());
+            "--write-baseline" => write_baseline = Some(take_path(flag, inline, rest)?),
+            _ => return Err(format!("unknown option `{flag}`")),
+        }
+        Ok(())
+    })?
+    else {
+        return Ok(Command::Help);
+    };
+    Ok(Command::Check(CheckCommand {
+        root: common.root,
+        format,
+        color,
+        selection: common.selection,
+        baseline: common.baseline,
+        write_baseline,
+    }))
+}
+
+fn parse_fix(args: &mut impl Iterator<Item = OsString>) -> Result<Command, String> {
+    let mut dry_run = false;
+    let mut allow_dirty = false;
+    let Some(common) = parse_flags(args, |flag, inline, _rest| {
+        match flag {
+            "--dry-run" => {
+                reject_inline(flag, inline)?;
+                dry_run = true;
+            }
+            "--allow-dirty" => {
+                reject_inline(flag, inline)?;
+                allow_dirty = true;
+            }
+            _ => return Err(format!("unknown option `{flag}`")),
+        }
+        Ok(())
+    })?
+    else {
+        return Ok(Command::Help);
+    };
+    Ok(Command::Fix(FixCommand {
+        root: common.root,
+        selection: common.selection,
+        baseline: common.baseline,
+        dry_run,
+        allow_dirty,
+    }))
+}
+
+/// Parses flags shared by `check` and `fix`, delegating subcommand-specific flags to `on_flag`.
+/// Returns `Ok(None)` when `-h`/`--help` is encountered.
+fn parse_flags<I: Iterator<Item = OsString>>(
+    args: &mut I,
+    mut on_flag: impl FnMut(&str, Option<&str>, &mut I) -> Result<(), String>,
+) -> Result<Option<CommonFlags>, String> {
+    let mut common = CommonFlags::default();
+    let mut end_of_options = false;
+    while let Some(arg) = args.next() {
+        if !end_of_options && arg == "--" {
+            end_of_options = true;
+            continue;
+        }
+        if end_of_options || !arg.as_encoded_bytes().starts_with(b"-") {
+            if common.root.is_none() {
+                common.root = Some(PathBuf::from(arg));
+                continue;
+            }
+            return Err(format!("unexpected argument `{}`", arg.to_string_lossy()));
+        }
+        let arg = arg.into_string().map_err(|raw| format!("invalid UTF-8 option `{}`", raw.to_string_lossy()))?;
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (arg.as_str(), None),
+        };
+        match flag {
+            "-h" | "--help" => {
+                reject_inline(flag, inline)?;
                 return Ok(None);
             }
-            "--profile" => selection.profile = Some(value()?),
-            "--only" => rules(&mut selection.only, value()?),
-            "--ignore" => rules(&mut selection.ignore, value()?),
-            "--baseline" => baseline = Some(PathBuf::from(value()?)),
-            _ if flag.starts_with('-') => return Err(format!("unknown option `{flag}`")),
-            _ if root.is_none() => root = Some(PathBuf::from(flag)),
-            _ => return Err(format!("unexpected argument `{flag}`")),
+            "--profile" => common.selection.profile = Some(take_string(flag, inline, args)?),
+            "--only" => push_rules(&mut common.selection.only, &take_string(flag, inline, args)?),
+            "--ignore" => push_rules(&mut common.selection.ignore, &take_string(flag, inline, args)?),
+            "--baseline" => common.baseline = Some(take_path(flag, inline, args)?),
+            _ => on_flag(flag, inline, args)?,
         }
     }
-    let command = if is_fix {
-        Command::Fix(FixCommand { root, selection, baseline, dry_run, allow_dirty })
-    } else {
-        Command::Check(CheckCommand { root, format, color, selection, baseline, write_baseline })
-    };
-    Ok(Some(command))
+    Ok(Some(common))
+}
+
+fn reject_inline(flag: &str, inline: Option<&str>) -> Result<(), String> {
+    if inline.is_some() { Err(format!("`{flag}` does not take a value")) } else { Ok(()) }
+}
+
+fn take_path(flag: &str, inline: Option<&str>, args: &mut impl Iterator<Item = OsString>) -> Result<PathBuf, String> {
+    if let Some(value) = inline {
+        return Ok(PathBuf::from(value));
+    }
+    args.next().map(PathBuf::from).ok_or_else(|| format!("`{flag}` needs a value"))
+}
+
+fn take_string(flag: &str, inline: Option<&str>, args: &mut impl Iterator<Item = OsString>) -> Result<String, String> {
+    if let Some(value) = inline {
+        return Ok(value.to_owned());
+    }
+    match args.next() {
+        Some(value) => {
+            value.into_string().map_err(|raw| format!("invalid UTF-8 value for `{flag}`: `{}`", raw.to_string_lossy()))
+        }
+        None => Err(format!("`{flag}` needs a value")),
+    }
+}
+
+fn push_rules(list: &mut Option<Vec<String>>, value: &str) {
+    list.get_or_insert_default()
+        .extend(value.split(',').map(str::trim).filter(|rule| !rule.is_empty()).map(str::to_owned));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os_args(items: &[&str]) -> Vec<OsString> {
+        items.iter().copied().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn parses_help_version_and_subcommands() {
+        assert!(matches!(parse(os_args(&["--help"])), Ok(Command::Help)));
+        assert!(matches!(parse(os_args(&["-V"])), Ok(Command::Version)));
+        assert!(matches!(parse(os_args(&["check", "--help"])), Ok(Command::Help)));
+        assert!(matches!(parse(os_args(&["fix", "-h"])), Ok(Command::Help)));
+
+        let err = parse(os_args(&["fix", "--dry-run=foo"])).unwrap_err();
+        assert!(err.contains("does not take a value"), "{err}");
+
+        let err = parse(os_args(&["check", "--help=1"])).unwrap_err();
+        assert!(err.contains("does not take a value"), "{err}");
+    }
+
+    #[test]
+    fn supports_double_dash_end_of_options() {
+        let Command::Check(cmd) = parse(os_args(&["check", "--format=json", "--", "-dash-dir"])).unwrap() else {
+            panic!("expected check command");
+        };
+        assert_eq!(cmd.format, Format::Json);
+        assert_eq!(cmd.root.as_deref(), Some(Path::new("-dash-dir")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn accepts_non_utf8_paths_and_rejects_non_utf8_flags() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let bad_path = OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', 0xff]);
+        let Command::Check(cmd) =
+            parse(vec![OsString::from("check"), OsString::from("--baseline"), bad_path.clone(), bad_path.clone()])
+                .unwrap()
+        else {
+            panic!("expected check command");
+        };
+        assert_eq!(cmd.baseline, Some(PathBuf::from(&bad_path)));
+        assert_eq!(cmd.root, Some(PathBuf::from(&bad_path)));
+
+        let bad_flag = OsString::from_vec(vec![b'-', b'-', 0xff]);
+        let err = parse(vec![OsString::from("check"), bad_flag]).unwrap_err();
+        assert!(err.contains("invalid UTF-8"), "{err}");
+    }
 }

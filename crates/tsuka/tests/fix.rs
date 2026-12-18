@@ -467,17 +467,45 @@ fn cli_supports_dry_run_git_clean_check_baseline_and_check_hints() {
     let _ = fs::remove_file(&baseline);
 
     // Initialize a git repo: dirty tree fails without `--allow-dirty`, clean tree succeeds.
-    assert!(Command::new("git").arg("-C").arg(&dir).args(["init", "-q"]).status().unwrap().success());
-    assert!(Command::new("git").arg("-C").arg(&dir).args(["add", "."]).status().unwrap().success());
-    assert!(
+    let git = |args: &[&str]| {
         Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .arg("-C")
             .arg(&dir)
-            .args(["-c", "user.name=test", "-c", "user.email=test@example.com", "commit", "-qm", "init"])
+            .args(args)
             .status()
             .unwrap()
             .success()
+    };
+    assert!(git(&["init", "-q"]));
+    assert!(git(&["add", "."]));
+    assert!(git(&[
+        "-c",
+        "user.name=test",
+        "-c",
+        "user.email=test@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-qm",
+        "init",
+    ]));
+
+    // An untracked subdirectory inside a git repo must also be refused without `--allow-dirty`.
+    let untracked_sub = dir.join("untracked-pkg");
+    write_files(
+        &untracked_sub,
+        &[
+            ("tsconfig.json", TSCONFIG),
+            ("src/a.ts", source),
+            ("src/main.ts", "import { badge } from \"./a.js\";\nconsole.log(badge(\"a\"), badge(\"b\"));\n"),
+        ],
     );
+    let untracked_in_repo = Command::new(bin).arg("fix").arg(&untracked_sub).output().unwrap();
+    assert_eq!(untracked_in_repo.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&untracked_in_repo.stderr).contains("git does not track"));
+    let _ = fs::remove_dir_all(&untracked_sub);
 
     fs::write(dir.join("src/a.ts"), format!("{source}\n")).unwrap();
     let dirty = Command::new(bin).arg("fix").arg(&dir).output().unwrap();

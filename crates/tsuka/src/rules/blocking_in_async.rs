@@ -1,32 +1,48 @@
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt::Write as _;
 
-use tsuka_semantic::facts::{AsyncCallable, BlockingCall, SymbolKey};
+use tsuka_semantic::facts::{AsyncCallable, BlockingCall, FileFacts, SymbolKey};
 
-use super::{key, list_names};
-use crate::Finding;
+use super::{Check, key, list_names};
 use crate::index::Index;
+use crate::{Finding, Profile, Rule};
+
+pub(super) const RULE: Rule = Rule {
+    name: "blocking-in-async",
+    profile: Profile::Experimental,
+    category: "Async safety",
+    summary: "Async functions that call blocking Node.js APIs directly or through synchronous helpers.",
+    check: Check(check),
+    checks_tests: false,
+};
 
 const MAX_CALL_DEPTH: usize = 4;
 
+// Group transitive blocking chains by the synchronous leaf function so one blocking helper reached from
+// ten async callers produces one actionable finding on that helper instead of ten duplicates.
+struct LeafGroup<'a> {
+    callers: BTreeSet<&'a str>,
+    all_startup: bool,
+    shortest_chain: Vec<&'a SymbolKey>,
+    calls: &'a [&'a BlockingCall],
+}
+
 /// Async functions and methods that call blocking Node.js/lib APIs (`fs.readFileSync`, `execSync`, `pbkdf2Sync`,
 /// `zlib.*Sync`, `Atomics.wait`), directly or transitively through synchronous helpers across files.
-pub fn check(index: &Index) -> Vec<Finding> {
+fn check(index: &Index<'_>) -> Vec<Finding> {
+    let checked_files: Vec<&FileFacts> = index.production_files().filter(|file| !skip_file(index, file)).collect();
+
     let mut direct_by_fn: BTreeMap<&SymbolKey, Vec<&BlockingCall>> = BTreeMap::new();
     let mut sync_by_fn: BTreeMap<&SymbolKey, Vec<&BlockingCall>> = BTreeMap::new();
     let mut sync_edges: BTreeMap<&SymbolKey, BTreeSet<&SymbolKey>> = BTreeMap::new();
 
-    for file in index.production_files() {
-        if skip_file(index, &file.path, file.is_worker_thread) {
-            continue;
-        }
+    for &file in &checked_files {
         for call in &file.blocking_calls {
-            let Some(from) = &call.from else {
-                continue;
-            };
             if call.in_async {
-                direct_by_fn.entry(from).or_default().push(call);
+                direct_by_fn.entry(&call.from).or_default().push(call);
             } else {
-                sync_by_fn.entry(from).or_default().push(call);
+                sync_by_fn.entry(&call.from).or_default().push(call);
             }
         }
         for edge in &file.call_edges {
@@ -38,20 +54,9 @@ pub fn check(index: &Index) -> Vec<Finding> {
     }
 
     let mut findings = Vec::new();
-    // Group transitive blocking chains by the synchronous leaf function so one blocking helper reached from
-    // ten async callers produces one actionable finding on that helper instead of ten duplicates.
-    struct LeafGroup<'a> {
-        callers: BTreeSet<&'a str>,
-        all_startup: bool,
-        shortest_chain: Vec<&'a SymbolKey>,
-        calls: &'a [&'a BlockingCall],
-    }
     let mut transitive_by_leaf: BTreeMap<&SymbolKey, LeafGroup<'_>> = BTreeMap::new();
 
-    for file in index.production_files() {
-        if skip_file(index, &file.path, file.is_worker_thread) {
-            continue;
-        }
+    for &file in &checked_files {
         for callable in &file.async_callables {
             if let Some(direct) = direct_by_fn.get(&callable.key) {
                 findings.push(report_direct(callable, direct));
@@ -60,55 +65,51 @@ pub fn check(index: &Index) -> Vec<Finding> {
             if let Some((chain, calls)) = find_transitive(&callable.key, &sync_edges, &sync_by_fn)
                 && let Some(&leaf) = chain.last()
             {
-                let entry = transitive_by_leaf.entry(leaf).or_insert_with(|| LeafGroup {
-                    callers: BTreeSet::new(),
-                    all_startup: true,
-                    shortest_chain: chain.clone(),
-                    calls,
-                });
-                entry.callers.insert(callable.key.name.as_str());
-                entry.all_startup &= callable.is_startup_name;
-                if chain.len() < entry.shortest_chain.len() {
-                    entry.shortest_chain = chain;
+                match transitive_by_leaf.entry(leaf) {
+                    Entry::Vacant(slot) => {
+                        slot.insert(LeafGroup {
+                            callers: BTreeSet::from([callable.key.name.as_str()]),
+                            all_startup: callable.is_startup_name,
+                            shortest_chain: chain,
+                            calls,
+                        });
+                    }
+                    Entry::Occupied(mut slot) => {
+                        let group = slot.get_mut();
+                        group.callers.insert(callable.key.name.as_str());
+                        group.all_startup &= callable.is_startup_name;
+                        if chain.len() < group.shortest_chain.len() {
+                            group.shortest_chain = chain;
+                        }
+                    }
                 }
             }
         }
     }
     for (leaf, group) in transitive_by_leaf {
         if let Some(&first) = group.calls.first() {
-            findings.push(report_transitive(
-                leaf,
-                first,
-                &group.callers,
-                group.all_startup,
-                &group.shortest_chain,
-                group.calls,
-            ));
+            findings.push(report_transitive(leaf, first, &group));
         }
     }
     findings
 }
 
-fn skip_file(index: &Index, path: &str, is_worker_thread: bool) -> bool {
-    if is_worker_thread {
+fn skip_file(index: &Index<'_>, file: &FileFacts) -> bool {
+    if file.is_worker_thread || is_script_or_config_path(&file.path) {
         return true;
     }
-    if is_script_or_config_path(path) {
-        return true;
-    }
-    index
-        .facts
-        .cli_only_packages
-        .iter()
-        .any(|pkg| pkg.is_empty() || path == pkg || path.starts_with(&format!("{pkg}/")))
+    index.facts.cli_only_packages.iter().any(|pkg| {
+        pkg.is_empty()
+            || file.path.strip_prefix(pkg.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
 }
 
 fn is_script_or_config_path(path: &str) -> bool {
-    let file_name = path.rsplit('/').next().unwrap_or(path);
+    let file_name = path.rsplit_once('/').map_or(path, |(_, name)| name);
     if file_name.contains(".config.") {
         return true;
     }
-    let stem = file_name.split('.').next().unwrap_or(file_name);
+    let stem = file_name.split_once('.').map_or(file_name, |(stem, _)| stem);
     if stem == "cli" {
         return true;
     }
@@ -120,28 +121,42 @@ fn find_transitive<'a, 'b>(
     sync_edges: &BTreeMap<&'a SymbolKey, BTreeSet<&'a SymbolKey>>,
     sync_by_fn: &'b BTreeMap<&'a SymbolKey, Vec<&'a BlockingCall>>,
 ) -> Option<(Vec<&'a SymbolKey>, &'b [&'a BlockingCall])> {
-    let mut visited: BTreeSet<&SymbolKey> = BTreeSet::from([root]);
-    let mut queue: VecDeque<(&SymbolKey, Vec<&SymbolKey>)> = VecDeque::new();
+    let mut parent: BTreeMap<&SymbolKey, &SymbolKey> = BTreeMap::new();
+    let mut queue: VecDeque<(&SymbolKey, usize)> = VecDeque::new();
     if let Some(edges) = sync_edges.get(root) {
         for &callee in edges {
-            if visited.insert(callee) {
-                queue.push_back((callee, vec![root, callee]));
+            if callee != root
+                && let Entry::Vacant(slot) = parent.entry(callee)
+            {
+                slot.insert(root);
+                queue.push_back((callee, 1));
             }
         }
     }
-    while let Some((current, path)) = queue.pop_front() {
+    while let Some((current, depth)) = queue.pop_front() {
         if let Some(calls) = sync_by_fn.get(current) {
+            let mut path = vec![current];
+            let mut cursor = current;
+            while let Some(&prev) = parent.get(cursor) {
+                path.push(prev);
+                if prev == root {
+                    break;
+                }
+                cursor = prev;
+            }
+            path.reverse();
             return Some((path, calls.as_slice()));
         }
-        if path.len() > MAX_CALL_DEPTH {
+        if depth >= MAX_CALL_DEPTH {
             continue;
         }
         if let Some(edges) = sync_edges.get(current) {
             for &next in edges {
-                if visited.insert(next) {
-                    let mut next_path = path.clone();
-                    next_path.push(next);
-                    queue.push_back((next, next_path));
+                if next != root
+                    && let Entry::Vacant(slot) = parent.entry(next)
+                {
+                    slot.insert(current);
+                    queue.push_back((next, depth + 1));
                 }
             }
         }
@@ -153,29 +168,31 @@ const LEGIT_IF: &str =
     "this runs once during startup or in a short-lived CLI script where blocking the event loop is fine";
 
 fn format_calls(calls: &[&BlockingCall]) -> (String, String) {
-    let names: BTreeSet<&str> = calls.iter().map(|c| c.call).collect();
-    let alts: Vec<String> = calls
-        .iter()
-        .map(|c| (c.call, c.async_alt))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(|(sync, alt)| format!("`{sync}` → `{alt}`"))
-        .collect();
-    (list_names(names), alts.join(", "))
+    let mut names = BTreeSet::new();
+    let mut pairs = BTreeSet::new();
+    for call in calls {
+        names.insert(call.call);
+        pairs.insert((call.call, call.async_alt));
+    }
+    let mut alts = String::new();
+    for (i, (sync, alt)) in pairs.into_iter().enumerate() {
+        if i > 0 {
+            alts.push_str(", ");
+        }
+        let _ = write!(alts, "`{sync}` → `{alt}`");
+    }
+    (list_names(names), alts)
 }
 
 fn report_direct(callable: &AsyncCallable, calls: &[&BlockingCall]) -> Finding {
     let (names, alts) = format_calls(calls);
-    let mut evidence: Vec<String> = calls
-        .iter()
-        .take(3)
-        .map(|c| format!("{}:{}:{}: `{}` blocks the Node.js event loop", c.at.file, c.at.line, c.at.column, c.call))
-        .collect();
+    let mut evidence: Vec<String> =
+        calls.iter().take(3).map(|c| format!("{}: `{}` blocks the Node.js event loop", c.at, c.call)).collect();
     if callable.is_startup_name {
         evidence.push("startup function: acceptable if this runs once before serving requests".to_owned());
     }
     Finding {
-        rule: &super::BLOCKING_IN_ASYNC,
+        rule: &RULE,
         key: key(&callable.key.file, &callable.key.name),
         at: callable.at.clone(),
         message: format!("async `{}` calls blocking API directly: {names}", callable.key.name),
@@ -186,30 +203,23 @@ fn report_direct(callable: &AsyncCallable, calls: &[&BlockingCall]) -> Finding {
     }
 }
 
-fn report_transitive(
-    leaf: &SymbolKey,
-    first: &BlockingCall,
-    callers: &BTreeSet<&str>,
-    all_startup: bool,
-    chain: &[&SymbolKey],
-    calls: &[&BlockingCall],
-) -> Finding {
-    let (names, alts) = format_calls(calls);
-    let chain_str = chain.iter().map(|k| k.name.as_str()).collect::<Vec<_>>().join(" → ");
+fn report_transitive(leaf: &SymbolKey, first: &BlockingCall, group: &LeafGroup<'_>) -> Finding {
+    let (names, alts) = format_calls(group.calls);
+    let chain_str = group.shortest_chain.iter().map(|k| k.name.as_str()).collect::<Vec<_>>().join(" → ");
     let mut evidence = vec![
-        format!("reached from async callers: {}", list_names(callers.iter().copied())),
+        format!("reached from async callers: {}", list_names(group.callers.iter().copied())),
         format!("call chain: {chain_str}"),
-        format!("{}:{}:{}: `{}`", first.at.file, first.at.line, first.at.column, first.call),
+        format!("{}: `{}`", first.at, first.call),
     ];
-    if all_startup {
+    if group.all_startup {
         evidence.push(
             "all async callers are startup functions: acceptable if this runs once before serving requests".to_owned(),
         );
     }
     Finding {
-        rule: &super::BLOCKING_IN_ASYNC,
+        rule: &RULE,
         key: key(&leaf.file, &leaf.name),
-        at: first.from_at.clone().unwrap_or_else(|| first.at.clone()),
+        at: first.from_at.clone(),
         message: format!("sync `{}` blocks the event loop via {names} when called from async code", leaf.name),
         evidence,
         fix: format!("make `{}` async and use the async equivalents ({alts})", leaf.name),

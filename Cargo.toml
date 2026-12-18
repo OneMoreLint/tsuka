@@ -25,8 +25,31 @@ tsrs_scanner = "=7.1.0-rc.3"
 tsrs_tsoptions = "=7.1.0-rc.3"
 tsrs_vfs = "=7.1.0-rc.3"
 
+[workspace.lints.rust]
+unsafe_code = "deny"
+unreachable_pub = "warn"
+elided_lifetimes_in_paths = "warn"
+unused_macro_rules = "warn"
+
 [workspace.lints.clippy]
 disallowed_types = "deny"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+cast_possible_wrap = "warn"
+format_push_string = "warn"
+inefficient_to_string = "warn"
+cloned_instead_of_copied = "warn"
+implicit_clone = "warn"
+needless_pass_by_value = "warn"
+manual_let_else = "warn"
+redundant_closure_for_method_calls = "warn"
+uninlined_format_args = "warn"
+semicolon_if_nothing_returned = "warn"
+explicit_iter_loop = "warn"
+map_unwrap_or = "warn"
+match_wildcard_for_single_variants = "warn"
+dbg_macro = "warn"
+todo = "warn"
 
 [profile.dev]
 debug = false

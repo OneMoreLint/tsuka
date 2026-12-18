@@ -818,7 +818,6 @@ dependencies = [
 name = "tsuka_semantic"
 version = "0.3.2"
 dependencies = [
- "serde",
  "serde_json",
  "tsrs_ast",
  "tsrs_checker",
