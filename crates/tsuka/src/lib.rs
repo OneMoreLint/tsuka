@@ -190,10 +190,15 @@ pub(crate) fn evaluate(facts: &ProgramFacts, options: &Options) -> Outcome {
             !excluded.contains(finding.at.file.as_str()) && (!index.in_test(&finding.at) || finding.rule.checks_tests)
         })
         .collect();
-    findings.sort_by(|a, b| (&a.at, a.rule.name, &a.message).cmp(&(&b.at, b.rule.name, &b.message)));
+    sort_findings(&mut findings);
     let directives =
         facts.files.iter().filter(|file| !excluded.contains(file.path.as_str())).flat_map(|file| &file.directives);
     suppress::apply(findings, directives, &options.rules)
+}
+
+/// Orders findings by location, then rule, message and key, so the order never depends on emission order.
+fn sort_findings(findings: &mut [Finding]) {
+    findings.sort_by(|a, b| (&a.at, a.rule.name, &a.message, &a.key).cmp(&(&b.at, b.rule.name, &b.message, &b.key)));
 }
 
 fn run_rules(active: &[rules::Check], index: &Index<'_>, checkers: Option<usize>) -> Vec<Finding> {
@@ -325,6 +330,24 @@ fn glob_match(glob: &str, path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn findings_sort_by_key_last() {
+        let rule = rule("invariant-argument").unwrap();
+        let finding = |key: &str| Finding {
+            rule,
+            key: key.to_owned(),
+            at: Location { file: "a.ts".into(), line: 1, column: 1, end_line: 1, end_column: 2 },
+            message: "same".into(),
+            evidence: Vec::new(),
+            fix: String::new(),
+            legit_if: String::new(),
+            autofix: Vec::new(),
+        };
+        let mut findings = [finding("a.ts#b"), finding("a.ts#a")];
+        sort_findings(&mut findings);
+        assert_eq!(findings.map(|finding| finding.key), ["a.ts#a", "a.ts#b"]);
+    }
 
     #[test]
     fn globs_match_segments() {

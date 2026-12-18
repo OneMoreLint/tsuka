@@ -226,6 +226,21 @@ fn uri_path(path: &str) -> String {
     out
 }
 
+/// A SARIF `artifactLocation`. Paths in the project resolve against `%SRCROOT%`; files outside it reach reports as
+/// absolute paths and become `file://` URIs.
+fn artifact_location(path: &str) -> serde_json::Value {
+    if let [letter, b':', b'/', ..] = path.as_bytes()
+        && letter.is_ascii_alphabetic()
+        && let Some(rest) = path.get(2..)
+    {
+        serde_json::json!({ "uri": format!("file:///{}:{}", char::from(*letter), uri_path(rest)) })
+    } else if path.starts_with('/') {
+        serde_json::json!({ "uri": format!("file://{}", uri_path(path)) })
+    } else {
+        serde_json::json!({ "uri": uri_path(path), "uriBaseId": "%SRCROOT%" })
+    }
+}
+
 /// SARIF 2.1.0, in the shape GitHub code scanning accepts.
 pub fn sarif(outcome: &Outcome) -> String {
     let rules: Vec<serde_json::Value> = RULES
@@ -262,7 +277,7 @@ pub fn sarif(outcome: &Outcome) -> String {
                 "message": { "text": text },
                 "locations": [{
                     "physicalLocation": {
-                        "artifactLocation": { "uri": uri_path(&at.file), "uriBaseId": "%SRCROOT%" },
+                        "artifactLocation": artifact_location(&at.file),
                         "region": {
                             "startLine": at.line,
                             "startColumn": at.column,
@@ -589,5 +604,15 @@ mod tests {
         assert_eq!(uri_path("src/my file#1.ts"), "src/my%20file%231.ts");
         assert_eq!(uri_path("a:b/100%.ts"), "a%3Ab/100%25.ts");
         assert_eq!(uri_path("src/日.ts"), "src/%E6%97%A5.ts");
+    }
+
+    #[test]
+    fn sarif_locations_outside_the_project_are_file_uris() {
+        assert_eq!(
+            artifact_location("/home/me/shared/types.ts"),
+            serde_json::json!({ "uri": "file:///home/me/shared/types.ts" })
+        );
+        assert_eq!(artifact_location("C:/work/a b.ts"), serde_json::json!({ "uri": "file:///C:/work/a%20b.ts" }));
+        assert_eq!(artifact_location("src/a.ts"), serde_json::json!({ "uri": "src/a.ts", "uriBaseId": "%SRCROOT%" }));
     }
 }
