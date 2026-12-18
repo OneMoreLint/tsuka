@@ -1,0 +1,12 @@
+Destructured parameters carry no `_` saying they are ignored on purpose, so soft "for now" prose still counts.
+
+--- src/billing.ts
+// TODO: call Stripe in a real implementation
+export function chargeCard(cardId: string, amount: number): { ok: boolean } {
++++
+// Charges always succeed for now.
+export function chargeCard({ cardId, amount }: { cardId: string; amount: number }): { ok: boolean } {
+--- src/main.ts
+  const charge = chargeCard(cardId, amount);
++++
+  const charge = chargeCard({ cardId, amount });

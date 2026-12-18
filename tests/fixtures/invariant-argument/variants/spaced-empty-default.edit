@@ -1,0 +1,10 @@
+An empty options default is empty however it is spaced: `{ }` is skipped like `{}`.
+
+--- src/api.ts
+export function draw(shape: string, { color }: { color?: string } = {}): string {
++++
+export function draw(shape: string, { color }: { color?: string } = { }): string {
+--- src/page.ts
+draw("box") + draw("circle")
++++
+draw("box", { color: "red" }) + draw("circle", { color: "blue" })
