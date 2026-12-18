@@ -43,10 +43,11 @@ impl Extractor<'_> {
         let question_token = data.question_token();
         let initializer = data.initializer();
         let type_node = param.type_node();
-        let empty_object_default = initializer.is_some_and(|value| source_text(value).trim() == "{}");
+        let empty_default = initializer.and_then(empty_literal);
+        let empty_object_default = empty_default == Some("{}");
         let di_bag = (question_token.is_some() || empty_object_default) && self.is_di_bag(param);
         let default = initializer.map(|init| {
-            let text = source_text(init).to_string();
+            let text = empty_default.map_or_else(|| source_text(init).to_string(), str::to_owned);
             let ambient = !self.is_static_default(init, 0) || (empty_object_default && di_bag);
             let tail = type_node.map(|type_node| self.tail_loc(type_node, init));
             ParamDefault { text, ambient, tail }
@@ -349,5 +350,18 @@ impl Extractor<'_> {
             }
             _ => false,
         }
+    }
+}
+
+/// `{}` or `[]` for an empty object or array literal, however it is spaced, commented or parenthesized. Rules match
+/// a parameter default's text against these two.
+fn empty_literal(node: P<Node>) -> Option<&'static str> {
+    let node = ast::skip_parentheses(node);
+    match node.kind() {
+        Kind::ObjectLiteralExpression => {
+            node.as_object_literal_expression().properties.nodes().is_empty().then_some("{}")
+        }
+        Kind::ArrayLiteralExpression => node.as_array_literal_expression().elements.nodes().is_empty().then_some("[]"),
+        _ => None,
     }
 }

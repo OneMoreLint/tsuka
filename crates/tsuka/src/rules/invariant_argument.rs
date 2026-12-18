@@ -144,7 +144,7 @@ fn classify_param<'a>(
             .default
             .as_ref()
             .filter(|default| {
-                !default.ambient && !matches!(default.text.trim(), "{}" | "[]") && !any_maybe_undefined && !any_absent
+                !default.ambient && !matches!(default.text.as_str(), "{}" | "[]") && !any_maybe_undefined && !any_absent
             })
             .map(|default| Invariant::DefaultOverridden(&default.text)),
     }

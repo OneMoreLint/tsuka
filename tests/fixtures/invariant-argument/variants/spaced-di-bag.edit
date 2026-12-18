@@ -1,0 +1,10 @@
+A dependency-injection bag defaulting to an empty object with a comment in it is still a seam.
+
+--- src/api.ts
+export function draw(shape: string, { color }: { color?: string } = {}): string {
+  return `${shape}:${color}`;
+}
++++
+export function draw(shape: string, deps: { now?: () => number } = { /* real clock */ }): string {
+  return `${shape}:${deps.now ? deps.now() : 0}`;
+}

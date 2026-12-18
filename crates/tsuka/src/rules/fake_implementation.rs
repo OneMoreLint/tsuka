@@ -103,8 +103,10 @@ fn check(index: &Index<'_>) -> Vec<Finding> {
             if stub_comments.iter().chain(&class_comments).any(|(_, lower)| is_on_purpose(lower)) {
                 continue;
             }
-            let all_underscore_params =
-                stub.param_count > 0 && stub.unused_params.iter().all(|name| name.starts_with('_'));
+            // Destructured parameters have no name, so no `_` saying they are ignored on purpose.
+            let all_underscore_params = stub.param_count > 0
+                && stub.unused_params.len() == stub.param_count
+                && stub.unused_params.iter().all(|name| name.starts_with('_'));
             let matched_comment = stub_comments
                 .iter()
                 .find(|(raw, lower)| {
