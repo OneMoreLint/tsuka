@@ -62,6 +62,32 @@ pub(crate) fn cycles(adjacency: &[Vec<usize>]) -> Vec<Vec<usize>> {
     components
 }
 
+/// All nodes reachable from `start` via directed edges in `adjacency` permitted by `allow_edge`.
+pub(crate) fn reachable_from(
+    adjacency: &[Vec<usize>],
+    start: usize,
+    allow_edge: impl Fn(usize, usize) -> bool,
+) -> Vec<bool> {
+    let mut seen = vec![false; adjacency.len()];
+    let Some(slot) = seen.get_mut(start) else {
+        return seen;
+    };
+    *slot = true;
+    let mut queue = VecDeque::from([start]);
+    while let Some(node) = queue.pop_front() {
+        for &target in &adjacency[node] {
+            if allow_edge(node, target)
+                && let Some(target_seen) = seen.get_mut(target)
+                && !*target_seen
+            {
+                *target_seen = true;
+                queue.push_back(target);
+            }
+        }
+    }
+    seen
+}
+
 /// Whether `to` is reachable from `from` via directed edges in `adjacency`.
 pub(crate) fn can_reach(adjacency: &[Vec<usize>], from: usize, to: usize) -> bool {
     if from >= adjacency.len() || to >= adjacency.len() {

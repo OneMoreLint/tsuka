@@ -144,27 +144,6 @@ fn run_on_worker<T: Send>(job: impl FnOnce() -> Result<T, Error> + Send) -> Resu
     })
 }
 
-/// RAII checkout guard for a per-checker extraction cache so panics/unwinds still return the cache cleanly.
-struct CacheGuard<'a> {
-    caches: &'a Mutex<BTreeMap<usize, extract::CheckerCache>>,
-    checker_id: usize,
-    cache: extract::CheckerCache,
-}
-
-impl<'a> CacheGuard<'a> {
-    fn checkout(caches: &'a Mutex<BTreeMap<usize, extract::CheckerCache>>, checker_id: usize) -> Self {
-        let cache = caches.lock().unwrap_or_else(PoisonError::into_inner).remove(&checker_id).unwrap_or_default();
-        Self { caches, checker_id, cache }
-    }
-}
-
-impl Drop for CacheGuard<'_> {
-    fn drop(&mut self) {
-        let cache = std::mem::take(&mut self.cache);
-        self.caches.lock().unwrap_or_else(PoisonError::into_inner).insert(self.checker_id, cache);
-    }
-}
-
 fn analyze_here(
     root: &Path,
     options: &Options,
@@ -177,9 +156,9 @@ fn analyze_here(
     let caches = Mutex::new(BTreeMap::new());
     run_checkers(&loaded, |checker, file| {
         let checker_id = std::ptr::from_ref(&*checker) as usize;
-        let mut guard = CacheGuard::checkout(&caches, checker_id);
-        let facts = extract::file_facts(&loaded.root, checker, file, &surface.public, &mut guard.cache);
-        drop(guard);
+        let mut cache = caches.lock().unwrap_or_else(PoisonError::into_inner).remove(&checker_id).unwrap_or_default();
+        let facts = extract::file_facts(&loaded.root, checker, file, &surface.public, &mut cache);
+        caches.lock().unwrap_or_else(PoisonError::into_inner).insert(checker_id, cache);
         let file_errors = if diagnostics == Diagnostics::Collect {
             collect_file_errors(&loaded.root, &loaded.program, &loaded.ctx, checker, file)
         } else {
@@ -189,7 +168,6 @@ fn analyze_here(
         out.0.push(facts);
         out.1.extend(file_errors);
     })?;
-    drop(caches);
     let (mut files_facts, raw_errors) = results.into_inner().unwrap_or_else(PoisonError::into_inner);
     files_facts.sort_by(|a, b| a.path.cmp(&b.path));
     let type_errors = finish_errors(raw_errors);
@@ -475,6 +453,23 @@ fn load(
     Ok((OwnedProgram(program), fs))
 }
 
+pub(crate) fn trim_trailing_slashes(mut normalized: &str) -> &str {
+    let root_len = tspath::get_root_length(normalized);
+    while normalized.len() > root_len
+        && let Some(stripped) = normalized.strip_suffix('/')
+    {
+        normalized = stripped;
+    }
+    normalized
+}
+
+pub(crate) fn trim_trailing_slashes_owned(normalized: &mut String) {
+    let root_len = tspath::get_root_length(normalized);
+    while normalized.len() > root_len && normalized.ends_with('/') {
+        normalized.pop();
+    }
+}
+
 /// Normalizes an OS path string (including Windows `\\?\` verbatim prefixes and backslashes) into `tsrs`'s
 /// forward-slash representation without a trailing slash (except for roots such as `/` or `C:/`).
 fn normalize_fs_path_str(raw: &str) -> String {
@@ -486,10 +481,7 @@ fn normalize_fs_path_str(raw: &str) -> String {
         Cow::Borrowed(raw)
     };
     let mut normalized = tspath::normalize_path(&stripped);
-    let root_len = tspath::get_root_length(&normalized);
-    while normalized.len() > root_len && normalized.ends_with('/') {
-        normalized.pop();
-    }
+    trim_trailing_slashes_owned(&mut normalized);
     normalized
 }
 
@@ -514,19 +506,19 @@ fn relative(root: &str, file_name: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::PathBuf;
 
     use super::*;
 
-    struct TempDir {
+    pub(crate) struct TempDir {
         path: PathBuf,
         #[cfg(unix)]
         restore_perms: Vec<PathBuf>,
     }
 
     impl TempDir {
-        fn new(name: &str) -> Self {
+        pub(crate) fn new(name: &str) -> Self {
             let base = std::env::var_os("CARGO_TARGET_TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
             let path = base.join("semantic-tests").join(format!("{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&path);
@@ -538,7 +530,7 @@ mod tests {
             }
         }
 
-        fn path(&self) -> &Path {
+        pub(crate) fn path(&self) -> &Path {
             &self.path
         }
 

@@ -210,33 +210,19 @@ fn run_rules(active: &[rules::Check], index: &Index<'_>, checkers: Option<usize>
     let next = AtomicUsize::new(0);
     let worker = || {
         let mut out = Vec::new();
-        loop {
-            let slot = next.fetch_add(1, Ordering::Relaxed);
-            let Some(check) = active.get(slot) else {
-                break;
-            };
-            out.push((slot, (check.0)(index)));
+        while let Some(check) = active.get(next.fetch_add(1, Ordering::Relaxed)) {
+            out.extend((check.0)(index));
         }
         out
     };
-    let mut slots: Vec<Vec<Finding>> = (0..active.len()).map(|_| Vec::new()).collect();
     std::thread::scope(|scope| {
         let handles: Vec<_> = (1..threads).map(|_| scope.spawn(worker)).collect();
-        for (slot, findings) in worker() {
-            if let Some(dest) = slots.get_mut(slot) {
-                *dest = findings;
-            }
-        }
+        let mut findings = worker();
         for handle in handles {
-            let batch = handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-            for (slot, findings) in batch {
-                if let Some(dest) = slots.get_mut(slot) {
-                    *dest = findings;
-                }
-            }
+            findings.extend(handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
         }
-    });
-    slots.into_iter().flatten().collect()
+        findings
+    })
 }
 
 /// Matches a `/`-separated path against a pre-split glob: `*` and `?` stay within one segment, `**` spans any

@@ -38,8 +38,8 @@ const PRIMITIVE_HANDED_OUT: TypeFlags = TypeFlags::StringLike
     .union(TypeFlags::Never)
     .union(TypeFlags::AnyOrUnknown);
 
-#[derive(Default)]
-pub(super) struct RefMeta {
+#[derive(Clone, Default)]
+struct RefMeta {
     import: Import,
     from_class: Option<SymbolKey>,
     write: Option<WriteMeta>,
@@ -156,7 +156,11 @@ impl Extractor<'_> {
         RefMeta { import: Import::None, from_class: self.class_around(site), write, direct_ident: false }
     }
 
-    pub(super) fn push_single_ref(&mut self, to: SymbolKey, kind: RefKind, at: Location, meta: RefMeta) {
+    pub(super) fn push_null_check_ref(&mut self, to: SymbolKey, at: Location) {
+        self.push_single_ref(to, RefKind::NullCheck, at, RefMeta::default());
+    }
+
+    fn push_single_ref(&mut self, to: SymbolKey, kind: RefKind, at: Location, meta: RefMeta) {
         let write = matches!(kind, RefKind::Write | RefKind::Mutate).then(|| meta.write.map(Box::new)).flatten();
         self.facts.refs.push(Ref {
             to,
@@ -170,47 +174,28 @@ impl Extractor<'_> {
     }
 
     fn push_refs(&mut self, keys: SymbolKeys, kinds: &[RefKind], node: P<Node>, meta: RefMeta) {
-        match (keys, kinds) {
-            (SymbolKeys::Empty, _) | (_, []) => {}
-            (SymbolKeys::One(to), &[kind]) => {
+        let Some((&last_kind, rest_kinds)) = kinds.split_last() else {
+            return;
+        };
+        match keys {
+            SymbolKeys::Empty => {}
+            SymbolKeys::One(to) => {
                 let at = self.loc(node);
-                self.push_single_ref(to, kind, at, meta);
+                for &kind in rest_kinds {
+                    self.push_single_ref(to.clone(), kind, at.clone(), meta.clone());
+                }
+                self.push_single_ref(to, last_kind, at, meta);
             }
-            (SymbolKeys::One(to), kinds) => {
-                let at = self.loc(node);
-                self.push_key_refs(to, kinds, &at, &meta);
-            }
-            (SymbolKeys::Many(keys), kinds) => {
+            SymbolKeys::Many(keys) => {
                 let at = self.loc(node);
                 for to in keys {
-                    self.push_key_refs(to, kinds, &at, &meta);
+                    for &kind in rest_kinds {
+                        self.push_single_ref(to.clone(), kind, at.clone(), meta.clone());
+                    }
+                    self.push_single_ref(to, last_kind, at.clone(), meta.clone());
                 }
             }
         }
-    }
-
-    fn push_key_refs(&mut self, to: SymbolKey, kinds: &[RefKind], at: &Location, meta: &RefMeta) {
-        let Some((&last, rest)) = kinds.split_last() else {
-            return;
-        };
-        let mut push = |to: SymbolKey, kind: RefKind| {
-            let write = matches!(kind, RefKind::Write | RefKind::Mutate)
-                .then(|| meta.write.as_ref().map(|w| Box::new(w.clone())))
-                .flatten();
-            self.facts.refs.push(Ref {
-                to,
-                kind,
-                import: meta.import,
-                at: at.clone(),
-                from_class: meta.from_class.clone(),
-                write,
-                direct_ident: meta.direct_ident,
-            });
-        };
-        for &kind in rest {
-            push(to.clone(), kind);
-        }
-        push(to, last);
     }
 
     /// If `reference` is the target of a standalone pure write statement (`this.count++`, `this.x = 0`, etc.) in a

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -73,27 +74,13 @@ impl Sources {
                     let orig = self.originals.get(file);
                     let crlf = orig.is_some_and(|o| o.crlf);
                     let bom = orig.is_some_and(|o| o.bom);
-                    if !crlf && !bom {
-                        fs::write(&path, content).map_err(|source| FixError::Io { op: "write", path, source })?;
-                    } else {
-                        let extra = usize::from(bom) * 3
-                            + if crlf { content.bytes().filter(|&b| b == b'\n').count() } else { 0 };
-                        let mut out = String::with_capacity(content.len() + extra);
-                        if bom {
-                            out.push('\u{feff}');
-                        }
-                        if crlf {
-                            for (idx, part) in content.split('\n').enumerate() {
-                                if idx > 0 {
-                                    out.push_str("\r\n");
-                                }
-                                out.push_str(part);
-                            }
-                        } else {
-                            out.push_str(content);
-                        }
-                        fs::write(&path, out).map_err(|source| FixError::Io { op: "write", path, source })?;
-                    }
+                    let out: Cow<'_, str> = match (bom, crlf) {
+                        (false, false) => Cow::Borrowed(content),
+                        (true, false) => Cow::Owned(format!("\u{feff}{content}")),
+                        (false, true) => Cow::Owned(content.replace('\n', "\r\n")),
+                        (true, true) => Cow::Owned(format!("\u{feff}{}", content.replace('\n', "\r\n"))),
+                    };
+                    fs::write(&path, out.as_ref()).map_err(|source| FixError::Io { op: "write", path, source })?;
                 }
             }
         }
@@ -112,16 +99,13 @@ fn load_original(path: &Path) -> Result<Original, FixError> {
     let decoded =
         String::from_utf8(bytes).map_err(|source| FixError::InvalidUtf8 { path: path.to_path_buf(), source })?;
     let bom = decoded.starts_with('\u{feff}');
-    let crlf = decoded.contains("\r\n");
-    let text = if !bom && !decoded.contains('\r') {
+    let has_cr = decoded.contains('\r');
+    let crlf = has_cr && decoded.contains("\r\n");
+    let text = if !bom && !has_cr {
         decoded
     } else {
         let stripped = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
-        if crlf || stripped.contains('\r') {
-            stripped.replace("\r\n", "\n").replace('\r', "\n")
-        } else {
-            stripped.to_owned()
-        }
+        if has_cr { stripped.replace("\r\n", "\n").replace('\r', "\n") } else { stripped.to_owned() }
     };
     let lines = Lines::new(&text);
     Ok(Original { text: Some((text, lines)), crlf, bom })

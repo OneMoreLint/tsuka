@@ -584,24 +584,18 @@ pub(super) fn source_text(node: P<Node>) -> &'static str {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::path::PathBuf;
 
     use super::*;
     use crate::{FileOverride, Options, analyze_overlay};
 
     fn analyze_files(name: &str, files: &[(&str, &str)]) -> crate::facts::ProgramFacts {
-        let base = std::env::var_os("CARGO_TARGET_TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
-        let dir = base.join("extract-tests").join(format!("{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::tests::TempDir::new(name);
         let mut overlay = BTreeMap::new();
         overlay.insert("tsconfig.json".to_owned(), FileOverride::Replace(r#"{ "include": ["src"] }"#.to_owned()));
         for &(path, contents) in files {
             overlay.insert(path.to_owned(), FileOverride::Replace(contents.to_owned()));
         }
-        let facts = analyze_overlay(&dir, &Options { checkers: Some(1) }, &overlay).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        facts
+        analyze_overlay(dir.path(), &Options { checkers: Some(1) }, &overlay).unwrap()
     }
 
     #[test]

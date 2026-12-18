@@ -1,10 +1,11 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::SystemTime;
 
 use tsrs_core::tspath;
 use tsrs_vfs::{Entries, FS, FileInfo, FileMode};
 
-use crate::FileOverride;
+use crate::{FileOverride, trim_trailing_slashes, trim_trailing_slashes_owned};
 
 const READ_ONLY_ERROR: &str = "overlay filesystem is read-only";
 
@@ -90,10 +91,8 @@ impl OverlayFs {
         if self.overrides.is_empty() {
             return None;
         }
-        if self.case_sensitive && is_normalized_posix(path) {
-            return self.overrides.get(path);
-        }
-        self.overrides.get(&key_of(path, self.case_sensitive))
+        let key = key_cow(path, self.case_sensitive);
+        self.overrides.get(key.as_ref())
     }
 }
 
@@ -113,31 +112,25 @@ fn split_dir_and_name(normalized: &str) -> Option<(&str, &str)> {
     Some((dir_norm, name))
 }
 
-fn is_normalized_posix(path: &str) -> bool {
-    if !path.starts_with('/') || path.starts_with("//") || path.contains('\\') {
-        return false;
-    }
-    if path.len() > 1 && path.ends_with('/') {
-        return false;
-    }
-    let Some(tail) = path.get(1..) else {
-        return false;
-    };
-    !tail.contains("//") && tail.split('/').all(|seg| seg != "." && seg != "..")
-}
-
 fn normalize_key_path(path: &str) -> String {
     let mut normalized = tspath::normalize_path(path);
-    let root_len = tspath::get_root_length(&normalized);
-    while normalized.len() > root_len && normalized.ends_with('/') {
-        normalized.pop();
-    }
+    trim_trailing_slashes_owned(&mut normalized);
     normalized
 }
 
-fn key_of(path: &str, case_sensitive: bool) -> String {
-    let normalized = normalize_key_path(path);
-    tspath::get_canonical_file_name(&normalized, case_sensitive)
+fn key_cow(path: &str, case_sensitive: bool) -> Cow<'_, str> {
+    let normalized = tspath::normalize_path_cow(path);
+    if case_sensitive {
+        match normalized {
+            Cow::Borrowed(s) => Cow::Borrowed(trim_trailing_slashes(s)),
+            Cow::Owned(mut s) => {
+                trim_trailing_slashes_owned(&mut s);
+                Cow::Owned(s)
+            }
+        }
+    } else {
+        Cow::Owned(tspath::get_canonical_file_name(trim_trailing_slashes(&normalized), false))
+    }
 }
 
 fn merge_entries(target: &mut Vec<String>, added: &BTreeMap<String, String>, case_sensitive: bool) {
@@ -189,20 +182,20 @@ impl FS for OverlayFs {
         if self.inner.directory_exists(path) {
             return true;
         }
-        let dir_key = key_of(path, self.case_sensitive);
-        self.added_in_dir.contains_key(&dir_key) || self.added_subdirs_in_dir.contains_key(&dir_key)
+        let dir_key = key_cow(path, self.case_sensitive);
+        self.added_in_dir.contains_key(dir_key.as_ref()) || self.added_subdirs_in_dir.contains_key(dir_key.as_ref())
     }
 
     fn get_accessible_entries(&self, path: &str) -> Entries {
         let mut entries = self.inner.get_accessible_entries(path);
-        let dir_key = key_of(path, self.case_sensitive);
-        if let Some(deleted) = self.deleted_in_dir.get(&dir_key) {
+        let dir_key = key_cow(path, self.case_sensitive);
+        if let Some(deleted) = self.deleted_in_dir.get(dir_key.as_ref()) {
             entries.files.retain(|name| !deleted.contains(&tspath::get_canonical_file_name(name, self.case_sensitive)));
         }
-        if let Some(added) = self.added_in_dir.get(&dir_key) {
+        if let Some(added) = self.added_in_dir.get(dir_key.as_ref()) {
             merge_entries(&mut entries.files, added, self.case_sensitive);
         }
-        if let Some(added_dirs) = self.added_subdirs_in_dir.get(&dir_key) {
+        if let Some(added_dirs) = self.added_subdirs_in_dir.get(dir_key.as_ref()) {
             merge_entries(&mut entries.directories, added_dirs, self.case_sensitive);
         }
         entries
@@ -256,8 +249,8 @@ mod tests {
         }
 
         fn find_file(&self, path: &str) -> Option<(&String, &String)> {
-            let needle = key_of(path, self.case_sensitive);
-            self.files.iter().find(|(k, _)| key_of(k, self.case_sensitive) == needle)
+            let needle = key_cow(path, self.case_sensitive);
+            self.files.iter().find(|(k, _)| key_cow(k, self.case_sensitive) == needle)
         }
     }
 
@@ -291,17 +284,17 @@ mod tests {
         }
 
         fn directory_exists(&self, path: &str) -> bool {
-            let needle = key_of(path, self.case_sensitive);
-            self.dirs.iter().any(|d| key_of(d, self.case_sensitive) == needle)
+            let needle = key_cow(path, self.case_sensitive);
+            self.dirs.iter().any(|d| key_cow(d, self.case_sensitive) == needle)
         }
 
         fn get_accessible_entries(&self, path: &str) -> Entries {
-            let dir_key = key_of(path, self.case_sensitive);
+            let dir_key = key_cow(path, self.case_sensitive);
             let mut files = Vec::new();
             let mut directories = Vec::new();
             for file in self.files.keys() {
                 if let Some((parent, name)) = split_dir_and_name(file)
-                    && key_of(parent, self.case_sensitive) == dir_key
+                    && key_cow(parent, self.case_sensitive) == dir_key
                 {
                     files.push(name.to_owned());
                 }
@@ -309,7 +302,7 @@ mod tests {
             for dir in &self.dirs {
                 if let Some((parent, name)) = split_dir_and_name(dir)
                     && parent != dir
-                    && key_of(parent, self.case_sensitive) == dir_key
+                    && key_cow(parent, self.case_sensitive) == dir_key
                 {
                     directories.push(name.to_owned());
                 }

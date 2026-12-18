@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 
 use tsuka_semantic::facts::{Class, Import, Location, RefKind, SymbolKey};
 
@@ -162,38 +162,14 @@ impl<'a> Modules<'a> {
             return false;
         }
         // Reachability from `implemented` without edges that only imported `abstraction`, which goes away.
-        let from_implemented = self.reachable_without(implemented, declared, abstraction);
+        let from_implemented = graph::reachable_from(&self.adjacency, implemented, |node, target| {
+            !(target == declared && self.sole_symbol.get(&(node, declared)) == Some(&abstraction))
+        });
         index
             .refs_of(abstraction)
             .iter()
             .filter(|reference| reference.kind != RefKind::Implements)
             .filter_map(|reference| self.position.get(reference.at.file.as_str()))
             .any(|&user| user != implemented && from_implemented.get(user).copied().unwrap_or(false))
-    }
-
-    fn reachable_without(&self, start: usize, declared: usize, abstraction: &SymbolKey) -> Vec<bool> {
-        let mut seen = vec![false; self.adjacency.len()];
-        let Some(slot) = seen.get_mut(start) else {
-            return seen;
-        };
-        *slot = true;
-        let mut queue = VecDeque::from([start]);
-        while let Some(node) = queue.pop_front() {
-            let Some(edges) = self.adjacency.get(node) else {
-                continue;
-            };
-            for &target in edges {
-                if target == declared && self.sole_symbol.get(&(node, declared)) == Some(&abstraction) {
-                    continue;
-                }
-                if let Some(target_seen) = seen.get_mut(target)
-                    && !*target_seen
-                {
-                    *target_seen = true;
-                    queue.push_back(target);
-                }
-            }
-        }
-        seen
     }
 }

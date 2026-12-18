@@ -3,9 +3,8 @@ use tsrs_checker::Type;
 use tsrs_checker::types::{ObjectFlags, SignatureKind, TypeFlags, TypeFormatFlags};
 use tsrs_core::P;
 
-use super::refs::RefMeta;
 use super::{Extractor, callee_function, is_equality, is_statement_list, source_text, string_literal};
-use crate::facts::{Instantiation, NullCleanup, NullCleanupKind, RefKind, Returns, SymbolKey, TypeName, TypeParam};
+use crate::facts::{Instantiation, NullCleanup, NullCleanupKind, Returns, SymbolKey, TypeName, TypeParam};
 
 impl Extractor<'_> {
     /// Whether a parameter is optional or explicitly annotated with a type that admits `null` or `undefined`.
@@ -157,7 +156,7 @@ impl Extractor<'_> {
             return;
         };
         let at = self.loc(node);
-        self.push_single_ref(to.clone(), RefKind::NullCheck, at, RefMeta::default());
+        self.push_null_check_ref(to.clone(), at);
         self.record_null_cleanup(node, to);
     }
 

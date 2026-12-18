@@ -11,118 +11,44 @@ struct BlockingSpec {
     async_alt: &'static str,
 }
 
+macro_rules! blocking {
+    ($module:literal, $fn_name:literal, $async_alt:literal) => {
+        BlockingSpec {
+            fn_name: $fn_name,
+            module: $module,
+            call_name: concat!($module, ".", $fn_name),
+            async_alt: $async_alt,
+        }
+    };
+}
+
 const NODE_BLOCKING: &[BlockingSpec] = &[
     // node:fs (heavy I/O; existsSync and cheap statSync/accessSync/realpathSync intentionally omitted)
-    BlockingSpec {
-        fn_name: "readFileSync",
-        module: "fs",
-        call_name: "fs.readFileSync",
-        async_alt: "fs/promises.readFile",
-    },
-    BlockingSpec {
-        fn_name: "writeFileSync",
-        module: "fs",
-        call_name: "fs.writeFileSync",
-        async_alt: "fs/promises.writeFile",
-    },
-    BlockingSpec {
-        fn_name: "appendFileSync",
-        module: "fs",
-        call_name: "fs.appendFileSync",
-        async_alt: "fs/promises.appendFile",
-    },
-    BlockingSpec {
-        fn_name: "copyFileSync",
-        module: "fs",
-        call_name: "fs.copyFileSync",
-        async_alt: "fs/promises.copyFile",
-    },
-    BlockingSpec {
-        fn_name: "readdirSync",
-        module: "fs",
-        call_name: "fs.readdirSync",
-        async_alt: "fs/promises.readdir",
-    },
-    BlockingSpec { fn_name: "rmSync", module: "fs", call_name: "fs.rmSync", async_alt: "fs/promises.rm" },
-    BlockingSpec { fn_name: "rmdirSync", module: "fs", call_name: "fs.rmdirSync", async_alt: "fs/promises.rmdir" },
-    BlockingSpec { fn_name: "renameSync", module: "fs", call_name: "fs.renameSync", async_alt: "fs/promises.rename" },
-    BlockingSpec { fn_name: "unlinkSync", module: "fs", call_name: "fs.unlinkSync", async_alt: "fs/promises.unlink" },
+    blocking!("fs", "readFileSync", "fs/promises.readFile"),
+    blocking!("fs", "writeFileSync", "fs/promises.writeFile"),
+    blocking!("fs", "appendFileSync", "fs/promises.appendFile"),
+    blocking!("fs", "copyFileSync", "fs/promises.copyFile"),
+    blocking!("fs", "readdirSync", "fs/promises.readdir"),
+    blocking!("fs", "rmSync", "fs/promises.rm"),
+    blocking!("fs", "rmdirSync", "fs/promises.rmdir"),
+    blocking!("fs", "renameSync", "fs/promises.rename"),
+    blocking!("fs", "unlinkSync", "fs/promises.unlink"),
     // node:child_process
-    BlockingSpec {
-        fn_name: "execSync",
-        module: "child_process",
-        call_name: "child_process.execSync",
-        async_alt: "promisify(exec)",
-    },
-    BlockingSpec {
-        fn_name: "execFileSync",
-        module: "child_process",
-        call_name: "child_process.execFileSync",
-        async_alt: "promisify(execFile)",
-    },
-    BlockingSpec {
-        fn_name: "spawnSync",
-        module: "child_process",
-        call_name: "child_process.spawnSync",
-        async_alt: "spawn",
-    },
+    blocking!("child_process", "execSync", "promisify(exec)"),
+    blocking!("child_process", "execFileSync", "promisify(execFile)"),
+    blocking!("child_process", "spawnSync", "spawn"),
     // node:crypto
-    BlockingSpec {
-        fn_name: "pbkdf2Sync",
-        module: "crypto",
-        call_name: "crypto.pbkdf2Sync",
-        async_alt: "promisify(crypto.pbkdf2)",
-    },
-    BlockingSpec {
-        fn_name: "scryptSync",
-        module: "crypto",
-        call_name: "crypto.scryptSync",
-        async_alt: "promisify(crypto.scrypt)",
-    },
-    BlockingSpec {
-        fn_name: "generateKeyPairSync",
-        module: "crypto",
-        call_name: "crypto.generateKeyPairSync",
-        async_alt: "promisify(crypto.generateKeyPair)",
-    },
-    BlockingSpec {
-        fn_name: "generateKeySync",
-        module: "crypto",
-        call_name: "crypto.generateKeySync",
-        async_alt: "promisify(crypto.generateKey)",
-    },
+    blocking!("crypto", "pbkdf2Sync", "promisify(crypto.pbkdf2)"),
+    blocking!("crypto", "scryptSync", "promisify(crypto.scrypt)"),
+    blocking!("crypto", "generateKeyPairSync", "promisify(crypto.generateKeyPair)"),
+    blocking!("crypto", "generateKeySync", "promisify(crypto.generateKey)"),
     // node:zlib
-    BlockingSpec { fn_name: "gzipSync", module: "zlib", call_name: "zlib.gzipSync", async_alt: "promisify(zlib.gzip)" },
-    BlockingSpec {
-        fn_name: "gunzipSync",
-        module: "zlib",
-        call_name: "zlib.gunzipSync",
-        async_alt: "promisify(zlib.gunzip)",
-    },
-    BlockingSpec {
-        fn_name: "deflateSync",
-        module: "zlib",
-        call_name: "zlib.deflateSync",
-        async_alt: "promisify(zlib.deflate)",
-    },
-    BlockingSpec {
-        fn_name: "inflateSync",
-        module: "zlib",
-        call_name: "zlib.inflateSync",
-        async_alt: "promisify(zlib.inflate)",
-    },
-    BlockingSpec {
-        fn_name: "brotliCompressSync",
-        module: "zlib",
-        call_name: "zlib.brotliCompressSync",
-        async_alt: "promisify(zlib.brotliCompress)",
-    },
-    BlockingSpec {
-        fn_name: "brotliDecompressSync",
-        module: "zlib",
-        call_name: "zlib.brotliDecompressSync",
-        async_alt: "promisify(zlib.brotliDecompress)",
-    },
+    blocking!("zlib", "gzipSync", "promisify(zlib.gzip)"),
+    blocking!("zlib", "gunzipSync", "promisify(zlib.gunzip)"),
+    blocking!("zlib", "deflateSync", "promisify(zlib.deflate)"),
+    blocking!("zlib", "inflateSync", "promisify(zlib.inflate)"),
+    blocking!("zlib", "brotliCompressSync", "promisify(zlib.brotliCompress)"),
+    blocking!("zlib", "brotliDecompressSync", "promisify(zlib.brotliDecompress)"),
 ];
 
 impl Extractor<'_> {

@@ -31,11 +31,8 @@ fn check(index: &Index<'_>) -> Vec<Finding> {
             }
             if let Some((writes, has_mapped)) = only_writes(index, &field.key) {
                 let name = format!("{}.{}", class.key.name, field.key.name);
-                let autofix = if field.pure_initializer && !has_mapped {
-                    pure_autofix(field.decl_extent.as_ref(), &writes)
-                } else {
-                    Vec::new()
-                };
+                let autofix =
+                    pure_autofix(field.decl_extent.as_ref().filter(|_| field.pure_initializer && !has_mapped), &writes);
                 findings.push(report(key(&field.key.file, &name), &name, &field.at, &writes, &class.key.name, autofix));
             }
         }
@@ -46,11 +43,10 @@ fn check(index: &Index<'_>) -> Vec<Finding> {
                 && let Some((writes, has_mapped)) = only_writes(index, &variable.key)
             {
                 let name = &variable.key.name;
-                let autofix = if variable.pure_initializer && !has_mapped {
-                    pure_autofix(variable.decl_extent.as_ref(), &writes)
-                } else {
-                    Vec::new()
-                };
+                let autofix = pure_autofix(
+                    variable.decl_extent.as_ref().filter(|_| variable.pure_initializer && !has_mapped),
+                    &writes,
+                );
                 findings.push(report(key(&variable.key.file, name), name, &variable.at, &writes, name, autofix));
             }
         }
