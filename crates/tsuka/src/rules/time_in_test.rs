@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use tsuka_semantic::facts::FileKind;
 
-use super::{Check, list_locations, list_names};
+use super::{Check, list, list_names};
 use crate::index::Index;
 use crate::{Finding, Profile, Rule};
 
@@ -35,7 +35,7 @@ fn check(index: &Index<'_>) -> Vec<Finding> {
                 at: first.at.clone(),
                 message: format!("{} uses the real clock: {}", file.path, list_names(calls)),
                 evidence: vec![
-                    format!("calls at {}", list_locations(reads.iter().map(|read| &read.at))),
+                    format!("calls at {}", list(reads.iter().map(|read| &read.at))),
                     "neither this file, a setup file nor the test runner configuration turns on fake timers".to_owned(),
                 ],
                 fix: "turn on fake timers (`vi.useFakeTimers()`, `jest.useFakeTimers()`) and set the time the test \

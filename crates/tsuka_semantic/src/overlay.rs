@@ -134,11 +134,9 @@ fn key_cow(path: &str, case_sensitive: bool) -> Cow<'_, str> {
 }
 
 fn merge_entries(target: &mut Vec<String>, added: &BTreeMap<String, String>, case_sensitive: bool) {
-    for (canon, name) in added {
-        if !target.iter().any(|existing| tspath::get_canonical_file_name(existing, case_sensitive) == *canon) {
-            target.push(name.clone());
-        }
-    }
+    let existing: BTreeSet<String> =
+        target.iter().map(|name| tspath::get_canonical_file_name(name, case_sensitive)).collect();
+    target.extend(added.iter().filter(|(canon, _)| !existing.contains(*canon)).map(|(_, name)| name.clone()));
 }
 
 impl FS for OverlayFs {

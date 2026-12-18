@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tsuka_semantic::facts::{ConfigField, ConfigType, Location, RefKind, SymbolKey};
 
-use super::{Check, STATE, key, list_locations};
+use super::{Check, STATE, key, list};
 use crate::index::Index;
 use crate::{Finding, Profile, Rule};
 
@@ -94,7 +94,7 @@ fn report(cfg: &ConfigType, field: &ConfigField, sites: Option<&[&Location]>, te
     let owner = &cfg.key.name;
     let name = &field.key.name;
     let loaded_line = match sites {
-        Some(sites) => format!("`{owner}` is loaded in production at {}", list_locations(sites.iter().copied())),
+        Some(sites) => format!("`{owner}` is loaded in production at {}", list(sites.iter().copied())),
         None => format!("`{owner}` is nested inside a loaded production configuration type"),
     };
     let read_line = if test_reads.is_empty() {
@@ -103,7 +103,7 @@ fn report(cfg: &ConfigType, field: &ConfigField, sites: Option<&[&Location]>, te
              entry point"
         )
     } else {
-        format!("only test code reads `{owner}.{name}`, at {}; no production code reads it", list_locations(test_reads))
+        format!("only test code reads `{owner}.{name}`, at {}; no production code reads it", list(test_reads))
     };
     Finding {
         rule: &RULE,

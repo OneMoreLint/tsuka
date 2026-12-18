@@ -26,8 +26,7 @@ pub fn pretty(root: &Path, outcome: &Outcome, color: bool) -> String {
             writeln!(out, "{paint}{}[{}]{reset}{bold}: {}{reset}", severity.name(), finding.rule.name, finding.message);
         let _ = writeln!(out, "{:gutter$}{bold_cyan}-->{reset} {at}", "");
 
-        let source =
-            sources.entry(&at.file).or_insert_with(|| std::fs::read_to_string(root.join(&at.file)).ok()).as_deref();
+        let source = sources.entry(&at.file).or_insert_with(|| read_source(&root.join(&at.file))).as_deref();
         if let Some(snippet) = source.and_then(|text| extract_snippet(text, at)) {
             let offset = snippet.offset;
             let width = snippet.width;
@@ -73,6 +72,14 @@ pub fn pretty(root: &Path, outcome: &Outcome, color: bool) -> String {
         let _ = writeln!(out, "{hint}");
     }
     out
+}
+
+/// Reads a source file the way tsrs does, so that lines and columns agree: without a UTF-8 byte order mark, and with
+/// invalid UTF-8 replaced.
+fn read_source(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    Some(String::from_utf8_lossy(text).into_owned())
 }
 
 /// How many findings and unused suppressions `tsuka fix` can take; `None` when none.
@@ -205,6 +212,35 @@ fn pascal_case(kebab: &str) -> String {
     out
 }
 
+/// Percent-encodes a `/`-separated path for a SARIF `uri`, which must be a valid URI reference: a space, `#`, `%` or
+/// `?` in a file name would otherwise break it, and a `:` in the first segment would read as a scheme.
+fn uri_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for &byte in path.as_bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~/!$&'()*+,;=@".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+/// A SARIF `artifactLocation`. Paths in the project resolve against `%SRCROOT%`; files outside it reach reports as
+/// absolute paths and become `file://` URIs.
+fn artifact_location(path: &str) -> serde_json::Value {
+    if let [letter, b':', b'/', ..] = path.as_bytes()
+        && letter.is_ascii_alphabetic()
+        && let Some(rest) = path.get(2..)
+    {
+        serde_json::json!({ "uri": format!("file:///{}:{}", char::from(*letter), uri_path(rest)) })
+    } else if path.starts_with('/') {
+        serde_json::json!({ "uri": format!("file://{}", uri_path(path)) })
+    } else {
+        serde_json::json!({ "uri": uri_path(path), "uriBaseId": "%SRCROOT%" })
+    }
+}
+
 /// SARIF 2.1.0, in the shape GitHub code scanning accepts.
 pub fn sarif(outcome: &Outcome) -> String {
     let rules: Vec<serde_json::Value> = RULES
@@ -241,7 +277,7 @@ pub fn sarif(outcome: &Outcome) -> String {
                 "message": { "text": text },
                 "locations": [{
                     "physicalLocation": {
-                        "artifactLocation": { "uri": at.file, "uriBaseId": "%SRCROOT%" },
+                        "artifactLocation": artifact_location(&at.file),
                         "region": {
                             "startLine": at.line,
                             "startColumn": at.column,
@@ -316,7 +352,7 @@ struct Snippet {
 
 fn extract_snippet(source: &str, at: &Location) -> Option<Snippet> {
     let line_idx = usize::try_from(at.line.checked_sub(1)?).ok()?;
-    let raw = source.lines().nth(line_idx)?;
+    let raw = ecma_line(source, line_idx)?;
     let start_col = usize::try_from(at.column.saturating_sub(1)).ok()?;
     let start_char = utf16_offset_to_char_index(raw, start_col);
     // A node that spans lines is underlined to the end of its first line.
@@ -339,8 +375,10 @@ fn extract_snippet(source: &str, at: &Location) -> Option<Snippet> {
         if ch == '\t' {
             expanded.extend(std::iter::repeat_n(' ', TAB_WIDTH));
             vis_len += TAB_WIDTH;
-        } else if ch != '\r' {
-            expanded.push(ch);
+        } else {
+            // Control and bidirectional override characters from the scanned code must not reach the terminal.
+            let unprintable = ch.is_control() || matches!(ch, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+            expanded.push(if unprintable { char::REPLACEMENT_CHARACTER } else { ch });
             vis_len += 1;
         }
         if idx + 1 == start_char + span_chars {
@@ -376,6 +414,22 @@ fn extract_snippet(source: &str, at: &Location) -> Option<Snippet> {
     let offset = (vis_start - win_start) + usize::from(has_left);
     let max_carets = (win_end.saturating_sub(vis_start)).max(1);
     Some(Snippet { line, offset, width: vis_width.min(max_carets) })
+}
+
+/// The 0-based line `index` of `source`, split at the ECMAScript line terminators tsrs counts lines by: LF, CR, CRLF,
+/// U+2028 and U+2029. `None` past the end, including the empty line after a final terminator.
+fn ecma_line(source: &str, index: usize) -> Option<&str> {
+    let is_terminator = |ch| matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}');
+    let mut rest = source;
+    for _ in 0..index {
+        let (line, after) = rest.split_once(is_terminator)?;
+        let after_cr = rest.as_bytes().get(line.len()) == Some(&b'\r');
+        rest = if after_cr { after.strip_prefix('\n').unwrap_or(after) } else { after };
+    }
+    if rest.is_empty() {
+        return None;
+    }
+    Some(rest.split_once(is_terminator).map_or(rest, |(line, _)| line))
 }
 
 fn utf16_offset_to_char_index(line: &str, utf16_col: usize) -> usize {
@@ -516,5 +570,49 @@ mod tests {
         assert!(windowed.line.chars().count() <= MAX_SNIPPET_WIDTH);
         let highlighted: String = windowed.line.chars().skip(windowed.offset).take(windowed.width).collect();
         assert_eq!(highlighted, "target");
+    }
+
+    #[test]
+    fn snippet_lines_follow_ecmascript_line_terminators() {
+        let source = "a\rb\r\nc\u{2028}d\u{2029}e\nf\n";
+        let lines: Vec<_> = (0..7).map(|index| ecma_line(source, index)).collect();
+        assert_eq!(lines, [Some("a"), Some("b"), Some("c"), Some("d"), Some("e"), Some("f"), None]);
+        assert_eq!(ecma_line("", 0), None);
+        assert_eq!(ecma_line("a\n\nb", 1), Some(""));
+    }
+
+    #[test]
+    fn snippet_hides_control_and_bidi_characters() {
+        let snippet = extract_snippet("x = '\x1b[2J\u{202E}';", &at(1, 1, 2)).unwrap();
+        assert_eq!(snippet.line, "x = '\u{FFFD}[2J\u{FFFD}';");
+    }
+
+    #[test]
+    fn pretty_skips_the_byte_order_mark() {
+        let dir = TempDir::new("bom");
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/api.ts"), "\u{FEFF}export const answer = 42;\n").unwrap();
+        let mut outcome = sample();
+        outcome.findings[0].at = at(1, 14, 20);
+        let plain = pretty(dir.path(), &outcome, false);
+        assert!(plain.contains(" 1 | export const answer = 42;\n   |              ^^^^^^\n"), "{plain}");
+    }
+
+    #[test]
+    fn sarif_uris_are_percent_encoded() {
+        assert_eq!(uri_path("src/api.ts"), "src/api.ts");
+        assert_eq!(uri_path("src/my file#1.ts"), "src/my%20file%231.ts");
+        assert_eq!(uri_path("a:b/100%.ts"), "a%3Ab/100%25.ts");
+        assert_eq!(uri_path("src/日.ts"), "src/%E6%97%A5.ts");
+    }
+
+    #[test]
+    fn sarif_locations_outside_the_project_are_file_uris() {
+        assert_eq!(
+            artifact_location("/home/me/shared/types.ts"),
+            serde_json::json!({ "uri": "file:///home/me/shared/types.ts" })
+        );
+        assert_eq!(artifact_location("C:/work/a b.ts"), serde_json::json!({ "uri": "file:///C:/work/a%20b.ts" }));
+        assert_eq!(artifact_location("src/a.ts"), serde_json::json!({ "uri": "src/a.ts", "uriBaseId": "%SRCROOT%" }));
     }
 }

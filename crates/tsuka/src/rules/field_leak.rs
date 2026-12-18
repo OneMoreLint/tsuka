@@ -1,6 +1,6 @@
 use tsuka_semantic::facts::{Class, Location, MemberKind, RefKind, SharedObject, SymbolKey};
 
-use super::{Check, STATE, key, list_locations, list_names};
+use super::{Check, STATE, key, list, list_names};
 use crate::index::Index;
 use crate::{Finding, Profile, Rule};
 
@@ -57,7 +57,7 @@ fn shared_object_leak(index: &Index<'_>, shared: &SharedObject) -> Option<Findin
         at: shared.at.clone(),
         message: format!("`{name}` is changed from other modules"),
         evidence: vec![
-            format!("changed at {}", list_locations(changes)),
+            format!("changed at {}", list(changes)),
             format!("`{name}` is not reachable from an entry point"),
         ],
         fix: format!(
@@ -127,7 +127,7 @@ fn class_leaks(index: &Index<'_>, class: &Class) -> Vec<Finding> {
         let mut fixes = Vec::new();
         let direct = changes_outside(&field.key, &[RefKind::Write, RefKind::Mutate], friends);
         if !direct.is_empty() {
-            evidence.push(format!("changed at {}", list_locations(direct)));
+            evidence.push(format!("changed at {}", list(direct)));
             fixes.push(format!("move the changes into methods of `{owner}` and make `{name}` private"));
         }
         for getter in &class.members {
@@ -137,10 +137,7 @@ fn class_leaks(index: &Index<'_>, class: &Class) -> Vec<Finding> {
             let through = changes_outside(&getter.key, &[RefKind::Mutate], friends);
             if !through.is_empty() {
                 let getter_name = &getter.key.name;
-                evidence.push(format!(
-                    "`{getter_name}` hands it out, and callers change it at {}",
-                    list_locations(through)
-                ));
+                evidence.push(format!("`{getter_name}` hands it out, and callers change it at {}", list(through)));
                 fixes.push(format!("return a copy from `{getter_name}` and add a method to `{owner}` for the change"));
             }
         }

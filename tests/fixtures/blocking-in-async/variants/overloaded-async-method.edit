@@ -1,0 +1,19 @@
+An async method with overload signatures is async: a call to it does not chain its sync callees to the caller.
+
+--- src/server.ts
+export async function handleRequest(id: string): Promise<string> {
+  return loadTemplate(id).trim();
+}
++++
+class Renderer {
+  render(id: string): Promise<string>;
+  render(id: number): Promise<string>;
+  async render(id: string | number): Promise<string> {
+    execSync("true");
+    return loadTemplate(String(id));
+  }
+}
+
+export async function handleRequest(id: string): Promise<string> {
+  return new Renderer().render(id);
+}

@@ -41,7 +41,8 @@ pub(crate) fn write(path: &Path, findings: &[Finding]) -> Result<(), String> {
     entries.dedup();
     let text =
         serde_json::to_string_pretty(&File { version: VERSION, findings: entries }).expect("baselines serialize");
-    std::fs::write(path, text + "\n").map_err(|error| format!("cannot write {}: {error}", path.display()))
+    tsuka::fix::write_atomically(path, (text + "\n").as_bytes())
+        .map_err(|error| format!("cannot write {}: {error}", path.display()))
 }
 
 pub(crate) fn read(path: &Path) -> Result<BTreeSet<String>, String> {

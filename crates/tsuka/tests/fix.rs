@@ -39,6 +39,19 @@ fn allow_dirty() -> FixOptions {
     FixOptions { dry_run: false, allow_dirty: true, baselined: BTreeSet::new() }
 }
 
+fn git(dir: &Path, args: &[&str]) {
+    let status = Command::new("git")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .args(["-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"])
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?} failed");
+}
+
 #[test]
 fn overwide_contract_fixes_params_returns_cleanups_and_preserves_crlf() {
     let dir = scratch("overwide-contract");
@@ -74,14 +87,24 @@ fn overwide_contract_fixes_params_returns_cleanups_and_preserves_crlf() {
                 "src/crlf.ts",
                 "export function badge(name: string | null): string {\r\n  return name ?? \"anon\";\r\n}\r\n",
             ),
+            // U+2028 ends a line for TypeScript, so the finding below it sits on line 3.
+            (
+                "src/separator.ts",
+                "export const separator = \"\u{2028}\";\n\
+                 export function label(name: string | null): string {\n\
+                 \x20 return name ?? \"anon\";\n\
+                 }\n",
+            ),
             (
                 "src/main.ts",
                 "import { greet, requireUser, shout, type User } from \"./users.js\";\n\
                  import { badge } from \"./crlf.js\";\n\
+                 import { label } from \"./separator.js\";\n\
                  \n\
                  const ada: User = { id: \"1\", name: \"Ada\" };\n\
                  const bob: User = { id: \"2\", name: \"Bob\" };\n\
-                 console.log(greet(ada, \"!\"), greet(bob, \"?\"), requireUser(\"1\"), shout(\"a\"), shout(\"b\"), badge(\"a\"), badge(\"b\"));\n",
+                 console.log(greet(ada, \"!\"), greet(bob, \"?\"), requireUser(\"1\"), shout(\"a\"), shout(\"b\"), badge(\"a\"), badge(\"b\"));\n\
+                 console.log(label(\"a\"), label(\"b\"));\n",
             ),
         ],
     );
@@ -90,7 +113,7 @@ fn overwide_contract_fixes_params_returns_cleanups_and_preserves_crlf() {
     assert!(fixed.broken.is_empty(), "broken: {:?}", fixed.broken);
     assert!(fixed.unmatched.is_empty(), "unmatched: {:?}", fixed.unmatched);
     assert!(fixed.left.findings.is_empty(), "left: {:?}", fixed.left.findings);
-    assert_eq!(fixed.applied.len(), 5);
+    assert_eq!(fixed.applied.len(), 6);
 
     let users = fs::read_to_string(dir.join("src/users.ts")).unwrap();
     assert!(users.contains("export function requireUser(id: string): User {"));
@@ -102,6 +125,9 @@ fn overwide_contract_fixes_params_returns_cleanups_and_preserves_crlf() {
 
     let crlf = fs::read_to_string(dir.join("src/crlf.ts")).unwrap();
     assert_eq!(crlf, "export function badge(name: string): string {\r\n  return name;\r\n}\r\n");
+
+    let separator = fs::read_to_string(dir.join("src/separator.ts")).unwrap();
+    assert!(separator.contains("export function label(name: string): string {\n  return name;\n}"), "{separator}");
 }
 
 #[test]
@@ -327,6 +353,10 @@ fn invariant_argument_removes_only_typed_overridden_defaults() {
     let api = fs::read_to_string(dir.join("src/api.ts")).unwrap();
     assert!(api.contains("export function format(value: number, unit: string): string {"));
     assert!(api.contains("export function untyped(value: number, unit = \"ms\"): string {"));
+
+    let again = fix(&dir, &options, &allow_dirty()).unwrap();
+    assert!(again.applied.is_empty() && again.broken.is_empty() && again.unmatched.is_empty());
+    assert_eq!(fs::read_to_string(dir.join("src/api.ts")).unwrap(), api);
 }
 
 #[test]
@@ -467,30 +497,9 @@ fn cli_supports_dry_run_git_clean_check_baseline_and_check_hints() {
     let _ = fs::remove_file(&baseline);
 
     // Initialize a git repo: dirty tree fails without `--allow-dirty`, clean tree succeeds.
-    let git = |args: &[&str]| {
-        Command::new("git")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .arg("-C")
-            .arg(&dir)
-            .args(args)
-            .status()
-            .unwrap()
-            .success()
-    };
-    assert!(git(&["init", "-q"]));
-    assert!(git(&["add", "."]));
-    assert!(git(&[
-        "-c",
-        "user.name=test",
-        "-c",
-        "user.email=test@example.com",
-        "-c",
-        "commit.gpgsign=false",
-        "commit",
-        "-qm",
-        "init",
-    ]));
+    git(&dir, &["init", "-q"]);
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "init"]);
 
     // An untracked subdirectory inside a git repo must also be refused without `--allow-dirty`.
     let untracked_sub = dir.join("untracked-pkg");
@@ -557,4 +566,102 @@ fn preserves_clean_fixes_alongside_preexisting_ts_error_and_rejects_ts1016() {
     let api = fs::read_to_string(dir.join("src/api.ts")).unwrap();
     assert!(api.contains("export function greet(name: string): string {"));
     assert!(api.contains("export function format(prefix?: string, suffix?: string): string {"));
+}
+
+#[test]
+fn refuses_to_edit_files_git_does_not_track() {
+    let dir = scratch("untracked-file");
+    write_files(
+        &dir,
+        &[
+            ("tsconfig.json", TSCONFIG),
+            ("src/main.ts", "import { badge } from \"./new.js\";\nconsole.log(badge(\"a\"), badge(\"b\"));\n"),
+        ],
+    );
+    git(&dir, &["init", "-q"]);
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "init"]);
+    let source = "export function badge(name: string | null): string {\n  return name ?? \"anon\";\n}\n";
+    write_files(&dir, &[("src/new.ts", source)]);
+
+    let clean = FixOptions { dry_run: false, allow_dirty: false, baselined: BTreeSet::new() };
+    let refused = fix(&dir, &Options::default(), &clean).unwrap_err().to_string();
+    assert!(refused.contains("git does not track") && refused.contains("src/new.ts"), "{refused}");
+    assert_eq!(fs::read_to_string(dir.join("src/new.ts")).unwrap(), source);
+
+    git(&dir, &["add", "src/new.ts"]);
+    git(&dir, &["commit", "-qm", "add"]);
+    let fixed = fix(&dir, &Options::default(), &clean).unwrap();
+    assert_eq!(fixed.applied.len(), 1);
+    assert!(fs::read_to_string(dir.join("src/new.ts")).unwrap().contains("badge(name: string): string"));
+}
+
+#[test]
+fn keeps_each_line_ending_and_skips_unedited_non_utf8_files() {
+    let dir = scratch("line-endings-and-encodings");
+    write_files(
+        &dir,
+        &[
+            ("tsconfig.json", TSCONFIG),
+            (
+                "src/mixed.ts",
+                "export function badge(name: string | null): string {\r\n  return name ?? \"anon\";\n}\r\n// tail\n",
+            ),
+            ("src/old_mac.ts", "export function tag(name: string | null): string {\r  return name ?? \"x\";\r}\r"),
+            (
+                "src/main.ts",
+                "import { badge } from \"./mixed.js\";\n\
+                 import { tag } from \"./old_mac.js\";\n\
+                 console.log(badge(\"a\"), badge(\"b\"), tag(\"a\"), tag(\"b\"));\n",
+            ),
+        ],
+    );
+    // A Latin-1 `é` next to a type error: no fix edits this file, so it need not be UTF-8.
+    fs::write(dir.join("src/latin1.ts"), b"export const bad: number = \"caf\xe9\";\n").unwrap();
+
+    let options = Options { rules: BTreeSet::from(["overwide-contract"]), ..Options::default() };
+    let fixed = fix(&dir, &options, &allow_dirty()).unwrap();
+    assert!(fixed.broken.is_empty(), "broken: {:?}", fixed.broken);
+    assert_eq!(fixed.applied.len(), 2);
+
+    let mixed = fs::read_to_string(dir.join("src/mixed.ts")).unwrap();
+    assert_eq!(mixed, "export function badge(name: string): string {\r\n  return name;\n}\r\n// tail\n");
+    let old_mac = fs::read_to_string(dir.join("src/old_mac.ts")).unwrap();
+    assert_eq!(old_mac, "export function tag(name: string): string {\r  return name;\r}\r");
+}
+
+#[cfg(unix)]
+#[test]
+fn write_atomically_keeps_symlinks_and_permissions_and_cleans_up_on_failure() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use tsuka::fix::write_atomically;
+
+    let dir = scratch("write-atomically");
+    let real = dir.join("src/real.ts");
+    fs::write(&real, "old").unwrap();
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o640)).unwrap();
+    symlink("src/real.ts", dir.join("link.ts")).unwrap();
+
+    write_atomically(&dir.join("link.ts"), b"new").unwrap();
+    assert!(fs::symlink_metadata(dir.join("link.ts")).unwrap().file_type().is_symlink());
+    assert_eq!(fs::read_to_string(&real).unwrap(), "new");
+    assert_eq!(fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o640);
+
+    // A dangling symlink gets its target created, as `fs::write` would.
+    symlink("src/missing.ts", dir.join("dangling.ts")).unwrap();
+    write_atomically(&dir.join("dangling.ts"), b"made").unwrap();
+    assert_eq!(fs::read_to_string(dir.join("src/missing.ts")).unwrap(), "made");
+
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o444)).unwrap();
+    assert!(write_atomically(&real, b"refused").is_err());
+    assert_eq!(fs::read_to_string(&real).unwrap(), "new");
+
+    // Renaming a file over a directory fails; the temporary file must not stay behind.
+    fs::create_dir(dir.join("src/folder.ts")).unwrap();
+    assert!(write_atomically(&dir.join("src/folder.ts"), b"x").is_err());
+    let mut names: Vec<String> =
+        fs::read_dir(dir.join("src")).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+    names.sort();
+    assert_eq!(names, ["folder.ts", "missing.ts", "real.ts"]);
 }

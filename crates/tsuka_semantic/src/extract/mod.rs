@@ -44,6 +44,8 @@ pub(crate) fn file_facts(
     } else {
         directives::directives(&path, file)
     };
+    // Only the blocking-call and clock checks of production and test files use it.
+    let has_aliased_import = matches!(kind, FileKind::Production | FileKind::Test) && has_aliased_import(checker, file);
     let mut extractor = Extractor {
         root,
         file,
@@ -53,7 +55,7 @@ pub(crate) fn file_facts(
         facts: FileFacts { kind, directives, path, ..FileFacts::default() },
         enclosing: None,
         in_async: false,
-        has_aliased_import: has_aliased_import(file),
+        has_aliased_import,
     };
     file.as_node().for_each_child(&mut |child| {
         extractor.visit(child);
@@ -62,23 +64,49 @@ pub(crate) fn file_facts(
     extractor.facts
 }
 
-fn has_aliased_import(file: P<SourceFile>) -> bool {
+/// Whether a call in `file` may name a lib function by another name: through `import { x as y }`, or through an
+/// import of what a module re-exports under another name (`export { readFileSync as read }`).
+fn has_aliased_import(checker: &mut Checker, file: P<SourceFile>) -> bool {
     file.statements().nodes().iter().any(|&stmt| {
-        stmt.kind() == Kind::ImportDeclaration
-            && stmt
-                .as_import_declaration()
-                .import_clause
-                .and_then(|clause| clause.as_import_clause().named_bindings)
-                .filter(|bindings| bindings.kind() == Kind::NamedImports)
-                .is_some_and(|named| {
-                    named
-                        .as_named_imports()
-                        .elements()
-                        .nodes()
-                        .iter()
-                        .any(|&spec| spec.as_import_specifier().property_name().is_some())
+        if stmt.kind() != Kind::ImportDeclaration {
+            return false;
+        }
+        let Some(clause) = stmt.as_import_declaration().import_clause.map(|clause| clause.as_import_clause()) else {
+            return false;
+        };
+        if clause.name.is_some_and(|name| imports_renamed(checker, name)) {
+            return true;
+        }
+        match clause.named_bindings {
+            Some(named) if named.kind() == Kind::NamedImports => {
+                named.as_named_imports().elements().nodes().iter().any(|&spec| {
+                    spec.as_import_specifier().property_name().is_some()
+                        || spec.name().is_some_and(|name| imports_renamed(checker, name))
                 })
+            }
+            // `import * as io`: `io.read()` calls a renamed lib function when the module re-exports one.
+            Some(namespace) => {
+                let Some(module) = namespace.name().and_then(|name| checker.get_symbol_at_location_exported(name))
+                else {
+                    return false;
+                };
+                let module = resolve_alias(checker, module);
+                let exports = checker.get_exports_of_module_exported(module);
+                exports.into_iter().any(|export| renamed_lib_symbol(checker, export, export.name()))
+            }
+            None => false,
+        }
     })
+}
+
+fn imports_renamed(checker: &mut Checker, name: P<Node>) -> bool {
+    checker.get_symbol_at_location_exported(name).is_some_and(|symbol| renamed_lib_symbol(checker, symbol, name.text()))
+}
+
+/// Whether `symbol` resolves to a lib symbol declared under a name other than `name`.
+fn renamed_lib_symbol(checker: &mut Checker, symbol: P<Symbol>, name: &str) -> bool {
+    let target = resolve_alias(checker, symbol);
+    target.name() != name && declared_in_libs(target)
 }
 
 fn classify_path(path: &str, generated_header: bool) -> FileKind {
@@ -158,7 +186,7 @@ impl Extractor<'_> {
         self.loc(decl.name().unwrap_or(decl))
     }
 
-    pub(super) fn span_loc(&self, start: u32, end: u32) -> Location {
+    fn span_loc(&self, start: u32, end: u32) -> Location {
         let (line, column) = line_and_column(self.file, start);
         let (end_line, end_column) = line_and_column(self.file, end);
         Location { file: self.facts.path.clone(), line, column, end_line, end_column }
@@ -216,6 +244,10 @@ impl Extractor<'_> {
             Kind::Constructor | Kind::GetAccessor | Kind::SetAccessor if prod => {
                 entered_async = Some(false);
             }
+            // Instance initializers run as part of the constructor; static ones run where the class is evaluated.
+            Kind::PropertyDeclaration if prod && !ast::is_static(node) => {
+                entered_async = Some(false);
+            }
             Kind::CallExpression => {
                 self.call(node);
                 if prod {
@@ -232,16 +264,16 @@ impl Extractor<'_> {
             Kind::NewExpression => self.new_expression(node),
             Kind::MethodDeclaration if prod => {
                 self.body_shape(node, node);
-                if node.body().is_some()
-                    && let Some(key) = self.decl_key(node)
-                {
-                    let at = self.name_loc(node);
+                if node.body().is_some() {
                     let is_async = is_async_fn(node);
-                    if is_async {
-                        self.record_async_callable(&key, &at);
-                    }
-                    entered = Some((key, at));
                     entered_async = Some(is_async);
+                    if let Some(key) = self.decl_key(node) {
+                        let at = self.name_loc(node);
+                        if is_async {
+                            self.record_async_callable(&key, &at);
+                        }
+                        entered = Some((key, at));
+                    }
                 }
             }
             Kind::PropertyAccessExpression if prod => self.null_check(node),
@@ -452,7 +484,10 @@ pub(super) fn implementation(symbol: P<Symbol>) -> Option<P<Node>> {
     declarations
         .iter()
         .copied()
-        .find(|declaration| declaration.kind() != Kind::FunctionDeclaration || declaration.body().is_some())
+        .find(|declaration| {
+            !matches!(declaration.kind(), Kind::FunctionDeclaration | Kind::MethodDeclaration)
+                || declaration.body().is_some()
+        })
         .or_else(|| declarations.first().copied())
 }
 
@@ -543,8 +578,17 @@ pub(crate) fn key_of_declaration(root: &str, declaration: P<Node>) -> Option<Sym
     Some(SymbolKey {
         file: relative(root, file.file_name()),
         pos: token_pos_in(file, name.unwrap_or(declaration)),
-        name: name.map_or("default", source_text).to_string(),
+        name: name.map_or("default", key_name).to_string(),
     })
+}
+
+/// The property name a literal name declares, without quotes (`'foo': string` declares `foo`), so that it matches
+/// reads of the property. Other names, such as binding patterns and computed names, keep their source text.
+fn key_name(name: P<Node>) -> &'static str {
+    match name.kind() {
+        Kind::StringLiteral | Kind::NoSubstitutionTemplateLiteral | Kind::NumericLiteral => name.text(),
+        _ => source_text(name),
+    }
 }
 
 pub(super) fn node_pos(node: P<Node>) -> u32 {
@@ -628,7 +672,7 @@ mod tests {
     }
 
     #[test]
-    fn constructor_and_accessors_inside_async_fn_are_not_async() {
+    fn instance_members_inside_async_fn_are_not_async() {
         let facts = analyze_files(
             "async-ctor",
             &[
@@ -639,6 +683,8 @@ mod tests {
                     import { readFileSync } from "node:fs";
                     export async function make() {
                         class Local {
+                            field = readFileSync("d");
+                            static shared = readFileSync("e");
                             constructor() { readFileSync("a"); }
                             get data() { return readFileSync("b"); }
                             set data(_v: string) { readFileSync("c"); }
@@ -650,8 +696,10 @@ mod tests {
             ],
         );
         let file = facts.files.iter().find(|f| f.path == "src/a.ts").unwrap();
-        assert_eq!(file.blocking_calls.len(), 3);
-        assert!(file.blocking_calls.iter().all(|c| !c.in_async));
+        assert_eq!(file.blocking_calls.len(), 5);
+        let in_async: Vec<_> = file.blocking_calls.iter().filter(|c| c.in_async).collect();
+        assert_eq!(in_async.len(), 1);
+        assert_eq!(in_async[0].at.line, 6);
     }
 
     #[test]

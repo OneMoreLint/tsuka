@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use tsuka_semantic::facts::{Instantiation, Location, SymbolKey};
 
-use super::{Check, OVERWIDE, key, list_locations, snippet};
+use super::{Check, OVERWIDE, key, list, snippet};
 use crate::index::Index;
 use crate::{Finding, Profile, Rule};
 
@@ -74,7 +74,7 @@ fn report(symbol: &SymbolKey, at: &Location, param: &str, argument: &str, uses: 
             format!(
                 "{} uses, tests included, give `{param}` the type `{shown}`: {}",
                 uses.len(),
-                list_locations(uses.iter().map(|used| &used.at))
+                list(uses.iter().map(|used| &used.at))
             ),
             format!("`{name}` is not passed around as a value and is not reachable from an entry point"),
         ],

@@ -12,6 +12,8 @@ pub(crate) struct Index<'a> {
     pub(crate) interfaces: BTreeMap<&'a SymbolKey, &'a Interface>,
     pub(crate) implementers: BTreeMap<&'a SymbolKey, Vec<&'a Class>>,
     pub(crate) extended_interfaces: BTreeSet<&'a SymbolKey>,
+    /// The class that declares each member.
+    owners: BTreeMap<&'a SymbolKey, &'a Class>,
     tests: BTreeSet<&'a str>,
     calls: BTreeMap<&'a SymbolKey, Vec<&'a Call>>,
     refs: BTreeMap<&'a SymbolKey, Vec<&'a Ref>>,
@@ -31,6 +33,7 @@ impl<'a> Index<'a> {
             interfaces: BTreeMap::new(),
             implementers: BTreeMap::new(),
             extended_interfaces: BTreeSet::new(),
+            owners: BTreeMap::new(),
             tests: BTreeSet::new(),
             calls: BTreeMap::new(),
             refs: BTreeMap::new(),
@@ -64,6 +67,7 @@ impl<'a> Index<'a> {
             index.name_compares.extend(file.name_compares.iter().map(String::as_str));
         }
         for &class in index.classes.values() {
+            index.owners.extend(class.members.iter().map(|member| (&member.key, class)));
             if let Some(base) = &class.extends {
                 index.implementers.entry(base).or_default().push(class);
             }
@@ -96,6 +100,10 @@ impl<'a> Index<'a> {
 
     pub(crate) fn import_bindings_of(&self, key: &SymbolKey) -> &[&'a ImportBinding] {
         self.import_bindings.get(key).map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn owner_of(&self, member: &SymbolKey) -> Option<&'a Class> {
+        self.owners.get(member).copied()
     }
 
     pub(crate) fn in_test(&self, at: &Location) -> bool {

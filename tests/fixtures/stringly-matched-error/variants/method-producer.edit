@@ -1,0 +1,22 @@
+A message thrown by a class method names the method with its class.
+
+--- src/session.ts
+export function openSession(token: string): string {
+  if (token === "busy") {
+    throw new Error(`session rate limited for ${token}`);
+  }
+  return `ok:${token}`;
+}
++++
+export class Sessions {
+  open(token: string): string {
+    if (token === "busy") {
+      throw new Error(`session rate limited for ${token}`);
+    }
+    return `ok:${token}`;
+  }
+}
+
+export function openSession(token: string): string {
+  return new Sessions().open(token);
+}

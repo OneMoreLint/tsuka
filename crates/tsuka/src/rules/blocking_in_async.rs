@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 
 use tsuka_semantic::facts::{AsyncCallable, BlockingCall, FileFacts, SymbolKey};
 
-use super::{Check, key, list_names};
+use super::{Check, callable_key, callable_name, list_names};
 use crate::index::Index;
 use crate::{Finding, Profile, Rule};
 
@@ -22,7 +22,7 @@ const MAX_CALL_DEPTH: usize = 4;
 // Group transitive blocking chains by the synchronous leaf function so one blocking helper reached from
 // ten async callers produces one actionable finding on that helper instead of ten duplicates.
 struct LeafGroup<'a> {
-    callers: BTreeSet<&'a str>,
+    callers: BTreeSet<String>,
     all_startup: bool,
     shortest_chain: Vec<&'a SymbolKey>,
     calls: &'a [&'a BlockingCall],
@@ -59,7 +59,7 @@ fn check(index: &Index<'_>) -> Vec<Finding> {
     for &file in &checked_files {
         for callable in &file.async_callables {
             if let Some(direct) = direct_by_fn.get(&callable.key) {
-                findings.push(report_direct(callable, direct));
+                findings.push(report_direct(index, callable, direct));
                 continue;
             }
             if let Some((chain, calls)) = find_transitive(&callable.key, &sync_edges, &sync_by_fn)
@@ -68,7 +68,7 @@ fn check(index: &Index<'_>) -> Vec<Finding> {
                 match transitive_by_leaf.entry(leaf) {
                     Entry::Vacant(slot) => {
                         slot.insert(LeafGroup {
-                            callers: BTreeSet::from([callable.key.name.as_str()]),
+                            callers: BTreeSet::from([callable_name(index, &callable.key)]),
                             all_startup: callable.is_startup_name,
                             shortest_chain: chain,
                             calls,
@@ -76,7 +76,7 @@ fn check(index: &Index<'_>) -> Vec<Finding> {
                     }
                     Entry::Occupied(mut slot) => {
                         let group = slot.get_mut();
-                        group.callers.insert(callable.key.name.as_str());
+                        group.callers.insert(callable_name(index, &callable.key));
                         group.all_startup &= callable.is_startup_name;
                         if chain.len() < group.shortest_chain.len() {
                             group.shortest_chain = chain;
@@ -88,7 +88,7 @@ fn check(index: &Index<'_>) -> Vec<Finding> {
     }
     for (leaf, group) in transitive_by_leaf {
         if let Some(&first) = group.calls.first() {
-            findings.push(report_transitive(leaf, first, &group));
+            findings.push(report_transitive(index, leaf, first, &group));
         }
     }
     findings
@@ -139,9 +139,6 @@ fn find_transitive<'a, 'b>(
             let mut cursor = current;
             while let Some(&prev) = parent.get(cursor) {
                 path.push(prev);
-                if prev == root {
-                    break;
-                }
                 cursor = prev;
             }
             path.reverse();
@@ -184,8 +181,9 @@ fn format_calls(calls: &[&BlockingCall]) -> (String, String) {
     (list_names(names), alts)
 }
 
-fn report_direct(callable: &AsyncCallable, calls: &[&BlockingCall]) -> Finding {
+fn report_direct(index: &Index<'_>, callable: &AsyncCallable, calls: &[&BlockingCall]) -> Finding {
     let (names, alts) = format_calls(calls);
+    let name = callable_name(index, &callable.key);
     let mut evidence: Vec<String> =
         calls.iter().take(3).map(|c| format!("{}: `{}` blocks the Node.js event loop", c.at, c.call)).collect();
     if callable.is_startup_name {
@@ -193,21 +191,22 @@ fn report_direct(callable: &AsyncCallable, calls: &[&BlockingCall]) -> Finding {
     }
     Finding {
         rule: &RULE,
-        key: key(&callable.key.file, &callable.key.name),
+        key: callable_key(index, &callable.key),
         at: callable.at.clone(),
-        message: format!("async `{}` calls blocking API directly: {names}", callable.key.name),
+        message: format!("async `{name}` calls blocking API directly: {names}"),
         evidence,
-        fix: format!("in `{}`, switch to the async equivalents ({alts})", callable.key.name),
+        fix: format!("in `{name}`, switch to the async equivalents ({alts})"),
         legit_if: LEGIT_IF.to_owned(),
         autofix: Vec::new(),
     }
 }
 
-fn report_transitive(leaf: &SymbolKey, first: &BlockingCall, group: &LeafGroup<'_>) -> Finding {
+fn report_transitive(index: &Index<'_>, leaf: &SymbolKey, first: &BlockingCall, group: &LeafGroup<'_>) -> Finding {
     let (names, alts) = format_calls(group.calls);
-    let chain_str = group.shortest_chain.iter().map(|k| k.name.as_str()).collect::<Vec<_>>().join(" → ");
+    let chain_str = group.shortest_chain.iter().map(|&k| callable_name(index, k)).collect::<Vec<_>>().join(" → ");
+    let name = callable_name(index, leaf);
     let mut evidence = vec![
-        format!("reached from async callers: {}", list_names(group.callers.iter().copied())),
+        format!("reached from async callers: {}", list_names(group.callers.iter().map(String::as_str))),
         format!("call chain: {chain_str}"),
         format!("{}: `{}`", first.at, first.call),
     ];
@@ -218,11 +217,11 @@ fn report_transitive(leaf: &SymbolKey, first: &BlockingCall, group: &LeafGroup<'
     }
     Finding {
         rule: &RULE,
-        key: key(&leaf.file, &leaf.name),
+        key: callable_key(index, leaf),
         at: first.from_at.clone(),
-        message: format!("sync `{}` blocks the event loop via {names} when called from async code", leaf.name),
+        message: format!("sync `{name}` blocks the event loop via {names} when called from async code"),
         evidence,
-        fix: format!("make `{}` async and use the async equivalents ({alts})", leaf.name),
+        fix: format!("make `{name}` async and use the async equivalents ({alts})"),
         legit_if: LEGIT_IF.to_owned(),
         autofix: Vec::new(),
     }

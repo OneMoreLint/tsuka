@@ -1,0 +1,54 @@
+Components that render the same markup with different text are not clones; with the same text they are.
+
+--- tsconfig.json
+"noEmit": true }
++++
+"noEmit": true, "jsx": "preserve" }
+--- src/jsx.d.ts
++++
+declare namespace JSX {
+  interface Element {}
+  interface IntrinsicElements {
+    [name: string]: unknown;
+  }
+}
+--- src/ui/banners.tsx
++++
+export function SavedBanner(props: { title: string; onClose: () => void }) {
+  return (
+    <section className="banner">
+      <h2>{props.title}</h2>
+      <p>Your changes were saved.</p>
+      <button type="button" onClick={props.onClose}>
+        Close
+      </button>
+    </section>
+  );
+}
+
+export function StoredBanner(props: { title: string; onClose: () => void }) {
+  return (
+    <section className="banner">
+      <h2>{props.title}</h2>
+      <p>
+        Your changes were
+        saved.
+      </p>
+      <button type="button" onClick={props.onClose}>
+        Close
+      </button>
+    </section>
+  );
+}
+
+export function DeletedBanner(props: { title: string; onClose: () => void }) {
+  return (
+    <section className="banner">
+      <h2>{props.title}</h2>
+      <p>The item was deleted.</p>
+      <button type="button" onClick={props.onClose}>
+        Close
+      </button>
+    </section>
+  );
+}

@@ -55,8 +55,8 @@ pub(crate) fn apply<'a>(
 
 /// Why a directive is ignored, or `None` when it is valid.
 fn problem(directive: &Directive) -> Option<String> {
-    let marker = if matches!(directive.scope, DirectiveScope::File) { "tsuka-ignore-file" } else { "tsuka-ignore" };
     if directive.rules.is_empty() {
+        let marker = marker(directive);
         return Some(format!("{marker} names no rule and is ignored; write `{marker}[<rule>]: <reason>`"));
     }
     let unknown: Vec<String> =
@@ -70,7 +70,10 @@ fn problem(directive: &Directive) -> Option<String> {
     }
 }
 
+fn marker(directive: &Directive) -> &'static str {
+    if matches!(directive.scope, DirectiveScope::File) { "tsuka-ignore-file" } else { "tsuka-ignore" }
+}
+
 fn label(directive: &Directive) -> String {
-    let marker = if matches!(directive.scope, DirectiveScope::File) { "tsuka-ignore-file" } else { "tsuka-ignore" };
-    format!("{marker}[{}]", directive.rules.join(","))
+    format!("{}[{}]", marker(directive), directive.rules.join(","))
 }

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use tsuka_semantic::facts::BodyShape;
 
-use super::{Check, key, list_locations};
+use super::{Check, callable_key, callable_name, list};
 use crate::index::Index;
 use crate::{Finding, Profile, Rule};
 
@@ -30,7 +30,7 @@ fn check(index: &Index<'_>) -> Vec<Finding> {
         let Some((&keeper, rest)) = copies.split_first() else {
             continue;
         };
-        let kept = &keeper.key.name;
+        let kept = callable_name(index, &keeper.key);
         let at = &keeper.at;
         for &copy in rest {
             let others: Vec<_> = rest.iter().filter(|other| other.key != copy.key).map(|other| &other.at).collect();
@@ -38,15 +38,16 @@ fn check(index: &Index<'_>) -> Vec<Finding> {
                 "with locals renamed, the parameters and body match `{kept}` at {at}; both use the same declarations"
             )];
             if !others.is_empty() {
-                evidence.push(format!("other copies: {}", list_locations(others)));
+                evidence.push(format!("other copies: {}", list(others)));
             }
+            let removed = callable_name(index, &copy.key);
             findings.push(Finding {
                 rule: &RULE,
-                key: key(&copy.key.file, &copy.key.name),
+                key: callable_key(index, &copy.key),
                 at: copy.at.clone(),
-                message: format!("`{}` repeats the logic of `{kept}` in {}", copy.key.name, at.file),
+                message: format!("`{removed}` repeats the logic of `{kept}` in {}", at.file),
                 evidence,
-                fix: fix(keeper, copy),
+                fix: fix(keeper, &kept, copy, &removed),
                 legit_if: "the copies are meant to change apart, for example in features owned by different teams"
                     .to_owned(),
                 autofix: Vec::new(),
@@ -56,9 +57,7 @@ fn check(index: &Index<'_>) -> Vec<Finding> {
     findings
 }
 
-fn fix(keeper: &BodyShape, copy: &BodyShape) -> String {
-    let kept = &keeper.key.name;
-    let removed = &copy.key.name;
+fn fix(keeper: &BodyShape, kept: &str, copy: &BodyShape, removed: &str) -> String {
     let file = &keeper.at.file;
     if copy.is_method || keeper.is_method {
         if removed == kept {

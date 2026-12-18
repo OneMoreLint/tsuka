@@ -1,0 +1,7 @@
+Collecting the other fields with an object rest element and serializing them counts as reading them.
+
+--- src/load.ts
+  return `${cfg.host}:${env.port}`;
++++
+  const { host, ...rest } = cfg;
+  return `${host}:${env.port}:${JSON.stringify(rest)}`;

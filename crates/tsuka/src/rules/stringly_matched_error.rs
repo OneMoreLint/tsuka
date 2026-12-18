@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use tsuka_semantic::facts::{ErrorMessage, ErrorTextCheck, SymbolKey, TextMatchMethod, ThrownError};
 
-use super::{Check, OVERWIDE, key, list_locations, snippet};
+use super::{Check, OVERWIDE, callable_key, callable_name, key, list, snippet};
 use crate::index::Index;
 use crate::{Finding, Profile, Rule, ends_with_ignore_ascii_case, starts_with_ignore_ascii_case};
 
@@ -45,7 +45,7 @@ fn check(index: &Index<'_>) -> Vec<Finding> {
             let Some(&first) = matched.first() else {
                 continue;
             };
-            findings.push(report(check, first, &matched));
+            findings.push(report(index, check, first, &matched));
         }
     }
     findings
@@ -127,13 +127,16 @@ fn matches_thrown(check: &ErrorTextCheck, thrown: &ThrownError) -> bool {
     }
 }
 
-fn report(check: &ErrorTextCheck, first: &ThrownError, matched: &[&ThrownError]) -> Finding {
-    let producer = first.from.as_ref().map_or(first.at.file.as_str(), |k| k.name.as_str());
+fn report(index: &Index<'_>, check: &ErrorTextCheck, first: &ThrownError, matched: &[&ThrownError]) -> Finding {
+    let producer = first.from.as_ref().map_or_else(|| first.at.file.clone(), |from| callable_name(index, from));
     let needle = snippet(&check.needle, 40);
+    // `catcher>thrower:needle`, where the catcher is the function the check is in, so that the same check in two
+    // functions of one file gets two keys.
+    let thrower = first.from.as_ref().map_or_else(|| first.at.file.clone(), |from| callable_key(index, from));
     let needle_lower = check.needle.to_ascii_lowercase();
-    let finding_key = match first.from.as_ref().or(check.holder.as_ref()) {
-        Some(owner) => key(&check.at.file, format_args!("{}#{}:{needle_lower}", owner.file, owner.name)),
-        None => key(&check.at.file, format_args!("{}:{needle_lower}", check.at.file)),
+    let finding_key = match &check.holder {
+        Some(site) => key(&check.at.file, format_args!("{}>{thrower}:{needle_lower}", callable_name(index, site))),
+        None => key(&check.at.file, format_args!("{thrower}:{needle_lower}")),
     };
     let fix = match first.error_class.as_ref() {
         Some(cls) => format!(
@@ -154,12 +157,64 @@ fn report(check: &ErrorTextCheck, first: &ThrownError, matched: &[&ThrownError])
             check.method.label()
         ),
         evidence: vec![
-            format!("matches thrown message at {}", list_locations(matched.iter().map(|thrown| &thrown.at))),
+            format!("matches thrown message at {}", list(matched.iter().map(|thrown| &thrown.at))),
             "error messages are prose for humans: rewording the message silently breaks this branch".to_owned(),
         ],
         fix,
         legit_if: "the error text originates outside this project and exposes no error class or code to match on"
             .to_owned(),
         autofix: Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn each_catching_function_gets_its_own_key_and_methods_are_qualified() {
+        let session = r#"export class Sessions {
+  open(token: string): string {
+    if (token === "busy") {
+      throw new Error(`session rate limited for ${token}`);
+    }
+    return token;
+  }
+}
+"#;
+        let handler = r#"import { Sessions } from "./session.js";
+
+function attempt(token: string): string {
+  try {
+    return new Sessions().open(token);
+  } catch (err) {
+    if (err instanceof Error && err.message.includes("rate limited")) {
+      return "retry";
+    }
+    throw err;
+  }
+}
+
+export function retry(token: string): string {
+  try {
+    return new Sessions().open(token);
+  } catch (err) {
+    if (err instanceof Error && err.message.includes("rate limited")) {
+      return attempt(token);
+    }
+    throw err;
+  }
+}
+"#;
+        let sources = [("session.ts", session), ("handler.ts", handler)];
+        let keys: Vec<String> = super::super::tests::keys("stringly-keys", &[super::RULE.name], &sources)
+            .into_iter()
+            .map(|(_, key)| key)
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "src/handler.ts#attempt>src/session.ts#Sessions.open:rate limited",
+                "src/handler.ts#retry>src/session.ts#Sessions.open:rate limited",
+            ]
+        );
     }
 }

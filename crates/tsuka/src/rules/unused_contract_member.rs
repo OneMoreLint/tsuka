@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use tsuka_semantic::facts::{Class, ImplementsEntry, Interface, Location, Member, RefKind, SymbolKey};
 
 use super::single_impl_abstraction::{self, Modules};
-use super::{Check, OVERWIDE, key, list_locations, list_names};
+use super::{Check, OVERWIDE, key, list, list_names};
 use crate::fix::FixOp;
 use crate::index::Index;
 use crate::{Finding, Profile, Rule};
@@ -120,7 +120,7 @@ fn unused_member(index: &Index<'_>, interface: &Interface, member: &Member, clas
         )
     } else {
         (
-            format!("code uses `{name}` on the classes directly, at {}", list_locations(direct)),
+            format!("code uses `{name}` on the classes directly, at {}", list(direct)),
             format!("remove `{name}` from `{contract}`; the classes keep it"),
         )
     };

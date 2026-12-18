@@ -20,7 +20,7 @@ mod write_only_state;
 
 use std::fmt::{self, Write as _};
 
-use tsuka_semantic::facts::Location;
+use tsuka_semantic::facts::SymbolKey;
 
 use crate::index::Index;
 use crate::{Finding, Rule};
@@ -68,6 +68,19 @@ fn key(file: &str, name: impl fmt::Display) -> String {
     format!("{file}#{name}")
 }
 
+/// How findings name a function or method: a class method is `Class.method`, so methods of the same name in two
+/// classes of one file are told apart.
+fn callable_name(index: &Index<'_>, callable: &SymbolKey) -> String {
+    match index.owner_of(callable) {
+        Some(class) => format!("{}.{}", class.key.name, callable.name),
+        None => callable.name.clone(),
+    }
+}
+
+fn callable_key(index: &Index<'_>, callable: &SymbolKey) -> String {
+    key(&callable.file, callable_name(index, callable))
+}
+
 /// Source text on one line, cut to `max_len` characters so it fits in a message.
 fn snippet(text: &str, max_len: usize) -> String {
     let mut line = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -79,8 +92,9 @@ fn snippet(text: &str, max_len: usize) -> String {
 }
 
 /// Up to three items and how many more there are.
-fn list<T: fmt::Display>(items: impl ExactSizeIterator<Item = T>) -> String {
+fn list<T: fmt::Display>(items: impl IntoIterator<Item = T, IntoIter: ExactSizeIterator>) -> String {
     const SHOWN: usize = 3;
+    let items = items.into_iter();
     let total = items.len();
     let mut text = String::new();
     for (index, item) in items.take(SHOWN).enumerate() {
@@ -93,10 +107,6 @@ fn list<T: fmt::Display>(items: impl ExactSizeIterator<Item = T>) -> String {
         let _ = write!(text, ", … (+{})", total - SHOWN);
     }
     text
-}
-
-fn list_locations<'a>(locations: impl IntoIterator<Item = &'a Location, IntoIter: ExactSizeIterator>) -> String {
-    list(locations.into_iter())
 }
 
 fn list_names<'a>(names: impl IntoIterator<Item = &'a str, IntoIter: ExactSizeIterator>) -> String {
@@ -121,5 +131,57 @@ mod tests {
         for rule in RULES {
             assert!(docs.join(format!("{}.md", rule.name)).is_file(), "docs/rules/{}.md is missing", rule.name);
         }
+    }
+
+    /// The `(rule, key)` of every finding `rules` report on a project of `sources` under `src/`.
+    pub(super) fn keys(project: &str, rules: &[&'static str], sources: &[(&str, &str)]) -> Vec<(&'static str, String)> {
+        let root = std::env::temp_dir().join(format!("tsuka-{project}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("tsconfig.json"), r#"{ "compilerOptions": { "strict": true }, "include": ["src"] }"#)
+            .unwrap();
+        for (path, source) in sources {
+            std::fs::write(root.join("src").join(path), source).unwrap();
+        }
+        let options = crate::Options { rules: rules.iter().copied().collect(), ..crate::Options::default() };
+        let outcome = crate::check(&root, &options);
+        let _ = std::fs::remove_dir_all(&root);
+        outcome.unwrap().findings.into_iter().map(|finding| (finding.rule.name, finding.key)).collect()
+    }
+
+    #[test]
+    fn methods_of_the_same_name_in_one_file_get_their_own_keys() {
+        let mut source = String::from(
+            r#"import { readFileSync } from "node:fs";
+export class Users { async load() { return readFileSync("users.json"); } }
+export class Orders { async load() { return readFileSync("orders.json"); } }
+"#,
+        );
+        for class in ["Csv", "Tsv", "Ssv"] {
+            let _ = write!(
+                source,
+                r#"export class {class} {{
+  render(rows: string[][]): string {{
+    const out: string[] = [];
+    for (const row of rows) {{
+      out.push(row.map((cell) => cell.replace(/"/g, '""')).join(","));
+    }}
+    return out.join("\n");
+  }}
+}}
+"#
+            );
+        }
+        let node = r#"declare module "node:fs" { export function readFileSync(path: string): string; }"#;
+        let rules = ["blocking-in-async", "semantic-clone"];
+        assert_eq!(
+            keys("callable-keys", &rules, &[("node.d.ts", node), ("classes.ts", &source)]),
+            [
+                ("blocking-in-async", "src/classes.ts#Users.load".to_owned()),
+                ("blocking-in-async", "src/classes.ts#Orders.load".to_owned()),
+                ("semantic-clone", "src/classes.ts#Tsv.render".to_owned()),
+                ("semantic-clone", "src/classes.ts#Ssv.render".to_owned()),
+            ]
+        );
     }
 }

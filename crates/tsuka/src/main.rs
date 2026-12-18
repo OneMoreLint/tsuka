@@ -3,7 +3,7 @@
 mod baseline;
 mod config;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::io::{IsTerminal, Write as _};
 use std::path::{Path, PathBuf};
@@ -78,14 +78,15 @@ fn main() -> ExitCode {
     let command = match parse(std::env::args_os().skip(1)) {
         Ok(command) => command,
         Err(error) => {
-            eprintln!("tsuka: {error}\n\n{USAGE}");
+            // Not `eprintln!`: it panics when stderr is a closed pipe, and the exit code must stay 2.
+            let _ = writeln!(std::io::stderr(), "tsuka: {error}\n\n{USAGE}");
             return ExitCode::from(2);
         }
     };
     match run(command) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("tsuka: {error}");
+            let _ = writeln!(std::io::stderr(), "tsuka: {error}");
             ExitCode::from(2)
         }
     }
@@ -119,7 +120,8 @@ fn run_check(command: &CheckCommand) -> Result<ExitCode, String> {
     if let Some(path) = &command.write_baseline {
         baseline::write(path, &outcome.findings)?;
         let count = outcome.findings.len();
-        eprintln!("tsuka: wrote {count} {} to {}", if count == 1 { "finding" } else { "findings" }, path.display());
+        let noun = if count == 1 { "finding" } else { "findings" };
+        let _ = writeln!(std::io::stderr(), "tsuka: wrote {count} {noun} to {}", path.display());
         return Ok(ExitCode::SUCCESS);
     }
     if let Some(path) = &command.baseline {
@@ -281,7 +283,7 @@ fn parse_fix(args: &mut impl Iterator<Item = OsString>) -> Result<Command, Strin
 /// Returns `Ok(None)` when `-h`/`--help` is encountered.
 fn parse_flags<I: Iterator<Item = OsString>>(
     args: &mut I,
-    mut on_flag: impl FnMut(&str, Option<&str>, &mut I) -> Result<(), String>,
+    mut on_flag: impl FnMut(&str, Option<&OsStr>, &mut I) -> Result<(), String>,
 ) -> Result<Option<CommonFlags>, String> {
     let mut common = CommonFlags::default();
     let mut end_of_options = false;
@@ -297,11 +299,8 @@ fn parse_flags<I: Iterator<Item = OsString>>(
             }
             return Err(format!("unexpected argument `{}`", arg.to_string_lossy()));
         }
-        let arg = arg.into_string().map_err(|raw| format!("invalid UTF-8 option `{}`", raw.to_string_lossy()))?;
-        let (flag, inline) = match arg.split_once('=') {
-            Some((flag, value)) => (flag, Some(value)),
-            None => (arg.as_str(), None),
-        };
+        let (flag, inline) = split_flag(arg)?;
+        let (flag, inline) = (flag.as_str(), inline.as_deref());
         match flag {
             "-h" | "--help" => {
                 reject_inline(flag, inline)?;
@@ -317,27 +316,56 @@ fn parse_flags<I: Iterator<Item = OsString>>(
     Ok(Some(common))
 }
 
-fn reject_inline(flag: &str, inline: Option<&str>) -> Result<(), String> {
+/// Splits `--flag=value` into the flag and its inline value. The flag must be UTF-8; the value need not be, so
+/// `--baseline=<path>` takes the same paths as `--baseline <path>`.
+fn split_flag(arg: OsString) -> Result<(String, Option<OsString>), String> {
+    let raw = match arg.into_string() {
+        Ok(arg) => {
+            return Ok(match arg.split_once('=') {
+                Some((flag, value)) => (flag.to_owned(), Some(value.into())),
+                None => (arg, None),
+            });
+        }
+        Err(raw) => raw,
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut parts = raw.as_bytes().splitn(2, |&byte| byte == b'=');
+        if let (Some(flag), Some(value)) = (parts.next(), parts.next())
+            && let Ok(flag) = std::str::from_utf8(flag)
+        {
+            return Ok((flag.to_owned(), Some(OsStr::from_bytes(value).to_owned())));
+        }
+    }
+    Err(format!("invalid UTF-8 option `{}`", raw.to_string_lossy()))
+}
+
+fn reject_inline(flag: &str, inline: Option<&OsStr>) -> Result<(), String> {
     if inline.is_some() { Err(format!("`{flag}` does not take a value")) } else { Ok(()) }
 }
 
-fn take_path(flag: &str, inline: Option<&str>, args: &mut impl Iterator<Item = OsString>) -> Result<PathBuf, String> {
-    if let Some(value) = inline {
-        return Ok(PathBuf::from(value));
-    }
-    args.next().map(PathBuf::from).ok_or_else(|| format!("`{flag}` needs a value"))
+fn take_value(
+    flag: &str,
+    inline: Option<&OsStr>,
+    args: &mut impl Iterator<Item = OsString>,
+) -> Result<OsString, String> {
+    inline.map(OsStr::to_owned).or_else(|| args.next()).ok_or_else(|| format!("`{flag}` needs a value"))
 }
 
-fn take_string(flag: &str, inline: Option<&str>, args: &mut impl Iterator<Item = OsString>) -> Result<String, String> {
-    if let Some(value) = inline {
-        return Ok(value.to_owned());
-    }
-    match args.next() {
-        Some(value) => {
-            value.into_string().map_err(|raw| format!("invalid UTF-8 value for `{flag}`: `{}`", raw.to_string_lossy()))
-        }
-        None => Err(format!("`{flag}` needs a value")),
-    }
+fn take_path(flag: &str, inline: Option<&OsStr>, args: &mut impl Iterator<Item = OsString>) -> Result<PathBuf, String> {
+    take_value(flag, inline, args).map(PathBuf::from)
+}
+
+fn take_string(
+    flag: &str,
+    inline: Option<&OsStr>,
+    args: &mut impl Iterator<Item = OsString>,
+) -> Result<String, String> {
+    take_value(flag, inline, args)?
+        .into_string()
+        .map_err(|raw| format!("invalid UTF-8 value for `{flag}`: `{}`", raw.to_string_lossy()))
 }
 
 fn push_rules(list: &mut Option<Vec<String>>, value: &str) {
@@ -368,6 +396,26 @@ mod tests {
     }
 
     #[test]
+    fn rejects_malformed_flags_and_accumulates_rule_lists() {
+        for (args, expected) in [
+            (&["check", "--format"][..], "`--format` needs a value"),
+            (&["check", "--dry-run"], "unknown option `--dry-run`"),
+            (&["fix", "--format=json"], "unknown option `--format`"),
+            (&["check", "a", "b"], "unexpected argument `b`"),
+        ] {
+            let err = parse(os_args(args)).unwrap_err();
+            assert!(err.contains(expected), "{args:?}: {err}");
+        }
+        let Command::Check(cmd) =
+            parse(os_args(&["check", "--only", "a, b", "--only=c", "--format", "json", "--format=sarif"])).unwrap()
+        else {
+            panic!("expected check command");
+        };
+        assert_eq!(cmd.selection.only, Some(vec!["a".to_owned(), "b".to_owned(), "c".to_owned()]));
+        assert_eq!(cmd.format, Format::Sarif);
+    }
+
+    #[test]
     fn supports_double_dash_end_of_options() {
         let Command::Check(cmd) = parse(os_args(&["check", "--format=json", "--", "-dash-dir"])).unwrap() else {
             panic!("expected check command");
@@ -391,8 +439,19 @@ mod tests {
         assert_eq!(cmd.baseline, Some(PathBuf::from(&bad_path)));
         assert_eq!(cmd.root, Some(PathBuf::from(&bad_path)));
 
+        let mut inline = b"--baseline=".to_vec();
+        inline.extend_from_slice(bad_path.as_encoded_bytes());
+        let Command::Fix(cmd) = parse(vec![OsString::from("fix"), OsString::from_vec(inline)]).unwrap() else {
+            panic!("expected fix command");
+        };
+        assert_eq!(cmd.baseline, Some(PathBuf::from(&bad_path)));
+
         let bad_flag = OsString::from_vec(vec![b'-', b'-', 0xff]);
         let err = parse(vec![OsString::from("check"), bad_flag]).unwrap_err();
-        assert!(err.contains("invalid UTF-8"), "{err}");
+        assert!(err.contains("invalid UTF-8 option"), "{err}");
+
+        let bad_format = OsString::from_vec(b"--format=\xff".to_vec());
+        let err = parse(vec![OsString::from("check"), bad_format]).unwrap_err();
+        assert!(err.contains("invalid UTF-8 value for `--format`"), "{err}");
     }
 }

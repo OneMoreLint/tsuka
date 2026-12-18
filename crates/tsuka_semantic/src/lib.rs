@@ -14,19 +14,19 @@ mod overlay;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::ops::Deref;
 use std::path::Path;
 use std::sync::{Arc, Mutex, Once, PoisonError};
 
 use serde_json::Value;
 use tsrs_ast::{Diagnostic, SourceFile};
-use tsrs_compiler::{Program, ProgramOptions, new_compiler_host, new_program};
+use tsrs_compiler::{ProgramOptions, new_compiler_host};
 use tsrs_core::context::Context;
 use tsrs_core::{CompilerOptions, P, tspath};
 use tsrs_tsoptions::{ParseConfigHost, get_parsed_command_line_of_config_file};
 use tsrs_vfs::{FS, bundled, osvfs};
 
 use crate::facts::{Location, ProgramFacts, TypeError};
+use crate::owned::OwnedProgram;
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -35,6 +35,7 @@ pub enum Error {
     Manifest { path: String, source: serde_json::Error },
     TsConfig { path: String, message: String },
     NoSourceFiles { path: String },
+    NoTypeScriptFiles { root: String },
     Thread(std::io::Error),
     Compiler(String),
 }
@@ -49,6 +50,10 @@ impl fmt::Display for Error {
                 f,
                 "{path} includes no source files; if it only references other projects, run tsuka on each of them"
             ),
+            Self::NoTypeScriptFiles { root } => write!(
+                f,
+                "{root} has no tsconfig.json and no .ts, .tsx, .mts or .cts files outside node_modules, dist and build"
+            ),
             Self::Thread(source) => write!(f, "cannot start the analysis thread: {source}"),
             Self::Compiler(message) => f.write_str(message),
         }
@@ -61,7 +66,9 @@ impl std::error::Error for Error {
             Self::Io { source, .. } => Some(source),
             Self::Manifest { source, .. } => Some(source),
             Self::Thread(source) => Some(source),
-            Self::TsConfig { .. } | Self::NoSourceFiles { .. } | Self::Compiler(_) => None,
+            Self::TsConfig { .. } | Self::NoSourceFiles { .. } | Self::NoTypeScriptFiles { .. } | Self::Compiler(_) => {
+                None
+            }
         }
     }
 }
@@ -218,24 +225,56 @@ fn finish_errors(mut type_errors: Vec<TypeError>) -> Vec<TypeError> {
     type_errors
 }
 
-/// Owns a one-shot `tsrs` `Program` created by `new_program` and frees its allocations on drop.
-struct OwnedProgram(&'static Program);
+mod owned {
+    use std::ops::Deref;
 
-impl Deref for OwnedProgram {
-    type Target = Program;
+    use tsrs_ast::{Diagnostic, SourceFile};
+    use tsrs_checker::Checker;
+    use tsrs_compiler::{Program, ProgramOptions, new_program};
+    use tsrs_core::P;
+    use tsrs_core::context::{Context, ContextError};
 
-    fn deref(&self) -> &Self::Target {
-        self.0
+    /// Owns a one-shot `tsrs` `Program` and frees its allocations on drop. The `&'static Program` never leaves this
+    /// module: only `new` makes one, and no `Deref` borrow outlives it.
+    pub(crate) struct OwnedProgram(&'static Program);
+
+    impl OwnedProgram {
+        pub(crate) fn new(options: ProgramOptions) -> Result<Self, ContextError> {
+            new_program(&Context::default(), options).map(Self)
+        }
+
+        /// `tsrs` wants the program as `&'static` here, which `Deref` does not give out.
+        pub(crate) fn semantic_diagnostics(
+            &self,
+            ctx: &Context,
+            checker: &mut Checker,
+            file: P<SourceFile>,
+        ) -> Vec<P<Diagnostic>> {
+            self.0.get_semantic_diagnostics_with_checker(ctx, checker, file)
+        }
     }
-}
 
-impl Drop for OwnedProgram {
-    #[allow(unsafe_code)]
-    fn drop(&mut self) {
-        // SAFETY: `self.0` was created by `tsrs_compiler::new_program` and never passed to `update_program`, so no
-        // other `Program` shares its processed files or mapper. `OwnedProgram` is the last field of `LoadedProgram`
-        // and all checker handles, `CheckerCache`s, and `P<SourceFile>` vectors live strictly shorter than it.
-        unsafe { tsrs_compiler::free_unshared_program(self.0) };
+    impl Deref for OwnedProgram {
+        type Target = Program;
+
+        fn deref(&self) -> &Self::Target {
+            self.0
+        }
+    }
+
+    impl Drop for OwnedProgram {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            // A panic may have stopped a checker half way through its work: leak the program rather than run the
+            // `tsrs` teardown over state whose invariants may no longer hold.
+            if std::thread::panicking() {
+                return;
+            }
+            // SAFETY: `new` made `self.0` with `new_program` and nothing passes it to `update_program`, so no other
+            // `Program` shares its processed files or mapper. The reference never leaves this module and every
+            // borrow from `Deref` ends before `self` is dropped, so nothing uses the program afterwards.
+            unsafe { tsrs_compiler::free_unshared_program(self.0) };
+        }
     }
 }
 
@@ -244,7 +283,6 @@ struct LoadedProgram {
     fs: Arc<dyn FS>,
     ctx: Context,
     files: Vec<P<SourceFile>>,
-    // Declared last so `files` and `ctx` are dropped before `OwnedProgram::drop` frees the program.
     program: OwnedProgram,
 }
 
@@ -262,12 +300,15 @@ fn load_own_files(
         });
     };
     let root = normalize_fs_path_str(canonical_str);
-    let (program, fs) = load(&root, options, overlay)?;
+    let (program, fs, config_source) = load(&root, options, overlay)?;
     let ctx = Context::default();
     let files: Vec<P<SourceFile>> =
         program.source_files().iter().copied().filter(|file| is_own_source(&root, *file)).collect();
     if files.is_empty() {
-        return Err(Error::NoSourceFiles { path: tspath::combine_paths(&root, &["tsconfig.json"]) });
+        return Err(match config_source {
+            ConfigSource::TsConfig => Error::NoSourceFiles { path: tspath::combine_paths(&root, &["tsconfig.json"]) },
+            ConfigSource::Default => Error::NoTypeScriptFiles { root },
+        });
     }
     Ok(LoadedProgram { root, fs, ctx, files, program })
 }
@@ -281,7 +322,7 @@ fn collect_file_errors(
 ) -> Vec<TypeError> {
     let mut diagnostics = program.get_syntactic_diagnostics(ctx, Some(file));
     diagnostics.extend(program.get_bind_diagnostics(ctx, Some(file)));
-    diagnostics.extend(program.0.get_semantic_diagnostics_with_checker(ctx, checker, file));
+    diagnostics.extend(program.semantic_diagnostics(ctx, checker, file));
     diagnostics.into_iter().filter_map(|diagnostic| to_type_error(root, file, diagnostic)).collect()
 }
 
@@ -374,15 +415,18 @@ fn compact_js_without_line_comments(text: &str) -> String {
             }
             i += 1;
         }
-        if let Some(code) = line.get(..i) {
-            for ch in code.chars() {
-                if !ch.is_whitespace() && !matches!(ch, '"' | '\'') {
-                    out.push(ch);
-                }
-            }
-        }
+        // A backslash ending the line steps `i` past its end; the whole line is code then.
+        let code = line.get(..i).unwrap_or(line);
+        out.extend(code.chars().filter(|&ch| !ch.is_whitespace() && !matches!(ch, '"' | '\'')));
     }
     out
+}
+
+#[derive(Clone, Copy)]
+enum ConfigSource {
+    TsConfig,
+    /// [`DEFAULT_TSCONFIG`], for a project without a `tsconfig.json`.
+    Default,
 }
 
 /// Stands in for a missing `tsconfig.json`, so a project without one is checked as `tsc` checks a strict bundler project.
@@ -417,7 +461,7 @@ fn load(
     root: &str,
     options: &Options,
     overlay: &BTreeMap<String, FileOverride>,
-) -> Result<(OwnedProgram, Arc<dyn FS>), Error> {
+) -> Result<(OwnedProgram, Arc<dyn FS>, ConfigSource), Error> {
     // Process-wide tsrs initialization: enables fast paths and lazy `.d.ts` emission once per process.
     static TSRS_INIT: Once = Once::new();
     TSRS_INIT.call_once(|| {
@@ -425,14 +469,17 @@ fn load(
         tsrs_compiler::enable_lazy_dts();
     });
     let tsconfig = tspath::combine_paths(root, &["tsconfig.json"]);
-    let fs: Arc<dyn FS> = if overlay.is_empty() && osvfs::fs().file_exists(&tsconfig) {
-        Arc::new(bundled::wrap_fs(osvfs::fs()))
+    let (fs, config_source): (Arc<dyn FS>, _) = if overlay.is_empty() && osvfs::fs().file_exists(&tsconfig) {
+        (Arc::new(bundled::wrap_fs(osvfs::fs())), ConfigSource::TsConfig)
     } else {
         let mut overlay_fs = overlay::OverlayFs::new(osvfs::fs(), root, overlay);
-        if !overlay_fs.file_exists(&tsconfig) {
+        let config_source = if overlay_fs.file_exists(&tsconfig) {
+            ConfigSource::TsConfig
+        } else {
             overlay_fs.insert_override(&tsconfig, FileOverride::Replace(DEFAULT_TSCONFIG.to_owned()));
-        }
-        Arc::new(bundled::wrap_fs(overlay_fs))
+            ConfigSource::Default
+        };
+        (Arc::new(bundled::wrap_fs(overlay_fs)), config_source)
     };
     let host = ConfigHost { cwd: root.to_string(), fs: Arc::clone(&fs) };
     let overrides = CompilerOptions {
@@ -448,9 +495,8 @@ fn load(
     let compiler_host = new_compiler_host(root, Arc::clone(&fs), &bundled::default_lib_path(), None, None, None);
     let mut program_options = ProgramOptions::new(P::new(config), compiler_host);
     program_options.use_source_of_project_reference = true;
-    let program =
-        new_program(&Context::default(), program_options).map_err(|error| Error::Compiler(error.to_string()))?;
-    Ok((OwnedProgram(program), fs))
+    let program = OwnedProgram::new(program_options).map_err(|error| Error::Compiler(error.to_string()))?;
+    Ok((program, fs, config_source))
 }
 
 pub(crate) fn trim_trailing_slashes(mut normalized: &str) -> &str {
@@ -485,10 +531,23 @@ fn normalize_fs_path_str(raw: &str) -> String {
     normalized
 }
 
-/// The path of `file_name` relative to `root`, if `file_name` is under `root`.
+/// The path of `file_name` relative to `root`, empty for `root` itself, if `file_name` is under `root`. On a
+/// case-insensitive file system `root` matches in any case: an import that leaves the project and comes back may
+/// spell it differently, and `tsrs` keeps that spelling.
 pub(crate) fn under_root<'a>(root: &str, file_name: &'a str) -> Option<&'a str> {
-    let rest = if root == "/" { Some(file_name) } else { file_name.strip_prefix(root) };
-    rest?.strip_prefix('/')
+    strip_root(root, file_name, osvfs::fs().use_case_sensitive_file_names())
+}
+
+/// Only a root (`/`, `C:/`, `//server/`) keeps its trailing slash, so no separator follows it.
+fn strip_root<'a>(root: &str, path: &'a str, case_sensitive: bool) -> Option<&'a str> {
+    let (head, rest) = path.split_at_checked(root.len())?;
+    let same = head == root
+        || (!case_sensitive
+            && tspath::get_canonical_file_name(head, false) == tspath::get_canonical_file_name(root, false));
+    if !same {
+        return None;
+    }
+    if rest.is_empty() || root.ends_with('/') { Some(rest) } else { rest.strip_prefix('/') }
 }
 
 fn is_own_source(root: &str, file: P<SourceFile>) -> bool {
@@ -565,6 +624,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn strip_root_ignores_case_only_where_the_file_system_does() {
+        assert_eq!(strip_root("/Repo", "/repo/lib/b.ts", false), Some("lib/b.ts"));
+        assert_eq!(strip_root("/Repo", "/repo/lib/b.ts", true), None);
+        assert_eq!(strip_root("/Repo", "/Repo", true), Some(""));
+        assert_eq!(strip_root("/Repo", "/repository/b.ts", false), None);
+    }
+
+    #[test]
+    fn a_file_reached_through_a_differently_cased_root_is_own() {
+        if osvfs::fs().use_case_sensitive_file_names() {
+            return;
+        }
+        let dir = TempDir::new("cased-root");
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("lib")).unwrap();
+        std::fs::write(dir.path().join("tsconfig.json"), r#"{ "include": ["src"] }"#).unwrap();
+        let shouted = dir.path().file_name().unwrap().to_str().unwrap().to_uppercase();
+        let import = format!("import {{ b }} from '../../{shouted}/lib/b';\nexport const a = b;\n");
+        std::fs::write(dir.path().join("src/a.ts"), import).unwrap();
+        std::fs::write(dir.path().join("lib/b.ts"), "export const b = 1;\n").unwrap();
+        let facts = analyze(dir.path(), &Options { checkers: Some(1) }).unwrap();
+        let paths: Vec<_> = facts.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(paths, ["lib/b.ts", "src/a.ts"]);
+    }
+
+    #[test]
+    fn a_project_at_a_drive_root_owns_its_files() {
+        let drive = normalize_fs_path_str(r"\\?\C:\");
+        assert_eq!(drive, "C:/");
+        assert_eq!(relative(&drive, "C:/src/index.ts"), "src/index.ts");
+        assert!(is_own_path(&drive, "C:/src/index.ts"));
+        assert!(!is_own_path(&drive, "C:/node_modules/dep/index.ts"));
+        assert!(!is_own_path(&drive, "D:/src/index.ts"));
+        let share = normalize_fs_path_str(r"\\?\UNC\server\share\");
+        assert_eq!(share, "//server/share");
+        assert_eq!(relative(&share, "//server/share/src/index.ts"), "src/index.ts");
+    }
+
+    #[test]
     fn analyze_survives_a_deeply_nested_expression_with_one_checker() {
         let dir = TempDir::new("deep-expression");
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
@@ -583,6 +681,14 @@ pub(crate) mod tests {
         std::fs::write(dir.path().join("src/b.mts"), "export const b = 2;\n").unwrap();
         let facts = analyze(dir.path(), &Options { checkers: Some(1) });
         assert_eq!(facts.unwrap().files.len(), 2);
+    }
+
+    #[test]
+    fn analyze_without_tsconfig_or_sources_says_so() {
+        let dir = TempDir::new("no-tsconfig-no-sources");
+        std::fs::write(dir.path().join("index.js"), "export const a = 1;\n").unwrap();
+        let result = analyze(dir.path(), &Options { checkers: Some(1) });
+        assert!(matches!(result, Err(Error::NoTypeScriptFiles { .. })), "{result:?}");
     }
 
     #[cfg(unix)]
@@ -628,5 +734,7 @@ pub(crate) mod tests {
         assert!(!compact_js_without_line_comments(commented).contains("enableGlobally:true"));
         let active = "export default { fakeTimers: { enableGlobally: true } };\n";
         assert!(compact_js_without_line_comments(active).contains("enableGlobally:true"));
+        let continued = "export default { timers: 'fake', note: 'line \\\n  continues' };\n";
+        assert!(compact_js_without_line_comments(continued).contains("timers:fake"));
     }
 }

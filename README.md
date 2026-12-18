@@ -66,7 +66,7 @@ Supports `--profile` (`slop`, `architecture`, `experimental`, `all`), `--only`, 
 
 `tsuka fix` narrows `overwide-contract` types and dead null guards, deletes pure `write-only-state` fields and `unused-contract-member` declarations, strips overridden defaults, re-exports or inlines `pass-through` wrappers, and removes stale suppressions.
 
-Every batch is type-checked in memory with `tsrs`; breaking edits are bisected out automatically. Refuses dirty trees without `--allow-dirty`.
+Every batch is type-checked in memory with `tsrs`; breaking edits are bisected out automatically. Without `--allow-dirty`, it refuses a tree with uncommitted changes and will not edit files git does not track.
 
 <br clear="all">
 
@@ -180,6 +180,8 @@ exclude_paths = ["src/legacy/**"]
 [rules.module-cycle]
 enabled = true
 ```
+
+As with tsconfig `exclude`, an `exclude_paths` entry that names a directory (no wildcard in the last segment, or a trailing `/`) excludes everything below it.
 
 **Suppressions** always require a reason; stale ones are reported as notes and removed by `tsuka fix`:
 

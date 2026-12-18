@@ -1,0 +1,2 @@
+- error[fake-implementation]: `chargeCard` ignores `cardId`, `amount` and always returns `{ ok: true }`
++ error[fake-implementation]: `chargeCard` always returns `{ ok: true }` under a placeholder comment

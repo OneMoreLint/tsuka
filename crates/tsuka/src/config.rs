@@ -59,6 +59,10 @@ impl Config {
         let only = cli.only.as_ref().or(self.only.as_ref().filter(|_| cli.profile.is_none()));
         let ignore = cli.ignore.as_ref().or(self.ignore.as_ref().filter(|_| cli.only.is_none()));
         let mut rules = if let Some(only) = only {
+            // An empty list (`--only ""` from an unset variable) would otherwise check nothing and report success.
+            if only.is_empty() {
+                return Err("`only` names no rule".to_owned());
+            }
             only.iter().map(|name| known_rule(name)).collect::<Result<_, _>>()?
         } else {
             let mut rules = expand_profile(profile);
@@ -117,5 +121,13 @@ mod tests {
         let only = Selection { only: Some(vec!["pass-through".into()]), ..Selection::default() };
         assert_eq!(config.select(&only).unwrap().into_iter().collect::<Vec<_>>(), ["pass-through"]);
         assert!(toml::from_str::<Config>("profiles = \"slop\"").is_err());
+    }
+
+    #[test]
+    fn empty_only_list_is_an_error() {
+        let empty = Selection { only: Some(Vec::new()), ..Selection::default() };
+        assert!(Config::default().select(&empty).is_err());
+        let config: Config = toml::from_str("only = []").unwrap();
+        assert!(config.select(&Selection::default()).is_err());
     }
 }

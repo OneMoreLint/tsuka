@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -6,7 +7,7 @@ use std::path::{Path, PathBuf};
 use tsuka_semantic::FileOverride;
 use tsuka_semantic::facts::{ImplementsEntry, ImportBinding, Location};
 
-use super::FixError;
+use super::{Draft, FixError, write_atomically};
 use crate::starts_with_ignore_ascii_case;
 
 /// Replaces `[start, end)` (UTF-8 byte offsets in LF-normalized text) of `file` with `text`.
@@ -27,15 +28,20 @@ impl TextEdit {
 }
 
 /// Source files as `tsuka fix` reads and writes them. Inside, text has LF line endings and no UTF-8 BOM;
-/// on disk each file keeps its original line endings and BOM.
+/// on disk each file keeps its BOM and the original ending of every line break the edits leave.
 pub(super) struct Sources {
     root: PathBuf,
-    originals: BTreeMap<String, Original>,
+    /// `None` for a file that did not exist when first read.
+    originals: BTreeMap<String, Option<Original>>,
 }
 
 struct Original {
-    text: Option<(String, Lines)>,
-    crlf: bool,
+    /// The bytes on disk, to notice a file that changed before the fixes are written.
+    raw: Vec<u8>,
+    text: String,
+    lines: Lines,
+    /// The ending on disk of each `\n` in `text`; empty when they are all LF.
+    endings: Vec<&'static str>,
     bom: bool,
 }
 
@@ -54,13 +60,26 @@ impl Sources {
 
     pub(super) fn original(&mut self, file: &str) -> Result<Option<(&str, &Lines)>, FixError> {
         self.ensure_loaded(file)?;
-        Ok(self.originals.get(file).and_then(|orig| orig.text.as_ref().map(|(text, lines)| (text.as_str(), lines))))
+        Ok(self.originals.get(file).and_then(Option::as_ref).map(|orig| (orig.text.as_str(), &orig.lines)))
     }
 
-    /// Writes `texts` to disk, deleting files marked `FileOverride::Delete` and preserving original CRLF and BOM.
-    pub(super) fn write_to_disk(&mut self, texts: &BTreeMap<String, FileOverride>) -> Result<(), FixError> {
-        for (file, wanted) in texts {
+    /// Writes the files of `draft` to disk, deleting those marked `FileOverride::Delete` and restoring each file's
+    /// BOM and line endings. Writes nothing if any of the files changed on disk since it was first read.
+    pub(super) fn write_to_disk(&mut self, draft: &Draft) -> Result<(), FixError> {
+        for file in draft.texts.keys() {
             self.ensure_loaded(file)?;
+            let path = self.root.join(file);
+            let current = match fs::read(&path) {
+                Ok(bytes) => Some(bytes),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(source) => return Err(FixError::Io { op: "read", path, source }),
+            };
+            let read = self.originals.get(file).and_then(Option::as_ref).map(|orig| orig.raw.as_slice());
+            if current.as_deref() != read {
+                return Err(FixError::Changed { path });
+            }
+        }
+        for (file, wanted) in &draft.texts {
             let path = self.root.join(file);
             match wanted {
                 FileOverride::Delete => {
@@ -71,16 +90,13 @@ impl Sources {
                     }
                 }
                 FileOverride::Replace(content) => {
-                    let orig = self.originals.get(file);
-                    let crlf = orig.is_some_and(|o| o.crlf);
-                    let bom = orig.is_some_and(|o| o.bom);
-                    let out: Cow<'_, str> = match (bom, crlf) {
-                        (false, false) => Cow::Borrowed(content),
-                        (true, false) => Cow::Owned(format!("\u{feff}{content}")),
-                        (false, true) => Cow::Owned(content.replace('\n', "\r\n")),
-                        (true, true) => Cow::Owned(format!("\u{feff}{}", content.replace('\n', "\r\n"))),
+                    let out = match self.originals.get(file).and_then(Option::as_ref) {
+                        Some(orig) => orig.restore(content, |offset| draft.map_offset(file, offset)),
+                        None => Cow::Borrowed(content.as_str()),
                     };
-                    fs::write(&path, out.as_ref()).map_err(|source| FixError::Io { op: "write", path, source })?;
+                    if let Err(source) = write_atomically(&path, out.as_bytes()) {
+                        return Err(FixError::Io { op: "write", path, source });
+                    }
                 }
             }
         }
@@ -88,56 +104,108 @@ impl Sources {
     }
 }
 
-fn load_original(path: &Path) -> Result<Original, FixError> {
+impl Original {
+    /// `content`, an edit of `text`, as it goes to disk: with the BOM, and each `\n` that `map` carries over from
+    /// `text` back in its original ending. A line break an edit brought in takes the ending of the one before it.
+    fn restore<'a>(&self, content: &'a str, map: impl Fn(usize) -> Option<usize>) -> Cow<'a, str> {
+        if !self.bom && self.endings.is_empty() {
+            return Cow::Borrowed(content);
+        }
+        let mut out = String::with_capacity(content.len() + self.endings.len() + 3);
+        if self.bom {
+            out.push('\u{feff}');
+        }
+        let newlines = self.lines.starts.iter().skip(1).map(|start| start - 1);
+        let kept: BTreeMap<usize, &str> =
+            newlines.zip(self.endings.iter().copied()).filter_map(|(at, ending)| Some((map(at)?, ending))).collect();
+        let mut last = self.endings.first().copied().unwrap_or("\n");
+        let mut newline_at = 0;
+        for (idx, line) in content.split('\n').enumerate() {
+            if idx > 0 {
+                last = kept.get(&newline_at).copied().unwrap_or(last);
+                out.push_str(last);
+                newline_at += 1;
+            }
+            out.push_str(line);
+            newline_at += line.len();
+        }
+        Cow::Owned(out)
+    }
+}
+
+fn load_original(path: &Path) -> Result<Option<Original>, FixError> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Original { text: None, crlf: false, bom: false });
-        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(source) => return Err(FixError::Io { op: "read", path: path.to_path_buf(), source }),
     };
     let decoded =
         String::from_utf8(bytes).map_err(|source| FixError::InvalidUtf8 { path: path.to_path_buf(), source })?;
     let bom = decoded.starts_with('\u{feff}');
-    let has_cr = decoded.contains('\r');
-    let crlf = has_cr && decoded.contains("\r\n");
-    let text = if !bom && !has_cr {
-        decoded
-    } else {
-        let stripped = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
-        if has_cr { stripped.replace("\r\n", "\n").replace('\r', "\n") } else { stripped.to_owned() }
-    };
+    let unmarked = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
+    let endings = line_endings(unmarked);
+    let text = normalize_newlines(unmarked).into_owned();
     let lines = Lines::new(&text);
-    Ok(Original { text: Some((text, lines)), crlf, bom })
+    Ok(Some(Original { raw: decoded.into_bytes(), text, lines, endings, bom }))
+}
+
+/// The ending of each line break in `text`, in order; empty when they are all LF.
+fn line_endings(text: &str) -> Vec<&'static str> {
+    if !text.contains('\r') {
+        return Vec::new();
+    }
+    let bytes = text.as_bytes();
+    text.match_indices(['\r', '\n'])
+        .filter_map(|(idx, found)| match found {
+            "\n" if idx.checked_sub(1).and_then(|before| bytes.get(before)) == Some(&b'\r') => None,
+            "\n" => Some("\n"),
+            _ if bytes.get(idx + 1) == Some(&b'\n') => Some("\r\n"),
+            _ => Some("\r"),
+        })
+        .collect()
+}
+
+/// `text` with CRLF and lone CR line breaks turned into LF, which keeps TypeScript's line numbers.
+pub(super) fn normalize_newlines(text: &str) -> Cow<'_, str> {
+    if text.contains('\r') { Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n")) } else { Cow::Borrowed(text) }
 }
 
 /// Line starts of LF-normalized text, turning 1-based lines and UTF-16 columns into UTF-8 byte offsets.
 pub(super) struct Lines {
+    /// Starts of the `\n`-separated lines that whole-line edits work on.
     starts: Vec<usize>,
+    /// Starts of ECMAScript lines, which U+2028 and U+2029 also end; TypeScript positions count these.
+    ecma_starts: Vec<usize>,
     len: usize,
 }
 
 impl Lines {
     pub(super) fn new(text: &str) -> Self {
         let mut starts = vec![0];
-        for (idx, byte) in text.bytes().enumerate() {
-            if byte == b'\n' {
-                starts.push(idx + 1);
+        let mut ecma_starts = vec![0];
+        for (idx, separator) in text.match_indices(['\n', '\u{2028}', '\u{2029}']) {
+            let next = idx + separator.len();
+            if separator == "\n" {
+                starts.push(next);
             }
+            ecma_starts.push(next);
         }
-        Self { starts, len: text.len() }
+        Self { starts, ecma_starts, len: text.len() }
     }
 
+    /// The byte offset of a 1-based ECMAScript line and UTF-16 column, or `None` past the line's end or inside
+    /// a surrogate pair.
     pub(super) fn offset(&self, text: &str, line: u32, utf16_col: u32) -> Option<usize> {
         let line_idx = usize::try_from(line).ok()?.checked_sub(1)?;
-        let line_start = *self.starts.get(line_idx)?;
-        let line_end = self.starts.get(line_idx + 1).copied().unwrap_or(self.len);
-        let slice = text.get(line_start..line_end)?.trim_end_matches('\n');
+        let line_start = *self.ecma_starts.get(line_idx)?;
+        let line_end = self.ecma_starts.get(line_idx + 1).copied().unwrap_or(self.len);
+        let slice = text.get(line_start..line_end)?;
+        let slice = slice.strip_suffix(['\n', '\u{2028}', '\u{2029}']).unwrap_or(slice);
         let target_utf16 = usize::try_from(utf16_col).ok()?.checked_sub(1)?;
         let mut utf16 = 0;
         for (byte_idx, ch) in slice.char_indices() {
             if utf16 >= target_utf16 {
-                return Some(line_start + byte_idx);
+                return (utf16 == target_utf16).then_some(line_start + byte_idx);
             }
             utf16 += ch.len_utf16();
         }
@@ -202,7 +270,8 @@ struct MergedEdit<'a> {
 /// Applies `edits` (all for one file) to `text`. Overlapping deletions merge; another edit overlapping an earlier
 /// one is dropped. Blank lines left doubled or next to a brace by whole-line deletions go too.
 pub(super) fn apply_edits(text: &str, mut edits: Vec<&TextEdit>) -> Edited {
-    edits.sort_by(|a, b| (a.start, a.end, &a.text, a.lines).cmp(&(b.start, b.end, &b.text, b.lines)));
+    // The wider edit goes first at a shared start, so an edit nested in a deletion goes with the deleted text.
+    edits.sort_by(|a, b| (a.start, Reverse(a.end), &a.text, a.lines).cmp(&(b.start, Reverse(b.end), &b.text, b.lines)));
     edits.dedup();
     let mut merged: Vec<MergedEdit<'_>> = Vec::with_capacity(edits.len());
     for edit in edits {
@@ -363,20 +432,26 @@ pub(super) fn delete_declaration(file: &str, text: &str, lines: &Lines, loc: &Lo
     Some(edit)
 }
 
+/// The start of the line that opens the block comment ending the line at `[end_line_start, end_line_end)`, or
+/// `None` unless the comment fills its lines alone.
 fn find_block_comment_start(text: &str, lines: &Lines, end_line_start: usize, end_line_end: usize) -> Option<usize> {
     let line = text.get(end_line_start..end_line_end)?.trim();
-    if line.starts_with("/*") {
-        return (!is_kept_comment_line(line)).then_some(end_line_start);
+    let body = line.strip_suffix("*/")?;
+    if body.contains("*/") {
+        return None;
+    }
+    if body.contains("/*") {
+        return (line.starts_with("/*") && !is_kept_comment_line(line)).then_some(end_line_start);
     }
     let mut cur = end_line_start;
     while cur > 0 {
         let up = lines.line_start(cur - 1);
         let trimmed = text.get(up..cur)?.trim();
-        if trimmed.starts_with("/*") {
-            return (!is_kept_comment_line(trimmed)).then_some(up);
-        }
         if trimmed.contains("*/") {
             return None;
+        }
+        if trimmed.contains("/*") {
+            return (trimmed.starts_with("/*") && !is_kept_comment_line(trimmed)).then_some(up);
         }
         cur = up;
     }
@@ -535,6 +610,87 @@ mod tests {
         assert_eq!(lines.offset(text, 1, 1), Some(0));
         assert_eq!(lines.offset(text, 1, 14), Some("const a = \"😀".len()));
         assert_eq!(lines.offset(text, 2, 7), Some("const a = \"😀\";\nconst ".len()));
+    }
+
+    #[test]
+    fn lines_count_ecmascript_line_separators() {
+        let text = "const s = \"a\u{2028}b\u{2029}\";\nlet x = 1;\n";
+        let lines = Lines::new(text);
+        assert_eq!(lines.offset(text, 4, 5), text.find("x ="));
+        assert_eq!(lines.offset(text, 2, 2), text.find('\u{2029}'));
+        assert_eq!(lines.line_start(text.find("x =").unwrap()), text.find("let").unwrap());
+    }
+
+    #[test]
+    fn lines_reject_a_column_inside_a_surrogate_pair() {
+        let text = "\"😀\";\n";
+        let lines = Lines::new(text);
+        assert_eq!(lines.offset(text, 1, 3), None);
+        assert_eq!(lines.offset(text, 1, 4), Some("\"😀".len()));
+    }
+
+    #[test]
+    fn apply_edits_drops_an_edit_nested_at_the_start_of_a_deletion() {
+        let text = "aaaa bbbb\ncccc\n";
+        let replace = TextEdit { file: "src/a.ts".into(), start: 0, end: 4, text: "X".into(), lines: false };
+        let delete = TextEdit { file: "src/a.ts".into(), start: 0, end: 10, text: String::new(), lines: true };
+        assert_eq!(apply_edits(text, vec![&replace, &delete]).text, "cccc\n");
+    }
+
+    #[test]
+    fn delete_declaration_spares_code_before_a_block_comment() {
+        for text in [
+            "/* a */\nfoo(); /* b */\nconst x = 1;\n",
+            "/* a */\nfoo(); /* b\n   c */\nconst x = 1;\n",
+            "/* a */ foo(); /* b */\nconst x = 1;\n",
+        ] {
+            let lines = Lines::new(text);
+            let line = u32::try_from(text.lines().count()).unwrap();
+            let edit = delete_declaration("src/a.ts", text, &lines, &loc(line, 1, line, 13)).unwrap();
+            assert!(apply_edits(text, vec![&edit]).text.contains("foo();"), "{text:?}");
+        }
+        let text = "foo();\n/**\n * doc\n */\nconst x = 1;\n";
+        let lines = Lines::new(text);
+        let edit = delete_declaration("src/a.ts", text, &lines, &loc(5, 1, 5, 13)).unwrap();
+        assert_eq!(apply_edits(text, vec![&edit]).text, "foo();\n");
+    }
+
+    #[test]
+    fn restore_keeps_each_line_ending_around_edits() {
+        let unmarked = "a;\r\nb;\nc;\rd;\n";
+        let text = normalize_newlines(unmarked).into_owned();
+        let original =
+            Original { raw: Vec::new(), lines: Lines::new(&text), endings: line_endings(unmarked), bom: true, text };
+        let delete = TextEdit { file: "src/a.ts".into(), start: 3, end: 6, text: String::new(), lines: true };
+        let replace = TextEdit { file: "src/a.ts".into(), start: 6, end: 8, text: "c1;\nc2;".into(), lines: false };
+        let edited = apply_edits(&original.text, vec![&delete, &replace]);
+        let map = |offset| edited.spans.iter().try_fold(offset, |at, layer| map_offset(at, layer));
+        assert_eq!(original.restore(&edited.text, map), "\u{feff}a;\r\nc1;\r\nc2;\rd;\n");
+    }
+
+    #[test]
+    fn write_to_disk_keeps_line_endings_and_refuses_a_file_changed_since_read() {
+        let root = std::env::temp_dir().join(format!("tsuka-fix-sources-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("a.ts");
+        let texts = BTreeMap::from([("a.ts".to_owned(), FileOverride::Replace("b;\nc;\n".to_owned()))]);
+        let wanted = Draft { texts, spans: BTreeMap::new() };
+
+        fs::write(&path, "\u{feff}a;\r\nc;\r\n").unwrap();
+        let mut sources = Sources::new(&root);
+        assert_eq!(sources.original("a.ts").unwrap().map(|(text, _)| text), Some("a;\nc;\n"));
+        sources.write_to_disk(&wanted).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "\u{feff}b;\r\nc;\r\n");
+
+        let mut sources = Sources::new(&root);
+        sources.original("a.ts").unwrap();
+        fs::write(&path, "edited;\n").unwrap();
+        let refused = sources.write_to_disk(&wanted);
+        let contents = fs::read_to_string(&path);
+        let _ = fs::remove_dir_all(&root);
+        assert!(matches!(refused, Err(FixError::Changed { .. })), "{refused:?}");
+        assert_eq!(contents.unwrap(), "edited;\n");
     }
 
     #[test]
