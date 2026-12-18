@@ -10,7 +10,7 @@ use tsuka_semantic::facts::{ImplementsEntry, ImportBinding, Location, ProgramFac
 
 use crate::fix::edits::{
     Lines, Sources, Span, TextEdit, apply_edits, delete_code, delete_declaration, has_no_code, map_offset,
-    remove_implements_entry, remove_import_binding,
+    normalize_newlines, remove_implements_entry, remove_import_binding,
 };
 use crate::{Error, Finding, Note, Options, Outcome, evaluate};
 
@@ -21,6 +21,7 @@ pub enum FixError {
     DirtyTree(String),
     Io { op: &'static str, path: PathBuf, source: std::io::Error },
     InvalidUtf8 { path: PathBuf, source: std::string::FromUtf8Error },
+    Changed { path: PathBuf },
     Analysis(Error),
 }
 
@@ -30,6 +31,11 @@ impl fmt::Display for FixError {
             Self::DirtyTree(message) => f.write_str(message),
             Self::Io { op, path, source } => write!(f, "failed to {op} `{}`: {source}", path.display()),
             Self::InvalidUtf8 { path, source } => write!(f, "`{}` is not valid UTF-8: {source}", path.display()),
+            Self::Changed { path } => write!(
+                f,
+                "`{}` changed while tsuka was fixing it, so tsuka wrote nothing; run `tsuka fix` again",
+                path.display()
+            ),
             Self::Analysis(error) => error.fmt(f),
         }
     }
@@ -38,7 +44,7 @@ impl fmt::Display for FixError {
 impl std::error::Error for FixError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::DirtyTree(_) => None,
+            Self::DirtyTree(_) | Self::Changed { .. } => None,
             Self::Io { source, .. } => Some(source),
             Self::InvalidUtf8 { source, .. } => Some(source),
             Self::Analysis(error) => Some(error),
@@ -121,6 +127,11 @@ pub fn fix(root: &Path, options: &Options, fixing: &FixOptions) -> Result<Fixed,
             left: before,
             dry_run: fixing.dry_run,
         });
+    }
+    if !fixing.allow_dirty {
+        let files: BTreeSet<&str> =
+            plan.changes.iter().flat_map(|change| change.info.files.iter().map(String::as_str)).collect();
+        require_tracked(root, &files).map_err(FixError::DirtyTree)?;
     }
 
     let existing = locate_errors(&mut sources, &baseline_errors)?;
@@ -243,7 +254,8 @@ fn plan_ops(sources: &mut Sources, ops: &[FixOp]) -> Result<Option<Vec<TextEdit>
         let edit = match op {
             FixOp::Replace(loc, replacement) => sources.original(&loc.file)?.and_then(|(text, lines)| {
                 let (start, end) = lines.span(text, loc)?;
-                Some(TextEdit { file: loc.file.clone(), start, end, text: replacement.clone(), lines: false })
+                let text = normalize_newlines(replacement).into_owned();
+                Some(TextEdit { file: loc.file.clone(), start, end, text, lines: false })
             }),
             FixOp::DeleteCode(loc) => {
                 sources.original(&loc.file)?.and_then(|(text, lines)| delete_code(&loc.file, text, lines, loc))
@@ -468,6 +480,25 @@ fn require_clean_tree(root: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Refuses to edit `files` unless git tracks them all, since otherwise the fixes could not be undone.
+fn require_tracked(root: &Path, files: &BTreeSet<&str>) -> Result<(), String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["--literal-pathspecs", "ls-files", "--error-unmatch", "--"])
+        .args(files)
+        .output()
+        .map_err(|err| format!("cannot run git: {err}; pass --allow-dirty to fix anyway"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(format!(
+        "the fixes edit files that git does not track, so they could not be undone; add them to git or pass \
+         --allow-dirty:\n{}",
+        String::from_utf8_lossy(&output.stderr).trim_end()
+    ))
 }
 
 /// The human-readable summary `tsuka fix` prints.
