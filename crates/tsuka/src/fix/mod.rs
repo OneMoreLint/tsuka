@@ -2,9 +2,10 @@ mod edits;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use tsuka_semantic::FileOverride;
 use tsuka_semantic::facts::{ImplementsEntry, ImportBinding, Location, ProgramFacts, TypeError};
 
 use crate::fix::edits::{
@@ -14,17 +15,21 @@ use crate::fix::edits::{
 use crate::{Error, Finding, Note, Options, Outcome, evaluate};
 
 /// Why `tsuka fix` could not run.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum FixError {
     DirtyTree(String),
-    Io(String),
+    Io { op: &'static str, path: PathBuf, source: std::io::Error },
+    InvalidUtf8 { path: PathBuf, source: std::string::FromUtf8Error },
     Analysis(Error),
 }
 
 impl fmt::Display for FixError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::DirtyTree(message) | Self::Io(message) => f.write_str(message),
+            Self::DirtyTree(message) => f.write_str(message),
+            Self::Io { op, path, source } => write!(f, "failed to {op} `{}`: {source}", path.display()),
+            Self::InvalidUtf8 { path, source } => write!(f, "`{}` is not valid UTF-8: {source}", path.display()),
             Self::Analysis(error) => error.fmt(f),
         }
     }
@@ -33,8 +38,10 @@ impl fmt::Display for FixError {
 impl std::error::Error for FixError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::DirtyTree(_) => None,
+            Self::Io { source, .. } => Some(source),
+            Self::InvalidUtf8 { source, .. } => Some(source),
             Self::Analysis(error) => Some(error),
-            Self::DirtyTree(_) | Self::Io(_) => None,
         }
     }
 }
@@ -105,7 +112,7 @@ pub fn fix(root: &Path, options: &Options, fixing: &FixOptions) -> Result<Fixed,
     before.hide_baselined(&fixing.baselined);
 
     let mut sources = Sources::new(root);
-    let plan = plan(&mut sources, &before.findings, &before.notes).map_err(FixError::Io)?;
+    let plan = plan(&mut sources, &before.findings, &before.notes)?;
     if plan.changes.is_empty() {
         return Ok(Fixed {
             applied: Vec::new(),
@@ -116,34 +123,31 @@ pub fn fix(root: &Path, options: &Options, fixing: &FixOptions) -> Result<Fixed,
         });
     }
 
-    let existing = locate_errors(&mut sources, &baseline_errors).map_err(FixError::Io)?;
+    let existing = locate_errors(&mut sources, &baseline_errors)?;
     let mut fixer =
         Fixer { root, sem_options: &sem_options, sources: &mut sources, existing, broken: Vec::new(), verified: None };
     let all_indices: Vec<usize> = (0..plan.changes.len()).collect();
-    let kept_indices = fixer.keep(&plan.changes, &all_indices, &[]).map_err(FixError::Io)?;
+    let kept_indices = fixer.keep(&plan.changes, &all_indices, &[])?;
     let broken_indices = fixer.broken;
     let verified = fixer.verified;
 
     let left = if kept_indices.is_empty() {
         before
     } else {
-        let after_facts = match verified {
-            Some(verified) => {
-                if !fixing.dry_run {
-                    sources.write_to_disk(&verified.texts).map_err(FixError::Io)?;
-                }
-                verified.facts
+        let after_facts = if let Some(verified) = verified {
+            if !fixing.dry_run {
+                sources.write_to_disk(&verified.texts)?;
             }
-            None => {
-                let draft = build_draft(&mut sources, &plan.changes, &kept_indices).map_err(FixError::Io)?;
-                let overlay = if fixing.dry_run {
-                    draft.texts
-                } else {
-                    sources.write_to_disk(&draft.texts).map_err(FixError::Io)?;
-                    BTreeMap::new()
-                };
-                tsuka_semantic::analyze_overlay(root, &sem_options, &overlay).map_err(FixError::Analysis)?
-            }
+            verified.facts
+        } else {
+            let draft = build_draft(&mut sources, &plan.changes, &kept_indices)?;
+            let overlay = if fixing.dry_run {
+                draft.texts
+            } else {
+                sources.write_to_disk(&draft.texts)?;
+                BTreeMap::new()
+            };
+            tsuka_semantic::analyze_overlay(root, &sem_options, &overlay).map_err(FixError::Analysis)?
         };
         let mut after = evaluate(&after_facts, options);
         after.hide_baselined(&fixing.baselined);
@@ -165,7 +169,7 @@ struct Plan {
     unmatched: Vec<Applied>,
 }
 
-fn plan(sources: &mut Sources, findings: &[Finding], notes: &[Note]) -> Result<Plan, String> {
+fn plan(sources: &mut Sources, findings: &[Finding], notes: &[Note]) -> Result<Plan, FixError> {
     let mut ordered: Vec<&Finding> = findings.iter().filter(|finding| finding.fixable()).collect();
     ordered.sort_by(|a, b| {
         let rank = |rule: &str| FIX_ORDER.iter().position(|&name| name == rule).unwrap_or(FIX_ORDER.len());
@@ -176,24 +180,19 @@ fn plan(sources: &mut Sources, findings: &[Finding], notes: &[Note]) -> Result<P
 
     let mut proposed: Vec<(Applied, Option<Vec<TextEdit>>)> = Vec::new();
     for finding in ordered {
-        let label = format!(
-            "{}:{}:{}: {} `{}`",
-            finding.at.file, finding.at.line, finding.at.column, finding.rule.name, finding.key
-        );
+        let label = format!("{}: {} `{}`", finding.at, finding.rule.name, finding.key);
         let edits = plan_ops(sources, &finding.autofix)?;
-        let files = edits.as_ref().map(|list| list.iter().map(|edit| edit.file.clone()).collect()).unwrap_or_default();
-        let info = Applied { rule: Some(finding.rule.name), at: finding.at.clone(), label, files };
+        let info = Applied { rule: Some(finding.rule.name), at: finding.at.clone(), label, files: BTreeSet::new() };
         proposed.push((info, edits));
     }
 
     for note in notes {
-        let Some(directive) = &note.unused_directive else {
+        if !note.removable_directive {
             continue;
-        };
-        let label = format!("{}:{}:{}: unused suppression", note.at.file, note.at.line, note.at.column);
-        let edits = plan_ops(sources, &[FixOp::DeleteCode(directive.clone())])?;
-        let files = edits.as_ref().map(|list| list.iter().map(|edit| edit.file.clone()).collect()).unwrap_or_default();
-        let info = Applied { rule: None, at: note.at.clone(), label, files };
+        }
+        let label = format!("{}: unused suppression", note.at);
+        let edits = plan_ops(sources, &[FixOp::DeleteCode(note.at.clone())])?;
+        let info = Applied { rule: None, at: note.at.clone(), label, files: BTreeSet::new() };
         proposed.push((info, edits));
     }
 
@@ -204,10 +203,9 @@ fn plan(sources: &mut Sources, findings: &[Finding], notes: &[Note]) -> Result<P
 /// Edits completely inside an earlier deletion are dropped (they go with the deleted lines); a change whose
 /// edits all sit inside an earlier deletion is dropped silently.
 fn choose(proposed: Vec<(Applied, Option<Vec<TextEdit>>)>) -> Plan {
-    let mut taken: Vec<TextEdit> = Vec::new();
-    let mut changes = Vec::new();
+    let mut changes: Vec<Change> = Vec::new();
     let mut unmatched = Vec::new();
-    for (info, edits) in proposed {
+    for (mut info, edits) in proposed {
         let Some(edits) = edits.filter(|list| !list.is_empty()) else {
             unmatched.push(info);
             continue;
@@ -215,7 +213,7 @@ fn choose(proposed: Vec<(Applied, Option<Vec<TextEdit>>)>) -> Plan {
         let remaining: Vec<TextEdit> = edits
             .into_iter()
             .filter(|edit| {
-                !taken.iter().any(|other| {
+                !changes.iter().flat_map(|change| &change.edits).any(|other| {
                     other.text.is_empty()
                         && other.file == edit.file
                         && other.start <= edit.start
@@ -226,18 +224,20 @@ fn choose(proposed: Vec<(Applied, Option<Vec<TextEdit>>)>) -> Plan {
         if remaining.is_empty() {
             continue;
         }
-        let has_clash = remaining.iter().any(|edit| taken.iter().any(|other| other != edit && other.overlaps(edit)));
+        info.files = remaining.iter().map(|edit| edit.file.clone()).collect();
+        let has_clash = remaining.iter().any(|edit| {
+            changes.iter().flat_map(|change| &change.edits).any(|other| other != edit && other.overlaps(edit))
+        });
         if has_clash {
             unmatched.push(info);
             continue;
         }
-        taken.extend(remaining.iter().cloned());
         changes.push(Change { info, edits: remaining });
     }
     Plan { changes, unmatched }
 }
 
-fn plan_ops(sources: &mut Sources, ops: &[FixOp]) -> Result<Option<Vec<TextEdit>>, String> {
+fn plan_ops(sources: &mut Sources, ops: &[FixOp]) -> Result<Option<Vec<TextEdit>>, FixError> {
     let mut edits = Vec::with_capacity(ops.len());
     for op in ops {
         let edit = match op {
@@ -272,7 +272,7 @@ struct LocatedError {
     offset: usize,
 }
 
-fn locate_errors(sources: &mut Sources, errors: &[TypeError]) -> Result<Vec<LocatedError>, String> {
+fn locate_errors(sources: &mut Sources, errors: &[TypeError]) -> Result<Vec<LocatedError>, FixError> {
     let mut located = Vec::with_capacity(errors.len());
     for err in errors {
         if let Some((text, lines)) = sources.original(&err.at.file)?
@@ -286,7 +286,7 @@ fn locate_errors(sources: &mut Sources, errors: &[TypeError]) -> Result<Vec<Loca
 
 /// The edited files for a candidate set of changes, plus offset maps from original texts.
 struct Draft {
-    texts: BTreeMap<String, Option<String>>,
+    texts: BTreeMap<String, FileOverride>,
     spans: BTreeMap<String, Vec<Vec<Span>>>,
 }
 
@@ -302,12 +302,12 @@ impl Draft {
     }
 }
 
-fn build_draft(sources: &mut Sources, changes: &[Change], chosen: &[usize]) -> Result<Draft, String> {
-    let mut by_file: BTreeMap<&str, Vec<TextEdit>> = BTreeMap::new();
+fn build_draft(sources: &mut Sources, changes: &[Change], chosen: &[usize]) -> Result<Draft, FixError> {
+    let mut by_file: BTreeMap<&str, Vec<&TextEdit>> = BTreeMap::new();
     for &idx in chosen {
         if let Some(change) = changes.get(idx) {
             for edit in &change.edits {
-                by_file.entry(edit.file.as_str()).or_default().push(edit.clone());
+                by_file.entry(edit.file.as_str()).or_default().push(edit);
             }
         }
     }
@@ -320,13 +320,13 @@ fn build_draft(sources: &mut Sources, changes: &[Change], chosen: &[usize]) -> R
         let edited = apply_edits(original, file_edits);
         let emptied = has_no_code(&edited.text) && !has_no_code(original);
         spans.insert(file.to_owned(), edited.spans);
-        texts.insert(file.to_owned(), if emptied { None } else { Some(edited.text) });
+        texts.insert(file.to_owned(), if emptied { FileOverride::Delete } else { FileOverride::Replace(edited.text) });
     }
     Ok(Draft { texts, spans })
 }
 
 struct Verified {
-    texts: BTreeMap<String, Option<String>>,
+    texts: BTreeMap<String, FileOverride>,
     facts: ProgramFacts,
 }
 
@@ -341,7 +341,7 @@ struct Fixer<'a> {
 
 impl Fixer<'_> {
     /// Returns the subset of `candidates` that introduces no new TypeScript errors on top of `accepted`.
-    fn keep(&mut self, changes: &[Change], candidates: &[usize], accepted: &[usize]) -> Result<Vec<usize>, String> {
+    fn keep(&mut self, changes: &[Change], candidates: &[usize], accepted: &[usize]) -> Result<Vec<usize>, FixError> {
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
@@ -372,7 +372,7 @@ impl Fixer<'_> {
     }
 
     /// `None` when the candidate set introduces no new TypeScript errors, or `Some(reason)` with the first error.
-    fn verify(&mut self, changes: &[Change], chosen: &[usize], want_facts: bool) -> Result<Option<String>, String> {
+    fn verify(&mut self, changes: &[Change], chosen: &[usize], want_facts: bool) -> Result<Option<String>, FixError> {
         let draft = build_draft(self.sources, changes, chosen)?;
         let (facts, errors) = if want_facts {
             match tsuka_semantic::analyze_overlay_with_diagnostics(self.root, self.sem_options, &draft.texts) {
@@ -386,10 +386,7 @@ impl Fixer<'_> {
             }
         };
         if let Some(fresh) = self.first_fresh_error(&errors, &draft)? {
-            return Ok(Some(format!(
-                "{}:{}:{}: TS{}: {}",
-                fresh.at.file, fresh.at.line, fresh.at.column, fresh.code, fresh.message
-            )));
+            return Ok(Some(format!("{}: TS{}: {}", fresh.at, fresh.code, fresh.message)));
         }
         if let Some(facts) = facts {
             self.verified = Some(Verified { texts: draft.texts, facts });
@@ -401,7 +398,7 @@ impl Fixer<'_> {
         &mut self,
         errors: &'a [TypeError],
         draft: &Draft,
-    ) -> Result<Option<&'a TypeError>, String> {
+    ) -> Result<Option<&'a TypeError>, FixError> {
         let mut expected: BTreeMap<(&str, i32, usize), usize> = BTreeMap::new();
         for err in &self.existing {
             if let Some(at) = draft.map_offset(&err.file, err.offset) {
@@ -411,11 +408,11 @@ impl Fixer<'_> {
         let mut draft_lines: BTreeMap<&str, Lines> = BTreeMap::new();
         for err in errors {
             let offset = match draft.texts.get(&err.at.file) {
-                Some(Some(edited)) => {
+                Some(FileOverride::Replace(edited)) => {
                     let lines = draft_lines.entry(err.at.file.as_str()).or_insert_with(|| Lines::new(edited));
                     lines.offset(edited, err.at.line, err.at.column)
                 }
-                Some(None) => None,
+                Some(FileOverride::Delete) => None,
                 None => self
                     .sources
                     .original(&err.at.file)?
@@ -444,27 +441,33 @@ fn require_clean_tree(root: &Path) -> Result<(), String> {
         .args(["status", "--porcelain", "--untracked-files=no", "--", "."])
         .output()
         .map_err(|err| format!("cannot run git: {err}; pass --allow-dirty to fix anyway"))?;
-    let ignored = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["check-ignore", "-q", "."])
-        .status()
-        .is_ok_and(|status| status.success());
-    if !output.status.success() || ignored {
+    if !output.status.success() {
         return Err(format!(
             "git does not track {}, so the fixes could not be undone; pass --allow-dirty to fix anyway",
             root.display()
         ));
     }
     let changed = String::from_utf8_lossy(&output.stdout);
-    if changed.trim().is_empty() {
-        return Ok(());
+    if !changed.trim().is_empty() {
+        return Err(format!(
+            "the work tree has uncommitted changes; commit or stash them so the fixes can be reviewed apart, or pass \
+             --allow-dirty:\n{}",
+            changed.trim_end()
+        ));
     }
-    Err(format!(
-        "the work tree has uncommitted changes; commit or stash them so the fixes can be reviewed apart, or pass \
-         --allow-dirty:\n{}",
-        changed.trim_end()
-    ))
+    let tracked = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "--", "."])
+        .output()
+        .map_err(|err| format!("cannot run git: {err}; pass --allow-dirty to fix anyway"))?;
+    if !tracked.status.success() || tracked.stdout.is_empty() {
+        return Err(format!(
+            "git does not track {}, so the fixes could not be undone; pass --allow-dirty to fix anyway",
+            root.display()
+        ));
+    }
+    Ok(())
 }
 
 /// The human-readable summary `tsuka fix` prints.
@@ -533,4 +536,16 @@ fn by_rule<'a>(rules: impl Iterator<Item = &'a str>) -> Vec<(&'a str, usize)> {
 
 fn counted(count: usize, noun: &str) -> String {
     if count == 1 { format!("1 {noun}") } else { format!("{count} {noun}s") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fix_order_names_only_known_rules() {
+        for &name in FIX_ORDER {
+            assert!(crate::rule(name).is_some(), "unknown rule in FIX_ORDER: {name}");
+        }
+    }
 }

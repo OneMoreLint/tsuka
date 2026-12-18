@@ -2,14 +2,23 @@ use std::collections::BTreeMap;
 
 use tsuka_semantic::facts::{Instantiation, Location, SymbolKey};
 
-use super::{list_locations, snippet};
-use crate::Finding;
+use super::{Check, OVERWIDE, key, list_locations, snippet};
 use crate::index::Index;
+use crate::{Finding, Profile, Rule};
+
+pub(super) const RULE: Rule = Rule {
+    name: "speculative-generic",
+    profile: Profile::Experimental,
+    category: OVERWIDE,
+    summary: "Type parameters that every use sets to the same type.",
+    check: Check(check),
+    checks_tests: false,
+};
 
 /// Fewer uses do not show that a type parameter never varies.
 const FEWEST_USES: usize = 3;
 
-pub fn check(index: &Index) -> Vec<Finding> {
+fn check(index: &Index<'_>) -> Vec<Finding> {
     let mut uses: BTreeMap<&SymbolKey, Vec<&Instantiation>> = BTreeMap::new();
     for file in &index.facts.files {
         for instantiation in &file.instantiations {
@@ -20,14 +29,18 @@ pub fn check(index: &Index) -> Vec<Finding> {
     let classes = index.classes.values().map(|class| (&class.key, &class.at, &class.type_params));
     let interfaces = index.interfaces.values().map(|interface| (&interface.key, &interface.at, &interface.type_params));
     let mut findings = Vec::new();
-    for (key, at, params) in functions.chain(classes).chain(interfaces) {
+    for (symbol, at, params) in functions.chain(classes).chain(interfaces) {
         // A generic passed around as a value is instantiated where it is called, out of sight.
-        if params.is_empty() || index.is_public(key) || index.used_as_value(key) {
+        if params.is_empty() || index.is_public(symbol) || index.used_as_value(symbol) {
             continue;
         }
-        let Some(uses) =
-            uses.get(key).filter(|uses| uses.len() >= FEWEST_USES && uses.iter().any(|used| !index.in_test(&used.at)))
+        let Some(uses) = uses
+            .get(symbol)
+            .filter(|uses| uses.len() >= FEWEST_USES && uses.iter().any(|used| !index.in_test(&used.at)))
         else {
+            continue;
+        };
+        let Some((&first_use, rest)) = uses.split_first() else {
             continue;
         };
         let any_explicit = uses.iter().any(|used| used.explicit);
@@ -37,23 +50,24 @@ pub fn check(index: &Index) -> Vec<Finding> {
             if !param.constrained && !param.has_default && !any_explicit {
                 continue;
             }
-            let Some(Some(first)) = uses[0].args.get(position) else {
+            let first_arg = first_use.args.get(position);
+            let Some(Some(first)) = first_arg else {
                 continue;
             };
-            if uses.iter().all(|used| used.args.get(position) == uses[0].args.get(position)) {
-                findings.push(report(key, at, &param.name, &first.shown, uses));
+            if rest.iter().all(|used| used.args.get(position) == first_arg) {
+                findings.push(report(symbol, at, &param.name, &first.shown, uses));
             }
         }
     }
     findings
 }
 
-fn report(key: &SymbolKey, at: &Location, param: &str, argument: &str, uses: &[&Instantiation]) -> Finding {
-    let name = &key.name;
+fn report(symbol: &SymbolKey, at: &Location, param: &str, argument: &str, uses: &[&Instantiation]) -> Finding {
+    let name = &symbol.name;
     let shown = snippet(argument, 60);
     Finding {
-        rule: &super::SPECULATIVE_GENERIC,
-        key: super::key(&key.file, &format!("{name}<{param}>")),
+        rule: &RULE,
+        key: key(&symbol.file, format_args!("{name}<{param}>")),
         at: at.clone(),
         message: format!("type parameter `{param}` of `{name}` is `{shown}` in every use"),
         evidence: vec![

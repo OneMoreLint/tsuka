@@ -104,10 +104,14 @@ fn changes(base: &str, variant: &str) -> String {
     }
     let mut changes = String::new();
     for (line, &n) in count.iter().filter(|(_, n)| **n < 0) {
-        changes += &format!("- {line}\n").repeat(n.unsigned_abs() as usize);
+        for _ in 0..n.unsigned_abs() {
+            let _ = writeln!(changes, "- {line}");
+        }
     }
     for (line, &n) in count.iter().filter(|(_, n)| **n > 0) {
-        changes += &format!("+ {line}\n").repeat(n.unsigned_abs() as usize);
+        for _ in 0..n.unsigned_abs() {
+            let _ = writeln!(changes, "+ {line}");
+        }
     }
     changes
 }

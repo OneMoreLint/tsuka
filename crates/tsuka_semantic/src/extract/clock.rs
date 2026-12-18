@@ -1,7 +1,7 @@
 use tsrs_ast::{self as ast, Kind, Node, Symbol};
 use tsrs_core::P;
 
-use super::{Extractor, declared_in_libs, string_literal};
+use super::{Extractor, declared_in_libs, member_or_ident, owner_name, static_member_names, string_literal};
 use crate::facts::ClockRead;
 
 const WIDE_MARGIN_MS: f64 = 10_000.0;
@@ -12,8 +12,7 @@ impl Extractor<'_> {
         let Some(callee) = call.expression().map(ast::skip_parentheses) else {
             return;
         };
-        let name = if callee.kind() == Kind::PropertyAccessExpression { callee.name() } else { Some(callee) };
-        let Some(name) = name.filter(|name| name.kind() == Kind::Identifier) else {
+        let Some(name) = member_or_ident(callee).filter(|name| name.kind() == Kind::Identifier) else {
             return;
         };
         match name.text() {
@@ -68,7 +67,7 @@ fn spies_on_date_now(call: P<Node>) -> bool {
         return false;
     };
     let object = ast::skip_parentheses(*object);
-    object.kind() == Kind::Identifier && object.text() == "Date" && string_literal(*method).as_deref() == Some("now")
+    object.kind() == Kind::Identifier && object.text() == "Date" && string_literal(*method) == Some("now")
 }
 
 /// `Date.now()` used to build unique string IDs, construct a `new Date(...)` fixture, populate an object-literal
@@ -92,18 +91,10 @@ fn benign_date_now(call: P<Node>) -> bool {
             }
             Kind::CallExpression => {
                 let callee = parent.expression().map(ast::skip_parentheses);
-                if !narrow_offset && callee.is_some_and(|c| c.kind() == Kind::Identifier && c.text() == "String") {
+                if !narrow_offset && callee.is_some_and(is_string_call) {
                     return true;
                 }
-                if !narrow_offset
-                    && callee.is_some_and(|c| {
-                        c.kind() == Kind::PropertyAccessExpression
-                            && c.expression()
-                                .map(ast::skip_parentheses)
-                                .is_some_and(|obj| obj.kind() == Kind::Identifier && obj.text() == "Math")
-                            && c.name().is_some_and(|name| matches!(name.text(), "floor" | "round" | "trunc"))
-                    })
-                {
+                if !narrow_offset && callee.is_some_and(is_math_rounding_call) {
                     node = parent;
                     continue;
                 }
@@ -150,13 +141,32 @@ fn benign_date_now(call: P<Node>) -> bool {
     false
 }
 
+fn is_string_call(callee: P<Node>) -> bool {
+    callee.kind() == Kind::Identifier && callee.text() == "String"
+}
+
+fn is_math_rounding_call(callee: P<Node>) -> bool {
+    matches!(static_member_names(callee), Some(("Math", "floor" | "round" | "trunc")))
+}
+
 fn const_number(node: P<Node>) -> Option<f64> {
+    const_number_capped(node, 0)
+}
+
+fn const_number_capped(node: P<Node>, depth: u32) -> Option<f64> {
+    const MAX_DEPTH: u32 = 32;
+    if depth > MAX_DEPTH {
+        return None;
+    }
     let node = ast::skip_parentheses(node);
     match node.kind() {
-        Kind::NumericLiteral => node.text().replace('_', "").parse::<f64>().ok(),
+        Kind::NumericLiteral => {
+            let text = node.text();
+            if text.contains('_') { text.replace('_', "").parse().ok() } else { text.parse().ok() }
+        }
         Kind::PrefixUnaryExpression => {
             let data = node.as_prefix_unary_expression();
-            let value = const_number(data.operand)?;
+            let value = const_number_capped(data.operand, depth + 1)?;
             match data.operator {
                 Kind::MinusToken => Some(-value),
                 Kind::PlusToken => Some(value),
@@ -165,8 +175,8 @@ fn const_number(node: P<Node>) -> Option<f64> {
         }
         Kind::BinaryExpression => {
             let data = node.as_binary_expression();
-            let left = const_number(data.left)?;
-            let right = const_number(data.right.get())?;
+            let left = const_number_capped(data.left, depth + 1)?;
+            let right = const_number_capped(data.right.get(), depth + 1)?;
             match data.operator_token.kind() {
                 Kind::AsteriskToken => Some(left * right),
                 Kind::SlashToken if right != 0.0 => Some(left / right),
@@ -201,24 +211,8 @@ fn is_hang_guard_callback(node: P<Node>) -> bool {
 fn inside_promise_race(node: P<Node>) -> bool {
     std::iter::successors(node.parent(), |node| node.parent()).any(|ancestor| {
         ancestor.kind() == Kind::CallExpression
-            && ancestor.expression().map(ast::skip_parentheses).is_some_and(|callee| {
-                callee.kind() == Kind::PropertyAccessExpression
-                    && callee.name().is_some_and(|name| name.text() == "race")
-                    && callee
-                        .expression()
-                        .map(ast::skip_parentheses)
-                        .is_some_and(|object| object.kind() == Kind::Identifier && object.text() == "Promise")
-            })
+            && ancestor.expression().and_then(static_member_names) == Some(("Promise", "race"))
     })
-}
-
-/// The interface or class that declares a member.
-fn owner_name(symbol: P<Symbol>) -> Option<&'static str> {
-    let owner = symbol.declarations().first()?.parent()?;
-    if !matches!(owner.kind(), Kind::InterfaceDeclaration | Kind::ClassDeclaration) {
-        return None;
-    }
-    owner.name().map(|name| name.text())
 }
 
 /// `it` in `it(...)`, `it.only(...)` and `it.each(rows)(...)`.

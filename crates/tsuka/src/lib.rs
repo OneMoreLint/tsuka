@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod fix;
 mod graph;
 mod index;
@@ -7,10 +9,11 @@ mod suppress;
 
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub use rules::{RULES, rule};
 pub use tsuka_semantic::Error;
-use tsuka_semantic::facts::{Location, ProgramFacts};
+use tsuka_semantic::facts::{FileKind, Location, ProgramFacts};
 
 use crate::index::Index;
 
@@ -42,7 +45,10 @@ impl Profile {
 
     /// Findings of the `slop` rules are errors; the others are warnings.
     pub(crate) fn severity(self) -> Severity {
-        if self == Profile::Slop { Severity::Error } else { Severity::Warning }
+        match self {
+            Profile::Slop => Severity::Error,
+            Profile::Architecture | Profile::Experimental => Severity::Warning,
+        }
     }
 }
 
@@ -53,7 +59,7 @@ pub(crate) enum Severity {
 }
 
 impl Severity {
-    pub fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Severity::Error => "error",
             Severity::Warning => "warning",
@@ -61,13 +67,15 @@ impl Severity {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct Rule {
     pub name: &'static str,
     pub profile: Profile,
     pub category: &'static str,
     pub summary: &'static str,
+    pub(crate) check: rules::Check,
+    pub(crate) checks_tests: bool,
 }
 
 impl Rule {
@@ -117,15 +125,8 @@ impl Finding {
 pub struct Note {
     pub at: Location,
     pub message: String,
-    /// The comment span of an unused suppression whose named rules all ran, so `tsuka fix` can remove it.
-    pub(crate) unused_directive: Option<Location>,
-}
-
-impl Note {
-    /// Whether `tsuka fix` can remove the unused suppression this note reports.
-    pub(crate) fn fixable(&self) -> bool {
-        self.unused_directive.is_some()
-    }
+    /// Whether this note reports an unused suppression whose named rules all ran, so `tsuka fix` can remove `at`.
+    pub(crate) removable_directive: bool,
 }
 
 #[derive(Debug, Default)]
@@ -144,7 +145,7 @@ impl Outcome {
         }
         let before = self.findings.len();
         self.findings.retain(|finding| !accepted.contains(&finding.fingerprint()));
-        self.baselined = before - self.findings.len();
+        self.baselined += before - self.findings.len();
     }
 }
 
@@ -171,22 +172,23 @@ pub fn check(root: &Path, options: &Options) -> Result<Outcome, Error> {
 
 pub(crate) fn evaluate(facts: &ProgramFacts, options: &Options) -> Outcome {
     let index = Index::new(facts);
-    let excluded_path = |path: &str| options.exclude_paths.iter().any(|glob| glob_match(glob, path));
+    let exclude_globs: Vec<Vec<&str>> =
+        options.exclude_paths.iter().map(|glob| glob.trim_start_matches("./").split('/').collect()).collect();
+    let excluded_path = |path: &str| exclude_globs.iter().any(|glob| glob_segments_match(glob, path));
     // Facts from tests, support files and generated code inform the rules, but only the test rules check tests,
     // and nothing checks generated or support code (stories, fixtures, mocks, benchmarks, examples).
     let excluded: BTreeSet<&str> = facts
         .files
         .iter()
-        .filter(|file| file.generated || file.support || excluded_path(&file.path))
+        .filter(|file| matches!(file.kind, FileKind::Generated | FileKind::Support) || excluded_path(&file.path))
         .map(|file| file.path.as_str())
         .collect();
     let active: Vec<rules::Check> =
-        rules::CHECKS.iter().filter(|(rule, _)| options.rules.contains(rule.name)).map(|(_, check)| *check).collect();
-    let mut findings: Vec<Finding> = run_rules(&active, &index)
+        RULES.iter().filter(|rule| options.rules.contains(rule.name)).map(|rule| rule.check).collect();
+    let mut findings: Vec<Finding> = run_rules(&active, &index, options.checkers)
         .into_iter()
         .filter(|finding| {
-            !excluded.contains(finding.at.file.as_str())
-                && (!index.in_test(&finding.at) || rules::TEST_RULES.contains(&finding.rule.name))
+            !excluded.contains(finding.at.file.as_str()) && (!index.in_test(&finding.at) || finding.rule.checks_tests)
         })
         .collect();
     findings.sort_by(|a, b| (&a.at, a.rule.name, &a.message).cmp(&(&b.at, b.rule.name, &b.message)));
@@ -195,43 +197,133 @@ pub(crate) fn evaluate(facts: &ProgramFacts, options: &Options) -> Outcome {
     suppress::apply(findings, directives, &options.rules)
 }
 
-fn run_rules(active: &[rules::Check], index: &Index<'_>) -> Vec<Finding> {
-    match active {
-        [] => Vec::new(),
-        [only] => only(index),
-        [first, rest @ ..] => std::thread::scope(|scope| {
-            let handles: Vec<_> = rest.iter().map(|&check| scope.spawn(move || check(index))).collect();
-            let mut findings = first(index);
-            for handle in handles {
-                findings.extend(handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)));
-            }
-            findings
-        }),
+fn run_rules(active: &[rules::Check], index: &Index<'_>, checkers: Option<usize>) -> Vec<Finding> {
+    if active.is_empty() {
+        return Vec::new();
     }
+    let threads = checkers
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get))
+        .clamp(1, active.len());
+    if threads == 1 {
+        return active.iter().flat_map(|check| (check.0)(index)).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let worker = || {
+        let mut out = Vec::new();
+        loop {
+            let slot = next.fetch_add(1, Ordering::Relaxed);
+            let Some(check) = active.get(slot) else {
+                break;
+            };
+            out.push((slot, (check.0)(index)));
+        }
+        out
+    };
+    let mut slots: Vec<Vec<Finding>> = (0..active.len()).map(|_| Vec::new()).collect();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (1..threads).map(|_| scope.spawn(worker)).collect();
+        for (slot, findings) in worker() {
+            if let Some(dest) = slots.get_mut(slot) {
+                *dest = findings;
+            }
+        }
+        for handle in handles {
+            let batch = handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            for (slot, findings) in batch {
+                if let Some(dest) = slots.get_mut(slot) {
+                    *dest = findings;
+                }
+            }
+        }
+    });
+    slots.into_iter().flatten().collect()
 }
 
-/// Matches a `/`-separated path against a glob: `*` and `?` stay within one segment, `**` spans any number of them.
+/// Matches a `/`-separated path against a pre-split glob: `*` and `?` stay within one segment, `**` spans any
+/// number of them.
+fn glob_segments_match(glob: &[&str], path: &str) -> bool {
+    fn next_segment(rem: Option<&str>) -> Option<(&str, Option<&str>)> {
+        let s = rem?;
+        match s.split_once('/') {
+            Some((head, tail)) => Some((head, Some(tail))),
+            None => Some((s, None)),
+        }
+    }
+    fn segment_match(pattern: &str, text: &str) -> bool {
+        let mut pat = pattern.chars();
+        let mut txt = text.chars();
+        let mut star: Option<(&str, &str)> = None;
+        loop {
+            match (pat.clone().next(), txt.clone().next()) {
+                (Some('*'), _) => {
+                    pat.next();
+                    star = Some((pat.as_str(), txt.as_str()));
+                }
+                (Some('?'), Some(_)) => {
+                    pat.next();
+                    txt.next();
+                }
+                (Some(pc), Some(tc)) if pc == tc => {
+                    pat.next();
+                    txt.next();
+                }
+                (None, None) => return true,
+                _ => {
+                    let Some((star_pat, star_txt)) = star else {
+                        return false;
+                    };
+                    let mut next_txt = star_txt.chars();
+                    if next_txt.next().is_none() {
+                        return false;
+                    }
+                    pat = star_pat.chars();
+                    txt = next_txt;
+                    star = Some((star_pat, txt.as_str()));
+                }
+            }
+        }
+    }
+
+    let mut gi = 0;
+    let mut rem = Some(path);
+    let mut star: Option<(usize, Option<&str>)> = None;
+    while rem.is_some() {
+        if glob.get(gi) == Some(&"**") {
+            gi += 1;
+            star = Some((gi, rem));
+        } else if let (Some(&pat), Some((seg, next_rem))) = (glob.get(gi), next_segment(rem))
+            && segment_match(pat, seg)
+        {
+            gi += 1;
+            rem = next_rem;
+        } else if let Some((star_gi, star_rem)) = star
+            && let Some((_, next_star_rem)) = next_segment(star_rem)
+        {
+            gi = star_gi;
+            rem = next_star_rem;
+            star = Some((star_gi, next_star_rem));
+        } else {
+            return false;
+        }
+    }
+    while glob.get(gi) == Some(&"**") {
+        gi += 1;
+    }
+    gi == glob.len()
+}
+
+pub(crate) fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
+    text.as_bytes().get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
+pub(crate) fn ends_with_ignore_ascii_case(text: &str, suffix: &str) -> bool {
+    text.len() >= suffix.len() && text.as_bytes()[text.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+#[cfg(test)]
 fn glob_match(glob: &str, path: &str) -> bool {
-    fn segments(glob: &[&str], path: &[&str]) -> bool {
-        match glob.split_first() {
-            None => path.is_empty(),
-            Some((&"**", rest)) => (0..=path.len()).any(|skip| segments(rest, &path[skip..])),
-            Some((first, rest)) => path
-                .split_first()
-                .is_some_and(|(segment, tail)| chars(first.as_bytes(), segment.as_bytes()) && segments(rest, tail)),
-        }
-    }
-    fn chars(glob: &[u8], text: &[u8]) -> bool {
-        match glob.split_first() {
-            None => text.is_empty(),
-            Some((b'*', rest)) => (0..=text.len()).any(|skip| chars(rest, &text[skip..])),
-            Some((b'?', rest)) => !text.is_empty() && chars(rest, &text[1..]),
-            Some((byte, rest)) => text.first() == Some(byte) && chars(rest, &text[1..]),
-        }
-    }
     let glob: Vec<&str> = glob.trim_start_matches("./").split('/').collect();
-    let path: Vec<&str> = path.split('/').collect();
-    segments(&glob, &path)
+    glob_segments_match(&glob, path)
 }
 
 #[cfg(test)]
@@ -241,9 +333,30 @@ mod tests {
     #[test]
     fn globs_match_segments() {
         assert!(glob_match("src/legacy/**", "src/legacy/a/b.ts"));
+        assert!(glob_match("src/legacy/**", "src/legacy"));
         assert!(glob_match("**/*.gen.ts", "src/api/client.gen.ts"));
+        assert!(glob_match("**/*.gen.ts", "src/client.gen.ts"));
         assert!(glob_match("**/*.gen.ts", "client.gen.ts"));
         assert!(!glob_match("src/*.ts", "src/a/b.ts"));
         assert!(glob_match("src/?.ts", "src/a.ts"));
+        assert!(glob_match("./src/*.ts", "src/a.ts"));
+        assert!(glob_match("././src/*.ts", "src/a.ts"));
+    }
+
+    #[test]
+    fn glob_question_matches_single_utf8_char() {
+        assert!(glob_match("?.ts", "é.ts"));
+        assert!(!glob_match("??.ts", "é.ts"));
+        assert!(glob_match("src/?.ts", "src/日.ts"));
+        assert!(!glob_match("src/???.ts", "src/日.ts"));
+    }
+
+    #[test]
+    fn glob_avoids_exponential_backtracking() {
+        let long_a = "a".repeat(64);
+        assert!(!glob_match("*a*a*a*a*a*a*a*a*b", &long_a));
+        let deep = vec!["dir"; 64].join("/");
+        assert!(!glob_match("**/**/**/**/**/x", &deep));
+        assert!(glob_match("**/**/**/**/**/dir", &deep));
     }
 }

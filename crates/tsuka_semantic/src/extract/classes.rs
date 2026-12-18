@@ -1,12 +1,20 @@
-use tsrs_ast::{self as ast, Kind, ModifierFlags, Node, NodeFlags};
+use std::borrow::Cow;
+
+use tsrs_ast::{self as ast, Kind, ModifierFlags, Node, NodeFlags, Symbol};
 use tsrs_checker::Type;
 use tsrs_core::P;
 
 use super::refs::COLLECTIONS;
-use super::{Extractor, declared_in_libs, string_literal};
+use super::{Extractor, declared_in_libs, is_equality, string_literal, stubs, types};
 use crate::facts::{
-    Class, ImplementsEntry, Interface, Member, MemberKind, MethodForward, SharedObject, SymbolKey, Variable,
+    Class, ImplementsEntry, Interface, Member, MemberKind, MethodForward, SharedObject, SymbolKey, Variable, Visibility,
 };
+
+#[derive(Clone, Copy)]
+enum MemberOwner<'a> {
+    Interface,
+    Class { node: P<Node>, key: &'a SymbolKey },
+}
 
 impl Extractor<'_> {
     pub(super) fn class(&mut self, class: P<Node>) {
@@ -14,45 +22,14 @@ impl Extractor<'_> {
             return;
         };
         let (error, error_names, members) = if self.is_production() {
-            let declared = self.checker.get_declared_type_of_symbol_exported(symbol);
-            let mut supertypes = self.checker.get_base_types_exported(declared).to_vec();
-            if let Some(clause) = ast::get_heritage_clause(class, Kind::ImplementsKeyword) {
-                for &implemented in clause.as_heritage_clause().types().nodes() {
-                    supertypes.push(self.checker.get_type_from_type_node_exported(implemented));
-                }
-            }
-
-            let mut members = Vec::new();
-            for &member in class.members() {
-                let kind = match member.kind() {
-                    Kind::PropertyDeclaration if !ast::has_syntactic_modifier(member, ModifierFlags::Ambient) => {
-                        MemberKind::Field
-                    }
-                    Kind::MethodDeclaration => MemberKind::Method,
-                    Kind::GetAccessor | Kind::SetAccessor => MemberKind::Accessor,
-                    Kind::Constructor => {
-                        for &param in member.parameters() {
-                            if ast::is_parameter_property_declaration(param, member) {
-                                members.extend(self.member(param, MemberKind::Field, &supertypes, Some((class, &key))));
-                            }
-                        }
-                        continue;
-                    }
-                    _ => continue,
-                };
-                members.extend(self.member(member, kind, &supertypes, Some((class, &key))));
-            }
-
-            let error = self.extends_error(declared, 0);
-            let error_names = if error { assigned_names(class) } else { Vec::new() };
-            (error, error_names, members)
+            self.class_production_facts(class, symbol, &key)
         } else {
             (false, Vec::new(), Vec::new())
         };
         let extends = self.extends(class).into_iter().next();
         let implements = self.implements_entries(class);
         self.facts.classes.push(Class {
-            at: self.loc(class.name().unwrap_or(class)),
+            at: self.name_loc(class),
             key,
             is_abstract: ast::has_syntactic_modifier(class, ModifierFlags::Abstract),
             module_level: class.parent().is_some_and(|parent| parent.kind() == Kind::SourceFile),
@@ -61,9 +38,55 @@ impl Extractor<'_> {
             error,
             decorated: ast::has_decorators(class),
             error_names,
-            type_params: self.type_params(class),
+            type_params: types::type_params(class),
             members,
         });
+    }
+
+    fn class_production_facts(
+        &mut self,
+        class: P<Node>,
+        symbol: P<Symbol>,
+        key: &SymbolKey,
+    ) -> (bool, Vec<String>, Vec<Member>) {
+        let declared = self.checker.get_declared_type_of_symbol_exported(symbol);
+        let base_types = self.checker.get_base_types_exported(declared);
+        let supertypes: Cow<'_, [P<Type>]> =
+            if let Some(clause) = ast::get_heritage_clause(class, Kind::ImplementsKeyword) {
+                let mut all = base_types.to_vec();
+                for &implemented in clause.as_heritage_clause().types().nodes() {
+                    all.push(self.checker.get_type_from_type_node_exported(implemented));
+                }
+                Cow::Owned(all)
+            } else {
+                Cow::Borrowed(base_types)
+            };
+
+        let owner = MemberOwner::Class { node: class, key };
+        let mut members = Vec::new();
+        for &member in class.members() {
+            let kind = match member.kind() {
+                Kind::PropertyDeclaration if !ast::has_syntactic_modifier(member, ModifierFlags::Ambient) => {
+                    MemberKind::Field
+                }
+                Kind::MethodDeclaration => MemberKind::Method,
+                Kind::GetAccessor | Kind::SetAccessor => MemberKind::Accessor,
+                Kind::Constructor => {
+                    for &param in member.parameters() {
+                        if ast::is_parameter_property_declaration(param, member) {
+                            members.extend(self.member(param, MemberKind::Field, &supertypes, owner));
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            members.extend(self.member(member, kind, &supertypes, owner));
+        }
+
+        let error = self.extends_error(declared, 0);
+        let error_names = if error { assigned_names(class) } else { Vec::new() };
+        (error, error_names, members)
     }
 
     pub(super) fn interface(&mut self, interface: P<Node>) {
@@ -77,7 +100,7 @@ impl Extractor<'_> {
             return;
         };
         let declared = self.checker.get_declared_type_of_symbol_exported(symbol);
-        let supertypes = self.checker.get_base_types_exported(declared).to_vec();
+        let supertypes = self.checker.get_base_types_exported(declared);
         let mut members = Vec::new();
         let mut callable = false;
         for &member in interface.members() {
@@ -90,16 +113,16 @@ impl Extractor<'_> {
                     continue;
                 }
             };
-            members.extend(self.member(member, kind, &supertypes, None));
+            members.extend(self.member(member, kind, supertypes, MemberOwner::Interface));
         }
         let extends = self.extends(interface);
         self.facts.interfaces.push(Interface {
-            at: self.loc(interface.name().unwrap_or(interface)),
+            at: self.name_loc(interface),
             decl_extent: self.loc(interface),
             key,
             extends,
             callable,
-            type_params: self.type_params(interface),
+            type_params: types::type_params(interface),
             members,
         });
     }
@@ -122,7 +145,7 @@ impl Extractor<'_> {
         };
         let clause_loc = self.loc(clause);
         let types = clause.as_heritage_clause().types().nodes();
-        let clause_len = types.len();
+        let sole_in_clause = types.len() == 1;
         let mut entries = Vec::new();
         for &named in types {
             if let Some(target) = self.heritage_target(named) {
@@ -130,7 +153,7 @@ impl Extractor<'_> {
                     target,
                     clause: clause_loc.clone(),
                     entry: self.loc(named),
-                    clause_len,
+                    sole_in_clause,
                 });
             }
         }
@@ -142,8 +165,7 @@ impl Extractor<'_> {
             Kind::TypeReference => Some(named.as_type_reference_node().type_name),
             _ => named.expression(),
         };
-        let declared =
-            name.and_then(|name| self.resolve(name)).and_then(|symbol| symbol.declarations().first().copied())?;
+        let declared = name.and_then(|name| self.resolve_decl(name))?;
         self.decl_key(declared)
     }
 
@@ -152,13 +174,18 @@ impl Extractor<'_> {
         member: P<Node>,
         kind: MemberKind,
         supertypes: &[P<Type>],
-        owner_class: Option<(P<Node>, &SymbolKey)>,
+        owner: MemberOwner<'_>,
     ) -> Option<Member> {
         let name = member.name().filter(|name| name.kind() != Kind::ComputedPropertyName)?;
         let key = self.decl_key(member)?;
-        let is_private =
-            name.kind() == Kind::PrivateIdentifier || ast::has_syntactic_modifier(member, ModifierFlags::Private);
-        let is_protected = ast::has_syntactic_modifier(member, ModifierFlags::Protected);
+        let visibility =
+            if name.kind() == Kind::PrivateIdentifier || ast::has_syntactic_modifier(member, ModifierFlags::Private) {
+                Visibility::Private
+            } else if ast::has_syntactic_modifier(member, ModifierFlags::Protected) {
+                Visibility::Protected
+            } else {
+                Visibility::Public
+            };
         let is_static = ast::has_syntactic_modifier(member, ModifierFlags::Static);
         let decorated = ast::has_decorators(member);
         let text = ast::get_property_name_for_property_name_node(name);
@@ -169,17 +196,16 @@ impl Extractor<'_> {
             MemberKind::Field => None,
         };
         if kind == MemberKind::Method
-            && let Some((cls, cls_key)) = owner_class
+            && let MemberOwner::Class { node: cls, key: cls_key } = owner
         {
-            self.stub(member, member, super::stubs::StubOwner::Method { class: cls, key: cls_key.clone(), inherited });
+            self.stub(member, member, stubs::StubOwner::Method { class: cls, key: cls_key.clone(), inherited });
         }
         let delegates_to = if kind == MemberKind::Method
-            && !is_private
-            && !is_protected
+            && visibility == Visibility::Public
             && !is_static
             && !decorated
             && !ast::has_syntactic_modifier(member, ModifierFlags::Abstract)
-            && let Some((_, cls_key)) = owner_class
+            && let MemberOwner::Class { key: cls_key, .. } = owner
         {
             self.method_forward(cls_key, member)
         } else {
@@ -192,8 +218,7 @@ impl Extractor<'_> {
             key,
             at: self.loc(name),
             kind,
-            is_private,
-            is_protected,
+            visibility,
             is_static,
             decorated,
             inherited,
@@ -219,18 +244,18 @@ impl Extractor<'_> {
         let target_method_node = callee.name()?;
         let field_access = ast::skip_parentheses(callee.expression()?);
         if field_access.kind() != Kind::PropertyAccessExpression
-            || !field_access.expression().is_some_and(|obj| ast::skip_parentheses(obj).kind() == Kind::ThisKeyword)
+            || field_access.expression().is_none_or(|obj| ast::skip_parentheses(obj).kind() != Kind::ThisKeyword)
         {
             return None;
         }
         let field_name = field_access.name()?;
-        let field_decl = self.resolve(field_name)?.declarations().first().copied()?;
+        let field_decl = self.resolve_decl(field_name)?;
         let field_owner = ast::get_containing_class(field_decl).and_then(|c| self.decl_key(c))?;
         if &field_owner != class_key {
             return None;
         }
         let field = self.decl_key(field_decl)?;
-        let target_decl = self.resolve(target_method_node)?.declarations().first().copied()?;
+        let target_decl = self.resolve_decl(target_method_node)?;
         let owner_node = target_decl
             .parent()
             .filter(|parent| matches!(parent.kind(), Kind::ClassDeclaration | Kind::InterfaceDeclaration))?;
@@ -247,7 +272,7 @@ impl Extractor<'_> {
         if depth > 32 {
             return false;
         }
-        for base in self.checker.get_base_types_exported(class).to_vec() {
+        for &base in self.checker.get_base_types_exported(class) {
             let Some(symbol) = base.symbol() else {
                 continue;
             };
@@ -309,6 +334,12 @@ impl Extractor<'_> {
             self.facts.shared_objects.push(SharedObject { key, at, properties });
         }
     }
+
+    pub(super) fn name_compare(&mut self, node: P<Node>) {
+        if let Some(name) = compared_name(node) {
+            self.facts.name_compares.push(name.to_owned());
+        }
+    }
 }
 
 /// `new Map()` and the like.
@@ -326,17 +357,17 @@ fn returns_field(method: P<Node>) -> Option<String> {
     if statement.kind() != Kind::ReturnStatement {
         return None;
     }
-    this_member(ast::skip_parentheses(statement.expression()?))
+    this_member(ast::skip_parentheses(statement.expression()?)).map(str::to_owned)
 }
 
 /// The name of the member that `this.name` reads.
-fn this_member(node: P<Node>) -> Option<String> {
+fn this_member(node: P<Node>) -> Option<&'static str> {
     let on_this = node.kind() == Kind::PropertyAccessExpression
         && node.expression().is_some_and(|object| object.kind() == Kind::ThisKeyword);
     if !on_this {
         return None;
     }
-    node.name().map(|name| name.text().to_string())
+    node.name().map(|name| name.text())
 }
 
 /// String literals that a class assigns to `name`, in a property initializer or in its constructor.
@@ -349,11 +380,11 @@ fn assigned_names(class: P<Node>) -> Vec<String> {
                     matches!(name.kind(), Kind::Identifier | Kind::StringLiteral) && name.text() == "name"
                 }) =>
             {
-                names.extend(member.initializer().and_then(string_literal));
+                names.extend(member.initializer().and_then(string_literal).map(str::to_owned));
             }
             Kind::Constructor => {
                 let statements = member.body().map_or(&[][..], |body| body.statements());
-                names.extend(statements.iter().filter_map(|&statement| assigned_name(statement)));
+                names.extend(statements.iter().filter_map(|&statement| assigned_name(statement).map(str::to_owned)));
             }
             _ => {}
         }
@@ -362,14 +393,42 @@ fn assigned_names(class: P<Node>) -> Vec<String> {
 }
 
 /// The string literal in a `this.name = "..."` statement.
-fn assigned_name(statement: P<Node>) -> Option<String> {
+fn assigned_name(statement: P<Node>) -> Option<&'static str> {
     if statement.kind() != Kind::ExpressionStatement {
         return None;
     }
     let assignment = statement.expression().filter(|assignment| assignment.kind() == Kind::BinaryExpression)?;
     let data = assignment.as_binary_expression();
-    if data.operator_token.kind() != Kind::EqualsToken || this_member(data.left).as_deref() != Some("name") {
+    if data.operator_token.kind() != Kind::EqualsToken || this_member(data.left) != Some("name") {
         return None;
     }
     string_literal(data.right.get())
+}
+
+/// The string literal that `node` compares some value's `name` with: `error.name === "NotFound"`, or a `case` of
+/// a `switch (error.name)`.
+fn compared_name(node: P<Node>) -> Option<&'static str> {
+    let reads_name = |node: P<Node>| {
+        let node = ast::skip_parentheses(node);
+        node.kind() == Kind::PropertyAccessExpression && node.name().is_some_and(|name| name.text() == "name")
+    };
+    if node.kind() == Kind::CaseClause {
+        let switch = node.parent()?.parent()?;
+        if !switch.expression().is_some_and(reads_name) {
+            return None;
+        }
+        return node.expression().and_then(string_literal);
+    }
+    let data = node.as_binary_expression();
+    if !is_equality(data.operator_token.kind()) {
+        return None;
+    }
+    let (left, right) = (data.left, data.right.get());
+    if reads_name(left) {
+        string_literal(right)
+    } else if reads_name(right) {
+        string_literal(left)
+    } else {
+        None
+    }
 }

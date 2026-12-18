@@ -1,10 +1,19 @@
 use tsuka_semantic::facts::{Class, Location, MemberKind, RefKind, SharedObject, SymbolKey};
 
-use super::{key, list_locations, list_names};
-use crate::Finding;
+use super::{Check, STATE, key, list_locations, list_names};
 use crate::index::Index;
+use crate::{Finding, Profile, Rule};
 
-pub fn check(index: &Index) -> Vec<Finding> {
+pub(super) const RULE: Rule = Rule {
+    name: "field-leak",
+    profile: Profile::Architecture,
+    category: STATE,
+    summary: "Class fields and exported objects that other modules change.",
+    check: Check(check),
+    checks_tests: false,
+};
+
+fn check(index: &Index<'_>) -> Vec<Finding> {
     let mut findings = Vec::new();
     for class in index.classes.values() {
         findings.extend(class_leaks(index, class));
@@ -16,7 +25,7 @@ pub fn check(index: &Index) -> Vec<Finding> {
 }
 
 /// An exported object, array or collection that other modules change, itself or through its properties.
-fn shared_object_leak(index: &Index, shared: &SharedObject) -> Option<Finding> {
+fn shared_object_leak(index: &Index<'_>, shared: &SharedObject) -> Option<Finding> {
     if index.is_public(&shared.key) {
         return None;
     }
@@ -25,7 +34,7 @@ fn shared_object_leak(index: &Index, shared: &SharedObject) -> Option<Finding> {
         .iter()
         .flat_map(|key| index.refs_of(key))
         .copied()
-        .filter(|reference| reference.receiver.as_ref() == Some(&shared.key));
+        .filter(|reference| reference.write.as_deref().and_then(|w| w.receiver.as_ref()) == Some(&shared.key));
     let changes: Vec<&Location> = index
         .refs_of(&shared.key)
         .iter()
@@ -43,7 +52,7 @@ fn shared_object_leak(index: &Index, shared: &SharedObject) -> Option<Finding> {
     }
     let name = &shared.key.name;
     Some(Finding {
-        rule: &super::FIELD_LEAK,
+        rule: &RULE,
         key: key(&shared.key.file, name),
         at: shared.at.clone(),
         message: format!("`{name}` is changed from other modules"),
@@ -55,7 +64,7 @@ fn shared_object_leak(index: &Index, shared: &SharedObject) -> Option<Finding> {
             "make the changes through functions that `{}` exports, or pass the object to the code that changes it",
             shared.key.file
         ),
-        legit_if: "it is a registry that other modules fill in once, at startup".into(),
+        legit_if: "it is a registry that other modules fill in once, at startup".to_owned(),
         autofix: Vec::new(),
     })
 }
@@ -63,14 +72,17 @@ fn shared_object_leak(index: &Index, shared: &SharedObject) -> Option<Finding> {
 /// A class with methods whose fields code outside the class and its subclasses changes. A class without
 /// methods is a plain record. A decorated class or field belongs to a framework, an ORM or an observable store,
 /// that expects code to set it.
-fn class_leaks(index: &Index, class: &Class) -> Vec<Finding> {
+fn class_leaks(index: &Index<'_>, class: &Class) -> Vec<Finding> {
+    if class.decorated || index.is_public(&class.key) {
+        return Vec::new();
+    }
     let methods: Vec<&str> = class
         .members
         .iter()
         .filter(|member| member.kind == MemberKind::Method)
         .map(|member| member.key.name.as_str())
         .collect();
-    if methods.is_empty() || class.decorated || index.is_public(&class.key) {
+    if methods.is_empty() {
         return Vec::new();
     }
     let owner = &class.key.name;
@@ -86,8 +98,7 @@ fn class_leaks(index: &Index, class: &Class) -> Vec<Finding> {
             .filter(|reference| {
                 kinds.contains(&reference.kind)
                     && reference.at.file != class.key.file
-                    && !reference.fresh
-                    && !reference.mapped_receiver
+                    && !reference.write.as_deref().is_some_and(|w| w.fresh || w.mapped_receiver)
                     && !index.in_test(&reference.at)
                     && !inside(reference.from_class.as_ref())
                     && friends != Some(parent_dir(&reference.at.file))
@@ -138,8 +149,8 @@ fn class_leaks(index: &Index, class: &Class) -> Vec<Finding> {
         }
         evidence.push(format!("`{owner}` has methods that may rely on it: {}", list_names(methods.iter().copied())));
         findings.push(Finding {
-            rule: &super::FIELD_LEAK,
-            key: key(&field.key.file, &format!("{owner}.{name}")),
+            rule: &RULE,
+            key: key(&field.key.file, format_args!("{owner}.{name}")),
             at: field.at.clone(),
             message: format!("`{owner}.{name}` is changed from outside `{owner}`"),
             evidence,

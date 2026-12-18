@@ -1,12 +1,21 @@
 use tsuka_semantic::facts::{Call, Function, Location, NullCleanupKind, Param, RefKind, Returns};
 
-use super::invariant_argument::{self, label};
-use super::{key, list_locations, snippet};
-use crate::Finding;
+use super::invariant_argument::{self, ParamLabel};
+use super::{Check, OVERWIDE, key, list_locations, snippet};
 use crate::fix::FixOp;
 use crate::index::Index;
+use crate::{Finding, Profile, Rule};
 
-pub fn check(index: &Index) -> Vec<Finding> {
+pub(super) const RULE: Rule = Rule {
+    name: "overwide-contract",
+    profile: Profile::Slop,
+    category: OVERWIDE,
+    summary: "Parameters that admit `null` or `undefined` no call passes, and nullable returns that never return either.",
+    check: Check(check),
+    checks_tests: false,
+};
+
+fn check(index: &Index<'_>) -> Vec<Finding> {
     let mut findings = Vec::new();
     for function in index.functions.values() {
         if index.is_public(&function.key) {
@@ -45,9 +54,9 @@ pub fn check(index: &Index) -> Vec<Finding> {
     findings
 }
 
-fn param_finding(index: &Index, function: &Function, param: &Param, position: usize, calls: &[&Call]) -> Finding {
+fn param_finding(index: &Index<'_>, function: &Function, param: &Param, position: usize, calls: &[&Call]) -> Finding {
     let name = &function.key.name;
-    let label = label(param, position);
+    let label = ParamLabel::new(param, position);
     let checks: Vec<&Location> = param
         .key
         .iter()
@@ -63,13 +72,13 @@ fn param_finding(index: &Index, function: &Function, param: &Param, position: us
             format!("remove `null` and `undefined` from the type of {label}"),
         )
     };
-    let summary = if calls.len() == 1 {
-        "1 call, tests included, passes a value whose type rules out `null` and `undefined`".to_string()
-    } else {
-        format!("{} calls, tests included, pass a value whose type rules out `null` and `undefined`", calls.len())
-    };
+    let (noun, verb) = if calls.len() == 1 { ("call", "passes") } else { ("calls", "pass") };
     let mut evidence = vec![
-        format!("{summary}: {}", list_locations(calls.iter().map(|call| &call.at))),
+        format!(
+            "{} {noun}, tests included, {verb} a value whose type rules out `null` and `undefined`: {}",
+            calls.len(),
+            list_locations(calls.iter().map(|call| &call.at))
+        ),
         format!("`{name}` is not passed around as a value and is not reachable from an entry point"),
     ];
     if !checks.is_empty() {
@@ -80,8 +89,8 @@ fn param_finding(index: &Index, function: &Function, param: &Param, position: us
     if let Some(question) = &param.question {
         autofix.push(FixOp::Replace(question.clone(), String::new()));
     }
-    if let Some((loc, replacement)) = &param.non_nullish_type {
-        autofix.push(FixOp::Replace(loc.clone(), replacement.clone()));
+    if let Some(replacement) = &param.non_nullish_type {
+        autofix.push(FixOp::Replace(replacement.at.clone(), replacement.text.clone()));
     }
     if !autofix.is_empty()
         && let Some(param_key) = &param.key
@@ -96,8 +105,8 @@ fn param_finding(index: &Index, function: &Function, param: &Param, position: us
         }
     }
     Finding {
-        rule: &super::OVERWIDE_CONTRACT,
-        key: key(&function.key.file, &format!("{name}({})", label.trim_matches('`'))),
+        rule: &RULE,
+        key: label.finding_key(&function.key.file, name),
         at: param.at.clone(),
         message,
         evidence,
@@ -111,12 +120,13 @@ fn return_finding(function: &Function, returns: &Returns) -> Finding {
     let name = &function.key.name;
     let autofix = returns
         .non_nullish_type
-        .clone()
-        .map(|replacement| vec![FixOp::Replace(returns.at.clone(), replacement)])
-        .unwrap_or_default();
+        .iter()
+        .cloned()
+        .map(|replacement| FixOp::Replace(returns.at.clone(), replacement))
+        .collect();
     Finding {
-        rule: &super::OVERWIDE_CONTRACT,
-        key: key(&function.key.file, &format!("{name}:return")),
+        rule: &RULE,
+        key: key(&function.key.file, format_args!("{name}:return")),
         at: returns.at.clone(),
         message: format!(
             "`{name}` declares `{}`, but never returns `null` or `undefined`",
@@ -125,13 +135,14 @@ fn return_finding(function: &Function, returns: &Returns) -> Finding {
         evidence: vec![
             "every `return` gives a value whose type rules out `null` and `undefined`, and the end of the body is \
              unreachable"
-                .into(),
+                .to_owned(),
             format!("`{name}` is not reachable from an entry point"),
         ],
         fix: format!(
             "remove `null` and `undefined` from the return type of `{name}`, and the checks callers make on its result"
         ),
-        legit_if: "a missing result is part of the contract and an implementation that returns one is planned".into(),
+        legit_if: "a missing result is part of the contract and an implementation that returns one is planned"
+            .to_owned(),
         autofix,
     }
 }

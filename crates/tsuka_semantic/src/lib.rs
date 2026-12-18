@@ -1,13 +1,24 @@
+//! Whole-program semantic fact extraction for TypeScript projects via `tsrs`.
+//!
+//! # Process-wide `tsrs` state
+//!
+//! The first call into this crate initializes two process-wide `tsrs` settings via a `Once` guard:
+//! `tsrs_core::fast::set_enabled(true)` and `tsrs_compiler::enable_lazy_dts()`. These remain active for the lifetime
+//! of the process and affect all subsequent `tsrs` programs created in the same process.
+
 mod entry;
 mod extract;
 pub mod facts;
 mod overlay;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::ops::Deref;
 use std::path::Path;
 use std::sync::{Arc, Mutex, Once, PoisonError};
 
+use serde_json::Value;
 use tsrs_ast::{Diagnostic, SourceFile};
 use tsrs_compiler::{Program, ProgramOptions, new_compiler_host, new_program};
 use tsrs_core::context::Context;
@@ -18,6 +29,7 @@ use tsrs_vfs::{FS, bundled, osvfs};
 use crate::facts::{Location, ProgramFacts, TypeError};
 
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
     Io { path: String, source: std::io::Error },
     Manifest { path: String, source: serde_json::Error },
@@ -54,9 +66,19 @@ impl std::error::Error for Error {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
     /// The number of checkers; `None` lets tsrs choose.
     pub checkers: Option<usize>,
+}
+
+/// An in-memory override for a single project file path during overlay analysis or diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileOverride {
+    /// Replace (or virtually create) the file with the given UTF-8 contents.
+    Replace(String),
+    /// Hide the file as if it had been removed from disk.
+    Delete,
 }
 
 /// The stack that the `tsrs` CLI gives its checkers. They recurse deeply, as does the extraction of facts, and a
@@ -75,12 +97,11 @@ pub fn analyze(root: &Path, options: &Options) -> Result<ProgramFacts, Error> {
     analyze_overlay(root, options, &empty)
 }
 
-/// Reads the project with in-memory file overrides (`Some(text)` replaces a file, `None` hides it) and describes it
-/// as facts.
+/// Reads the project with in-memory file overrides and describes it as facts.
 pub fn analyze_overlay(
     root: &Path,
     options: &Options,
-    overlay: &BTreeMap<String, Option<String>>,
+    overlay: &BTreeMap<String, FileOverride>,
 ) -> Result<ProgramFacts, Error> {
     run_on_worker(|| analyze_here(root, options, overlay, Diagnostics::Skip).map(|(facts, _)| facts))
 }
@@ -97,7 +118,7 @@ pub fn analyze_with_diagnostics(root: &Path, options: &Options) -> Result<(Progr
 pub fn analyze_overlay_with_diagnostics(
     root: &Path,
     options: &Options,
-    overlay: &BTreeMap<String, Option<String>>,
+    overlay: &BTreeMap<String, FileOverride>,
 ) -> Result<(ProgramFacts, Vec<TypeError>), Error> {
     run_on_worker(|| analyze_here(root, options, overlay, Diagnostics::Collect))
 }
@@ -107,7 +128,7 @@ pub fn analyze_overlay_with_diagnostics(
 pub fn diagnose(
     root: &Path,
     options: &Options,
-    overlay: &BTreeMap<String, Option<String>>,
+    overlay: &BTreeMap<String, FileOverride>,
 ) -> Result<Vec<TypeError>, Error> {
     run_on_worker(|| diagnose_here(root, options, overlay))
 }
@@ -123,34 +144,61 @@ fn run_on_worker<T: Send>(job: impl FnOnce() -> Result<T, Error> + Send) -> Resu
     })
 }
 
+/// RAII checkout guard for a per-checker extraction cache so panics/unwinds still return the cache cleanly.
+struct CacheGuard<'a> {
+    caches: &'a Mutex<BTreeMap<usize, extract::CheckerCache>>,
+    checker_id: usize,
+    cache: extract::CheckerCache,
+}
+
+impl<'a> CacheGuard<'a> {
+    fn checkout(caches: &'a Mutex<BTreeMap<usize, extract::CheckerCache>>, checker_id: usize) -> Self {
+        let cache = caches.lock().unwrap_or_else(PoisonError::into_inner).remove(&checker_id).unwrap_or_default();
+        Self { caches, checker_id, cache }
+    }
+}
+
+impl Drop for CacheGuard<'_> {
+    fn drop(&mut self) {
+        let cache = std::mem::take(&mut self.cache);
+        self.caches.lock().unwrap_or_else(PoisonError::into_inner).insert(self.checker_id, cache);
+    }
+}
+
 fn analyze_here(
     root: &Path,
     options: &Options,
-    overlay: &BTreeMap<String, Option<String>>,
+    overlay: &BTreeMap<String, FileOverride>,
     diagnostics: Diagnostics,
 ) -> Result<(ProgramFacts, Vec<TypeError>), Error> {
     let loaded = load_own_files(root, options, overlay)?;
-    let surface = entry::public_declarations(&loaded.root, loaded.program, &loaded.ctx, &loaded.files)?;
-    let collected = Mutex::new(Vec::with_capacity(loaded.files.len()));
-    let errors = Mutex::new(Vec::new());
+    let surface = entry::public_declarations(&loaded.root, &*loaded.fs, &loaded.program, &loaded.ctx, &loaded.files)?;
+    let results = Mutex::new((Vec::with_capacity(loaded.files.len()), Vec::new()));
+    let caches = Mutex::new(BTreeMap::new());
     run_checkers(&loaded, |checker, file| {
-        let facts = extract::file_facts(&loaded.root, checker, file, &surface.public);
-        collected.lock().unwrap_or_else(PoisonError::into_inner).push(facts);
-        if diagnostics == Diagnostics::Collect {
-            let file_errors = collect_file_errors(&loaded.root, loaded.program, &loaded.ctx, checker, file);
-            if !file_errors.is_empty() {
-                errors.lock().unwrap_or_else(PoisonError::into_inner).extend(file_errors);
-            }
-        }
+        let checker_id = std::ptr::from_ref(&*checker) as usize;
+        let mut guard = CacheGuard::checkout(&caches, checker_id);
+        let facts = extract::file_facts(&loaded.root, checker, file, &surface.public, &mut guard.cache);
+        drop(guard);
+        let file_errors = if diagnostics == Diagnostics::Collect {
+            collect_file_errors(&loaded.root, &loaded.program, &loaded.ctx, checker, file)
+        } else {
+            Vec::new()
+        };
+        let mut out = results.lock().unwrap_or_else(PoisonError::into_inner);
+        out.0.push(facts);
+        out.1.extend(file_errors);
     })?;
-    let mut files_facts = collected.into_inner().unwrap_or_else(PoisonError::into_inner);
+    drop(caches);
+    let (mut files_facts, raw_errors) = results.into_inner().unwrap_or_else(PoisonError::into_inner);
     files_facts.sort_by(|a, b| a.path.cmp(&b.path));
-    let type_errors = finish_errors(errors);
+    let type_errors = finish_errors(raw_errors);
+    let fake_timers_everywhere = fake_timers_everywhere(&loaded.root, &*loaded.fs);
     Ok((
         ProgramFacts {
             files: files_facts,
             public: surface.public,
-            fake_timers_everywhere: fake_timers_everywhere(&loaded.root),
+            fake_timers_everywhere,
             cli_only_packages: surface.cli_only_packages,
         },
         type_errors,
@@ -160,17 +208,17 @@ fn analyze_here(
 fn diagnose_here(
     root: &Path,
     options: &Options,
-    overlay: &BTreeMap<String, Option<String>>,
+    overlay: &BTreeMap<String, FileOverride>,
 ) -> Result<Vec<TypeError>, Error> {
     let loaded = load_own_files(root, options, overlay)?;
     let errors = Mutex::new(Vec::new());
     run_checkers(&loaded, |checker, file| {
-        let file_errors = collect_file_errors(&loaded.root, loaded.program, &loaded.ctx, checker, file);
+        let file_errors = collect_file_errors(&loaded.root, &loaded.program, &loaded.ctx, checker, file);
         if !file_errors.is_empty() {
             errors.lock().unwrap_or_else(PoisonError::into_inner).extend(file_errors);
         }
     })?;
-    Ok(finish_errors(errors))
+    Ok(finish_errors(errors.into_inner().unwrap_or_else(PoisonError::into_inner)))
 }
 
 fn run_checkers(
@@ -186,83 +234,177 @@ fn run_checkers(
     Ok(())
 }
 
-fn finish_errors(errors: Mutex<Vec<TypeError>>) -> Vec<TypeError> {
-    let mut type_errors = errors.into_inner().unwrap_or_else(PoisonError::into_inner);
+fn finish_errors(mut type_errors: Vec<TypeError>) -> Vec<TypeError> {
     type_errors.sort();
     type_errors.dedup();
     type_errors
 }
 
+/// Owns a one-shot `tsrs` `Program` created by `new_program` and frees its allocations on drop.
+struct OwnedProgram(&'static Program);
+
+impl Deref for OwnedProgram {
+    type Target = Program;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+impl Drop for OwnedProgram {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was created by `tsrs_compiler::new_program` and never passed to `update_program`, so no
+        // other `Program` shares its processed files or mapper. `OwnedProgram` is the last field of `LoadedProgram`
+        // and all checker handles, `CheckerCache`s, and `P<SourceFile>` vectors live strictly shorter than it.
+        unsafe { tsrs_compiler::free_unshared_program(self.0) };
+    }
+}
+
 struct LoadedProgram {
     root: String,
-    program: &'static Program,
+    fs: Arc<dyn FS>,
     ctx: Context,
     files: Vec<P<SourceFile>>,
+    // Declared last so `files` and `ctx` are dropped before `OwnedProgram::drop` frees the program.
+    program: OwnedProgram,
 }
 
 fn load_own_files(
     root: &Path,
     options: &Options,
-    overlay: &BTreeMap<String, Option<String>>,
+    overlay: &BTreeMap<String, FileOverride>,
 ) -> Result<LoadedProgram, Error> {
     let canonical =
         std::fs::canonicalize(root).map_err(|source| Error::Io { path: root.display().to_string(), source })?;
-    let root = normalize_fs_path(&canonical);
-    let program = load(&root, options, overlay)?;
+    let Some(canonical_str) = canonical.to_str() else {
+        return Err(Error::Io {
+            path: canonical.display().to_string(),
+            source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "project path is not valid UTF-8"),
+        });
+    };
+    let root = normalize_fs_path_str(canonical_str);
+    let (program, fs) = load(&root, options, overlay)?;
     let ctx = Context::default();
     let files: Vec<P<SourceFile>> =
         program.source_files().iter().copied().filter(|file| is_own_source(&root, *file)).collect();
     if files.is_empty() {
         return Err(Error::NoSourceFiles { path: tspath::combine_paths(&root, &["tsconfig.json"]) });
     }
-    Ok(LoadedProgram { root, program, ctx, files })
+    Ok(LoadedProgram { root, fs, ctx, files, program })
 }
 
 fn collect_file_errors(
     root: &str,
-    program: &'static Program,
+    program: &OwnedProgram,
     ctx: &Context,
     checker: &mut tsrs_checker::Checker,
     file: P<SourceFile>,
 ) -> Vec<TypeError> {
     let mut diagnostics = program.get_syntactic_diagnostics(ctx, Some(file));
     diagnostics.extend(program.get_bind_diagnostics(ctx, Some(file)));
-    diagnostics.extend(program.get_semantic_diagnostics_with_checker(ctx, checker, file));
+    diagnostics.extend(program.0.get_semantic_diagnostics_with_checker(ctx, checker, file));
     diagnostics.into_iter().filter_map(|diagnostic| to_type_error(root, file, diagnostic)).collect()
+}
+
+/// The 1-based line and UTF-16 column of `pos`, clamping `pos` to a valid UTF-8 boundary inside `file`.
+pub(crate) fn line_and_column(file: P<SourceFile>, pos: u32) -> (u32, u32) {
+    let text = file.text();
+    let clamped = text.floor_char_boundary((pos as usize).min(text.len()));
+    let pos = u32::try_from(clamped).unwrap_or(u32::MAX);
+    let (line, column) = tsrs_scanner::get_ecma_line_and_utf16_character_of_position(&*file, pos);
+    (u32::try_from(line).unwrap_or(u32::MAX - 1) + 1, column.saturating_add(1))
 }
 
 fn to_type_error(root: &str, fallback: P<SourceFile>, diagnostic: P<Diagnostic>) -> Option<TypeError> {
     if diagnostic.category().name() != "error" {
         return None;
     }
-    let file = diagnostic.file().unwrap_or(fallback);
-    let start = diagnostic.pos().unwrap_or(0);
-    let end = diagnostic.end().unwrap_or(start).max(start);
-    let (line, column) = tsrs_scanner::get_ecma_line_and_utf16_character_of_position(&*file, start);
-    let (end_line, end_column) = tsrs_scanner::get_ecma_line_and_utf16_character_of_position(&*file, end);
-    let at = Location {
-        file: relative(root, file.file_name()),
-        line: line as u32 + 1,
-        column: column + 1,
-        end_line: end_line as u32 + 1,
-        end_column: end_column + 1,
+    let (file, line, column, end_line, end_column) = match diagnostic.file() {
+        Some(file) => {
+            let start = diagnostic.pos().unwrap_or(0);
+            let end = diagnostic.end().unwrap_or(start).max(start);
+            let (line, column) = line_and_column(file, start);
+            let (end_line, end_column) = line_and_column(file, end);
+            (file, line, column, end_line, end_column)
+        }
+        None => (fallback, 1, 1, 1, 1),
     };
+    let at = Location { file: relative(root, file.file_name()), line, column, end_line, end_column };
     Some(TypeError { at, code: diagnostic.code(), message: diagnostic.localize() })
 }
 
+/// Whether a JSON Jest configuration value enables fake timers globally.
+fn json_enables_fake_timers(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => {
+            map.get("enableGlobally") == Some(&Value::Bool(true))
+                || map.get("timers").and_then(Value::as_str).is_some_and(|timers| matches!(timers, "fake" | "modern"))
+                || map.values().any(json_enables_fake_timers)
+        }
+        Value::Array(items) => items.iter().any(json_enables_fake_timers),
+        _ => false,
+    }
+}
+
 /// Whether the Jest configuration, in `package.json` or a `jest.config` file, turns fake timers on for every test.
-fn fake_timers_everywhere(root: &str) -> bool {
-    let in_manifest = std::fs::read_to_string(format!("{root}/package.json"))
-        .ok()
-        .and_then(|manifest| serde_json::from_str::<serde_json::Value>(&manifest).ok())
-        .and_then(|manifest| manifest.get("jest").map(|jest| jest.to_string()));
-    let configs = ["js", "ts", "mjs", "cjs", "json"]
-        .into_iter()
-        .filter_map(|extension| std::fs::read_to_string(format!("{root}/jest.config.{extension}")).ok());
-    in_manifest.into_iter().chain(configs).any(|config| {
-        let config: String = config.chars().filter(|c| !c.is_whitespace() && !matches!(c, '"' | '\'')).collect();
-        ["enableGlobally:true", "timers:fake", "timers:modern"].iter().any(|setting| config.contains(setting))
+fn fake_timers_everywhere(root: &str, fs: &dyn FS) -> bool {
+    let in_manifest = fs
+        .read_file(&tspath::combine_paths(root, &["package.json"]))
+        .and_then(|manifest| serde_json::from_str::<Value>(&manifest).ok())
+        .and_then(|manifest| manifest.get("jest").map(json_enables_fake_timers))
+        .unwrap_or(false);
+    if in_manifest {
+        return true;
+    }
+    let in_json_config = fs
+        .read_file(&tspath::combine_paths(root, &["jest.config.json"]))
+        .and_then(|config| serde_json::from_str::<Value>(&config).ok())
+        .is_some_and(|config| json_enables_fake_timers(&config));
+    if in_json_config {
+        return true;
+    }
+    ["jest.config.js", "jest.config.ts", "jest.config.mjs", "jest.config.cjs"].into_iter().any(|file| {
+        fs.read_file(&tspath::combine_paths(root, &[file])).is_some_and(|config| {
+            let compact = compact_js_without_line_comments(&config);
+            ["enableGlobally:true", "timers:fake", "timers:modern"].iter().any(|setting| compact.contains(setting))
+        })
     })
+}
+
+/// Strips `//` line comments (outside string/template literals), whitespace, and quotes for lightweight JS config matching.
+fn compact_js_without_line_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        let mut quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+            } else if matches!(b, b'"' | b'\'' | b'`') {
+                quote = Some(b);
+            } else if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                break;
+            }
+            i += 1;
+        }
+        if let Some(code) = line.get(..i) {
+            for ch in code.chars() {
+                if !ch.is_whitespace() && !matches!(ch, '"' | '\'') {
+                    out.push(ch);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Stands in for a missing `tsconfig.json`, so a project without one is checked as `tsc` checks a strict bundler project.
@@ -293,26 +435,27 @@ impl ParseConfigHost for ConfigHost {
     }
 }
 
-fn load(root: &str, options: &Options, overlay: &BTreeMap<String, Option<String>>) -> Result<&'static Program, Error> {
+fn load(
+    root: &str,
+    options: &Options,
+    overlay: &BTreeMap<String, FileOverride>,
+) -> Result<(OwnedProgram, Arc<dyn FS>), Error> {
+    // Process-wide tsrs initialization: enables fast paths and lazy `.d.ts` emission once per process.
     static TSRS_INIT: Once = Once::new();
     TSRS_INIT.call_once(|| {
         tsrs_core::fast::set_enabled(true);
         tsrs_compiler::enable_lazy_dts();
     });
-    let open_fs = |overlay: &BTreeMap<String, Option<String>>| -> Arc<dyn FS> {
-        if overlay.is_empty() {
-            Arc::new(bundled::wrap_fs(osvfs::fs()))
-        } else {
-            Arc::new(bundled::wrap_fs(overlay::OverlayFs::new(osvfs::fs(), root, overlay)))
-        }
-    };
     let tsconfig = tspath::combine_paths(root, &["tsconfig.json"]);
-    let mut fs = open_fs(overlay);
-    if !fs.file_exists(&tsconfig) {
-        let mut with_default = overlay.clone();
-        with_default.insert("tsconfig.json".to_owned(), Some(DEFAULT_TSCONFIG.to_owned()));
-        fs = open_fs(&with_default);
-    }
+    let fs: Arc<dyn FS> = if overlay.is_empty() && osvfs::fs().file_exists(&tsconfig) {
+        Arc::new(bundled::wrap_fs(osvfs::fs()))
+    } else {
+        let mut overlay_fs = overlay::OverlayFs::new(osvfs::fs(), root, overlay);
+        if !overlay_fs.file_exists(&tsconfig) {
+            overlay_fs.insert_override(&tsconfig, FileOverride::Replace(DEFAULT_TSCONFIG.to_owned()));
+        }
+        Arc::new(bundled::wrap_fs(overlay_fs))
+    };
     let host = ConfigHost { cwd: root.to_string(), fs: Arc::clone(&fs) };
     let overrides = CompilerOptions {
         checkers: options.checkers.map(|checkers| i64::try_from(checkers).unwrap_or(i64::MAX)),
@@ -324,29 +467,34 @@ fn load(root: &str, options: &Options, overlay: &BTreeMap<String, Option<String>
         let message = errors.first().map_or_else(|| "cannot be read".to_owned(), |error| error.localize());
         return Err(Error::TsConfig { path: tsconfig, message });
     };
-    let compiler_host = new_compiler_host(root, fs, &bundled::default_lib_path(), None, None, None);
+    let compiler_host = new_compiler_host(root, Arc::clone(&fs), &bundled::default_lib_path(), None, None, None);
     let mut program_options = ProgramOptions::new(P::new(config), compiler_host);
     program_options.use_source_of_project_reference = true;
-    new_program(&Context::default(), program_options).map_err(|error| Error::Compiler(error.to_string()))
+    let program =
+        new_program(&Context::default(), program_options).map_err(|error| Error::Compiler(error.to_string()))?;
+    Ok((OwnedProgram(program), fs))
 }
 
-/// Normalizes an OS path (including Windows `\\?\` verbatim prefixes and backslashes) into `tsrs`'s forward-slash
-/// representation without a trailing slash (except for `/`).
-pub(crate) fn normalize_fs_path(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{unc}")
+/// Normalizes an OS path string (including Windows `\\?\` verbatim prefixes and backslashes) into `tsrs`'s
+/// forward-slash representation without a trailing slash (except for roots such as `/` or `C:/`).
+fn normalize_fs_path_str(raw: &str) -> String {
+    let stripped: Cow<'_, str> = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        Cow::Owned(format!(r"\\{unc}"))
     } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        rest.to_owned()
+        Cow::Borrowed(rest)
     } else {
-        raw.into_owned()
+        Cow::Borrowed(raw)
     };
-    let normalized = tspath::normalize_path(&stripped);
-    if normalized.len() > 1 { normalized.trim_end_matches('/').to_owned() } else { normalized }
+    let mut normalized = tspath::normalize_path(&stripped);
+    let root_len = tspath::get_root_length(&normalized);
+    while normalized.len() > root_len && normalized.ends_with('/') {
+        normalized.pop();
+    }
+    normalized
 }
 
 /// The path of `file_name` relative to `root`, if `file_name` is under `root`.
-fn under_root<'a>(root: &str, file_name: &'a str) -> Option<&'a str> {
+pub(crate) fn under_root<'a>(root: &str, file_name: &'a str) -> Option<&'a str> {
     let rest = if root == "/" { Some(file_name) } else { file_name.strip_prefix(root) };
     rest?.strip_prefix('/')
 }
@@ -367,14 +515,58 @@ fn relative(root: &str, file_name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
+
+    struct TempDir {
+        path: PathBuf,
+        #[cfg(unix)]
+        restore_perms: Vec<PathBuf>,
+    }
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let base = std::env::var_os("CARGO_TARGET_TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
+            let path = base.join("semantic-tests").join(format!("{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self {
+                path,
+                #[cfg(unix)]
+                restore_perms: Vec::new(),
+            }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        #[cfg(unix)]
+        fn track_mode_restore(&mut self, file: PathBuf) {
+            self.restore_perms.push(file);
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                for file in &self.restore_perms {
+                    let _ = std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o644));
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
 
     #[test]
     fn normalize_fs_path_handles_windows_verbatim_and_unix_root() {
-        assert_eq!(normalize_fs_path(Path::new(r"\\?\C:\Users\dev\app\")), "C:/Users/dev/app");
-        assert_eq!(normalize_fs_path(Path::new(r"\\?\UNC\server\share\app\")), "//server/share/app");
-        assert_eq!(normalize_fs_path(Path::new("/tmp/project/")), "/tmp/project");
-        assert_eq!(normalize_fs_path(Path::new("/")), "/");
+        assert_eq!(normalize_fs_path_str(r"\\?\C:\Users\dev\app\"), "C:/Users/dev/app");
+        assert_eq!(normalize_fs_path_str(r"\\?\UNC\server\share\app\"), "//server/share/app");
+        assert_eq!(normalize_fs_path_str("/tmp/project/"), "/tmp/project");
+        assert_eq!(normalize_fs_path_str("/"), "/");
         assert_eq!(relative("/", "/src/index.ts"), "src/index.ts");
         assert_eq!(relative("C:/Users/dev/app", "C:/Users/dev/app/src/index.ts"), "src/index.ts");
         assert_eq!(relative("/app", "/application/index.ts"), "/application/index.ts");
@@ -382,24 +574,22 @@ mod tests {
 
     #[test]
     fn analyze_survives_a_deeply_nested_expression_with_one_checker() {
-        let dir = std::env::temp_dir().join(format!("tsuka-deep-expression-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("src")).unwrap();
-        std::fs::write(dir.join("tsconfig.json"), r#"{ "include": ["src"] }"#).unwrap();
+        let dir = TempDir::new("deep-expression");
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("tsconfig.json"), r#"{ "include": ["src"] }"#).unwrap();
         let chain = vec![r#""a""#; 20_000].join(" + ");
-        std::fs::write(dir.join("src/big.ts"), format!("export const text = {chain};\n")).unwrap();
-        let facts = analyze(&dir, &Options { checkers: Some(1) });
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::write(dir.path().join("src/big.ts"), format!("export const text = {chain};\n")).unwrap();
+        let facts = analyze(dir.path(), &Options { checkers: Some(1) });
         assert_eq!(facts.unwrap().files.len(), 1);
     }
 
     #[test]
     fn analyze_without_tsconfig_uses_default_include() {
-        let dir = std::env::temp_dir().join(format!("tsuka-no-tsconfig-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("src")).unwrap();
-        std::fs::write(dir.join("src/a.ts"), "export const a = 1;\n").unwrap();
-        std::fs::write(dir.join("src/b.mts"), "export const b = 2;\n").unwrap();
-        let facts = analyze(&dir, &Options { checkers: Some(1) });
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = TempDir::new("no-tsconfig");
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/a.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(dir.path().join("src/b.mts"), "export const b = 2;\n").unwrap();
+        let facts = analyze(dir.path(), &Options { checkers: Some(1) });
         assert_eq!(facts.unwrap().files.len(), 2);
     }
 
@@ -407,15 +597,14 @@ mod tests {
     #[test]
     fn unreadable_tsconfig_error_carries_the_reason() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("tsuka-bad-tsconfig-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let tsconfig = dir.join("tsconfig.json");
+        let mut dir = TempDir::new("bad-tsconfig");
+        let tsconfig = dir.path().join("tsconfig.json");
         std::fs::write(&tsconfig, "{}").unwrap();
         std::fs::set_permissions(&tsconfig, std::fs::Permissions::from_mode(0o000)).unwrap();
+        dir.track_mode_restore(tsconfig.clone());
         // Root ignores mode bits, so the file stays readable and the premise does not hold.
         let readable = std::fs::read(&tsconfig).is_ok();
-        let result = analyze(&dir, &Options { checkers: Some(1) });
-        let _ = std::fs::remove_dir_all(&dir);
+        let result = analyze(dir.path(), &Options { checkers: Some(1) });
         if readable {
             return;
         }
@@ -432,5 +621,20 @@ mod tests {
         assert!(!is_own_path("/repo", "/repo/node_modules/dep/index.ts"));
         assert!(!is_own_path("/repo", "/repo/packages/a/node_modules/dep/index.ts"));
         assert!(!is_own_path("/repo", "/repository/src/index.ts"));
+    }
+
+    #[test]
+    fn fake_timers_json_and_comment_skipping() {
+        let on: Value = serde_json::from_str(r#"{ "fakeTimers": { "enableGlobally": true } }"#).unwrap();
+        let off: Value = serde_json::from_str(r#"{ "fakeTimers": { "enableGlobally": false } }"#).unwrap();
+        let modern: Value = serde_json::from_str(r#"{ "timers": "modern" }"#).unwrap();
+        assert!(json_enables_fake_timers(&on));
+        assert!(!json_enables_fake_timers(&off));
+        assert!(json_enables_fake_timers(&modern));
+
+        let commented = "export default {\n  // enableGlobally: true,\n  timers: 'real',\n};\n";
+        assert!(!compact_js_without_line_comments(commented).contains("enableGlobally:true"));
+        let active = "export default { fakeTimers: { enableGlobally: true } };\n";
+        assert!(compact_js_without_line_comments(active).contains("enableGlobally:true"));
     }
 }

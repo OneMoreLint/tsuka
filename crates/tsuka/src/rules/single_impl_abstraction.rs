@@ -1,24 +1,23 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, VecDeque};
 
 use tsuka_semantic::facts::{Class, Import, Location, RefKind, SymbolKey};
 
-use super::{key, list_locations};
-use crate::Finding;
+use super::{Check, HOLLOW, key, list_locations};
 use crate::graph;
 use crate::index::Index;
+use crate::{Finding, Profile, Rule};
 
-pub fn check(index: &Index) -> Vec<Finding> {
+pub(super) const RULE: Rule = Rule {
+    name: "single-impl-abstraction",
+    profile: Profile::Architecture,
+    category: HOLLOW,
+    summary: "Internal interfaces and abstract classes with one implementation and no test double.",
+    check: Check(check),
+    checks_tests: false,
+};
+
+fn check(index: &Index<'_>) -> Vec<Finding> {
     let modules = Modules::new(index);
-    let extended: BTreeSet<&SymbolKey> = index.interfaces.values().flat_map(|interface| &interface.extends).collect();
-    let mut implementers: BTreeMap<&SymbolKey, Vec<&Class>> = BTreeMap::new();
-    for &class in index.classes.values() {
-        if let Some(base) = &class.extends {
-            implementers.entry(base).or_default().push(class);
-        }
-        for entry in &class.implements {
-            implementers.entry(&entry.target).or_default().push(class);
-        }
-    }
     let interfaces = index
         .interfaces
         .values()
@@ -32,10 +31,10 @@ pub fn check(index: &Index) -> Vec<Finding> {
     interfaces
         .chain(abstract_classes)
         .filter_map(|(key, at)| {
-            let [only] = implementers.get(key).map_or(&[][..], Vec::as_slice) else {
+            let Some([only]) = index.implementers.get(key).map(Vec::as_slice) else {
                 return None;
             };
-            if !is_sole_implementation(index, key, only, &extended) || modules.is_port(index, key, &only.key.file) {
+            if !is_sole_implementation(index, key, only) || modules.is_port(index, key, &only.key.file) {
                 return None;
             }
             Some(report(index, key, at, only))
@@ -45,13 +44,12 @@ pub fn check(index: &Index) -> Vec<Finding> {
 
 /// Whether `only` is the sole implementation of a closed abstraction: a module-level production class, with no
 /// sub-interfaces extending `abstraction` and no other `implements`/`extends` references (such as test doubles).
-pub(super) fn is_sole_implementation(
-    index: &Index,
-    abstraction: &SymbolKey,
-    only: &Class,
-    extended: &BTreeSet<&SymbolKey>,
-) -> bool {
-    if !only.module_level || index.in_test(&only.at) || index.is_public(abstraction) || extended.contains(abstraction) {
+pub(super) fn is_sole_implementation(index: &Index<'_>, abstraction: &SymbolKey, only: &Class) -> bool {
+    if !only.module_level
+        || index.in_test(&only.at)
+        || index.is_public(abstraction)
+        || index.extended_interfaces.contains(abstraction)
+    {
         return false;
     }
     index
@@ -62,15 +60,15 @@ pub(super) fn is_sole_implementation(
         == 1
 }
 
-fn report(index: &Index, abstraction: &SymbolKey, at: &Location, class: &Class) -> Finding {
+fn report(index: &Index<'_>, abstraction: &SymbolKey, at: &Location, class: &Class) -> Finding {
     let name = &abstraction.name;
     let class_name = &class.key.name;
     let is_interface = index.interfaces.contains_key(abstraction);
-    let at_class = list_locations([&class.at]);
     let mut evidence = vec![
         format!(
-            "`{class_name}` at {at_class} is its only implementation; no other class, object literal, assertion or \
-             type argument makes one, tests included"
+            "`{class_name}` at {} is its only implementation; no other class, object literal, assertion or \
+             type argument makes one, tests included",
+            class.at
         ),
         format!("`{name}` is not reachable from an entry point"),
     ];
@@ -95,7 +93,7 @@ fn report(index: &Index, abstraction: &SymbolKey, at: &Location, class: &Class) 
         )
     };
     Finding {
-        rule: &super::SINGLE_IMPL_ABSTRACTION,
+        rule: &RULE,
         key: key(&abstraction.file, name),
         at: at.clone(),
         message,
@@ -112,27 +110,44 @@ fn report(index: &Index, abstraction: &SymbolKey, at: &Location, class: &Class) 
 /// Production modules and the declarations each one uses from the others, types included.
 pub(super) struct Modules<'a> {
     position: BTreeMap<&'a str, usize>,
-    edges: BTreeMap<(usize, usize), BTreeSet<&'a SymbolKey>>,
+    adjacency: Vec<Vec<usize>>,
+    /// Edges `(from, to)` that import only a single symbol from `to`.
+    sole_symbol: BTreeMap<(usize, usize), &'a SymbolKey>,
 }
 
 impl<'a> Modules<'a> {
     pub(super) fn new(index: &Index<'a>) -> Self {
         let position: BTreeMap<&str, usize> =
             index.production_files().enumerate().map(|(at, file)| (file.path.as_str(), at)).collect();
-        let mut edges: BTreeMap<(usize, usize), BTreeSet<&SymbolKey>> = BTreeMap::new();
+        let mut edges: BTreeMap<(usize, usize), Option<&SymbolKey>> = BTreeMap::new();
         for (from, file) in index.production_files().enumerate() {
             for reference in file.refs.iter().filter(|reference| reference.import != Import::None) {
                 if let Some(&to) = position.get(reference.to.file.as_str()).filter(|&&to| to != from) {
-                    edges.entry((from, to)).or_default().insert(&reference.to);
+                    edges
+                        .entry((from, to))
+                        .and_modify(|sole| {
+                            if *sole != Some(&reference.to) {
+                                *sole = None;
+                            }
+                        })
+                        .or_insert(Some(&reference.to));
                 }
             }
         }
-        Modules { position, edges }
+        let mut adjacency = vec![Vec::new(); position.len()];
+        let mut sole_symbol = BTreeMap::new();
+        for ((from, to), sole) in edges {
+            adjacency[from].push(to);
+            if let Some(symbol) = sole {
+                sole_symbol.insert((from, to), symbol);
+            }
+        }
+        Modules { position, adjacency, sole_symbol }
     }
 
     /// Whether the abstraction inverts a dependency: its module does not depend on the implementation's, and
     /// naming the implementation where the abstraction is named would make a module cycle.
-    pub(super) fn is_port(&self, index: &Index, abstraction: &SymbolKey, implementation_file: &str) -> bool {
+    pub(super) fn is_port(&self, index: &Index<'_>, abstraction: &SymbolKey, implementation_file: &str) -> bool {
         let (Some(&declared), Some(&implemented)) =
             (self.position.get(abstraction.file.as_str()), self.position.get(implementation_file))
         else {
@@ -141,22 +156,44 @@ impl<'a> Modules<'a> {
         if declared == implemented {
             return false;
         }
-        // Without the abstraction, which goes away with the change.
-        let mut adjacency = vec![Vec::new(); self.position.len()];
-        for (&(from, to), used) in &self.edges {
-            if used.len() > 1 || !used.contains(abstraction) {
-                adjacency[from].push(to);
-            }
-        }
-        if graph::shortest_path(&adjacency, declared, implemented, |_| true).is_some() {
+        // Any edge whose sole symbol is `abstraction` points into `declared`, so removing it cannot change
+        // simple reachability out of `declared`.
+        if graph::can_reach(&self.adjacency, declared, implemented) {
             return false;
         }
-        let from_implemented = graph::reachable_from(&adjacency, implemented);
+        // Reachability from `implemented` without edges that only imported `abstraction`, which goes away.
+        let from_implemented = self.reachable_without(implemented, declared, abstraction);
         index
             .refs_of(abstraction)
             .iter()
             .filter(|reference| reference.kind != RefKind::Implements)
             .filter_map(|reference| self.position.get(reference.at.file.as_str()))
-            .any(|&user| user != implemented && from_implemented[user])
+            .any(|&user| user != implemented && from_implemented.get(user).copied().unwrap_or(false))
+    }
+
+    fn reachable_without(&self, start: usize, declared: usize, abstraction: &SymbolKey) -> Vec<bool> {
+        let mut seen = vec![false; self.adjacency.len()];
+        let Some(slot) = seen.get_mut(start) else {
+            return seen;
+        };
+        *slot = true;
+        let mut queue = VecDeque::from([start]);
+        while let Some(node) = queue.pop_front() {
+            let Some(edges) = self.adjacency.get(node) else {
+                continue;
+            };
+            for &target in edges {
+                if target == declared && self.sole_symbol.get(&(node, declared)) == Some(&abstraction) {
+                    continue;
+                }
+                if let Some(target_seen) = seen.get_mut(target)
+                    && !*target_seen
+                {
+                    *target_seen = true;
+                    queue.push_back(target);
+                }
+            }
+        }
+        seen
     }
 }

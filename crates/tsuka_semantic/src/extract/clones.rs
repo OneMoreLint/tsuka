@@ -75,7 +75,7 @@ impl Extractor<'_> {
                 }));
         self.facts.bodies.push(BodyShape {
             key,
-            at: self.loc(declaration.name().unwrap_or(declaration)),
+            at: self.name_loc(declaration),
             hash: shape.hasher.finish(),
             is_method,
             exported,
@@ -114,29 +114,28 @@ impl Extractor<'_> {
         {
             let declared_inside = ast::is_node_descendant_of(declaration, shape.function);
             if declared_inside && symbol.flags().intersects(LOCALS) {
-                let index = match shape.locals.iter().position(|&local| local == symbol) {
-                    Some(index) => index,
-                    None => {
-                        shape.locals.push(symbol);
-                        shape.locals.len() - 1
-                    }
+                let index = if let Some(index) = shape.locals.iter().position(|&local| local == symbol) {
+                    index
+                } else {
+                    shape.locals.push(symbol);
+                    shape.locals.len() - 1
                 };
+                0u8.hash(&mut shape.hasher);
                 index.hash(&mut shape.hasher);
                 return;
             }
             if !declared_inside && let Some(key) = self.decl_key(declaration) {
+                1u8.hash(&mut shape.hasher);
                 key.hash(&mut shape.hasher);
                 return;
             }
         }
+        2u8.hash(&mut shape.hasher);
         name.text().hash(&mut shape.hasher);
     }
 }
 
 fn count_nodes_capped(node: P<Node>, limit: u32, count: &mut u32) {
-    if *count >= limit {
-        return;
-    }
     *count += 1;
     if *count >= limit {
         return;

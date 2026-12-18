@@ -1,50 +1,142 @@
 use tsrs_ast::{self as ast, Kind, Node, Symbol};
 use tsrs_core::P;
 
-use super::{Extractor, declared_in_libs};
+use super::{Extractor, declared_in_libs, member_or_ident, owner_name};
 use crate::facts::BlockingCall;
 
-const NODE_BLOCKING: &[(&str, &str, &str, &str)] = &[
+struct BlockingSpec {
+    fn_name: &'static str,
+    module: &'static str,
+    call_name: &'static str,
+    async_alt: &'static str,
+}
+
+const NODE_BLOCKING: &[BlockingSpec] = &[
     // node:fs (heavy I/O; existsSync and cheap statSync/accessSync/realpathSync intentionally omitted)
-    ("readFileSync", "fs", "fs.readFileSync", "fs/promises.readFile"),
-    ("writeFileSync", "fs", "fs.writeFileSync", "fs/promises.writeFile"),
-    ("appendFileSync", "fs", "fs.appendFileSync", "fs/promises.appendFile"),
-    ("copyFileSync", "fs", "fs.copyFileSync", "fs/promises.copyFile"),
-    ("readdirSync", "fs", "fs.readdirSync", "fs/promises.readdir"),
-    ("rmSync", "fs", "fs.rmSync", "fs/promises.rm"),
-    ("rmdirSync", "fs", "fs.rmdirSync", "fs/promises.rmdir"),
-    ("renameSync", "fs", "fs.renameSync", "fs/promises.rename"),
-    ("unlinkSync", "fs", "fs.unlinkSync", "fs/promises.unlink"),
+    BlockingSpec {
+        fn_name: "readFileSync",
+        module: "fs",
+        call_name: "fs.readFileSync",
+        async_alt: "fs/promises.readFile",
+    },
+    BlockingSpec {
+        fn_name: "writeFileSync",
+        module: "fs",
+        call_name: "fs.writeFileSync",
+        async_alt: "fs/promises.writeFile",
+    },
+    BlockingSpec {
+        fn_name: "appendFileSync",
+        module: "fs",
+        call_name: "fs.appendFileSync",
+        async_alt: "fs/promises.appendFile",
+    },
+    BlockingSpec {
+        fn_name: "copyFileSync",
+        module: "fs",
+        call_name: "fs.copyFileSync",
+        async_alt: "fs/promises.copyFile",
+    },
+    BlockingSpec {
+        fn_name: "readdirSync",
+        module: "fs",
+        call_name: "fs.readdirSync",
+        async_alt: "fs/promises.readdir",
+    },
+    BlockingSpec { fn_name: "rmSync", module: "fs", call_name: "fs.rmSync", async_alt: "fs/promises.rm" },
+    BlockingSpec { fn_name: "rmdirSync", module: "fs", call_name: "fs.rmdirSync", async_alt: "fs/promises.rmdir" },
+    BlockingSpec { fn_name: "renameSync", module: "fs", call_name: "fs.renameSync", async_alt: "fs/promises.rename" },
+    BlockingSpec { fn_name: "unlinkSync", module: "fs", call_name: "fs.unlinkSync", async_alt: "fs/promises.unlink" },
     // node:child_process
-    ("execSync", "child_process", "child_process.execSync", "promisify(exec)"),
-    ("execFileSync", "child_process", "child_process.execFileSync", "promisify(execFile)"),
-    ("spawnSync", "child_process", "child_process.spawnSync", "spawn"),
+    BlockingSpec {
+        fn_name: "execSync",
+        module: "child_process",
+        call_name: "child_process.execSync",
+        async_alt: "promisify(exec)",
+    },
+    BlockingSpec {
+        fn_name: "execFileSync",
+        module: "child_process",
+        call_name: "child_process.execFileSync",
+        async_alt: "promisify(execFile)",
+    },
+    BlockingSpec {
+        fn_name: "spawnSync",
+        module: "child_process",
+        call_name: "child_process.spawnSync",
+        async_alt: "spawn",
+    },
     // node:crypto
-    ("pbkdf2Sync", "crypto", "crypto.pbkdf2Sync", "promisify(crypto.pbkdf2)"),
-    ("scryptSync", "crypto", "crypto.scryptSync", "promisify(crypto.scrypt)"),
-    ("generateKeyPairSync", "crypto", "crypto.generateKeyPairSync", "promisify(crypto.generateKeyPair)"),
-    ("generateKeySync", "crypto", "crypto.generateKeySync", "promisify(crypto.generateKey)"),
+    BlockingSpec {
+        fn_name: "pbkdf2Sync",
+        module: "crypto",
+        call_name: "crypto.pbkdf2Sync",
+        async_alt: "promisify(crypto.pbkdf2)",
+    },
+    BlockingSpec {
+        fn_name: "scryptSync",
+        module: "crypto",
+        call_name: "crypto.scryptSync",
+        async_alt: "promisify(crypto.scrypt)",
+    },
+    BlockingSpec {
+        fn_name: "generateKeyPairSync",
+        module: "crypto",
+        call_name: "crypto.generateKeyPairSync",
+        async_alt: "promisify(crypto.generateKeyPair)",
+    },
+    BlockingSpec {
+        fn_name: "generateKeySync",
+        module: "crypto",
+        call_name: "crypto.generateKeySync",
+        async_alt: "promisify(crypto.generateKey)",
+    },
     // node:zlib
-    ("gzipSync", "zlib", "zlib.gzipSync", "promisify(zlib.gzip)"),
-    ("gunzipSync", "zlib", "zlib.gunzipSync", "promisify(zlib.gunzip)"),
-    ("deflateSync", "zlib", "zlib.deflateSync", "promisify(zlib.deflate)"),
-    ("inflateSync", "zlib", "zlib.inflateSync", "promisify(zlib.inflate)"),
-    ("brotliCompressSync", "zlib", "zlib.brotliCompressSync", "promisify(zlib.brotliCompress)"),
-    ("brotliDecompressSync", "zlib", "zlib.brotliDecompressSync", "promisify(zlib.brotliDecompress)"),
+    BlockingSpec { fn_name: "gzipSync", module: "zlib", call_name: "zlib.gzipSync", async_alt: "promisify(zlib.gzip)" },
+    BlockingSpec {
+        fn_name: "gunzipSync",
+        module: "zlib",
+        call_name: "zlib.gunzipSync",
+        async_alt: "promisify(zlib.gunzip)",
+    },
+    BlockingSpec {
+        fn_name: "deflateSync",
+        module: "zlib",
+        call_name: "zlib.deflateSync",
+        async_alt: "promisify(zlib.deflate)",
+    },
+    BlockingSpec {
+        fn_name: "inflateSync",
+        module: "zlib",
+        call_name: "zlib.inflateSync",
+        async_alt: "promisify(zlib.inflate)",
+    },
+    BlockingSpec {
+        fn_name: "brotliCompressSync",
+        module: "zlib",
+        call_name: "zlib.brotliCompressSync",
+        async_alt: "promisify(zlib.brotliCompress)",
+    },
+    BlockingSpec {
+        fn_name: "brotliDecompressSync",
+        module: "zlib",
+        call_name: "zlib.brotliDecompressSync",
+        async_alt: "promisify(zlib.brotliDecompress)",
+    },
 ];
 
 impl Extractor<'_> {
     pub(super) fn blocking_call(&mut self, call: P<Node>) {
-        let Some(callee) = call.expression().map(ast::skip_parentheses) else {
+        if self.enclosing.is_none() {
             return;
-        };
-        let target = if callee.kind() == Kind::PropertyAccessExpression { callee.name() } else { Some(callee) };
-        let Some(target) = target.filter(|name| name.kind() == Kind::Identifier) else {
+        }
+        let Some(target) = call.expression().and_then(member_or_ident).filter(|name| name.kind() == Kind::Identifier)
+        else {
             return;
         };
         if !self.has_aliased_import {
             let text = target.text();
-            if text != "wait" && !NODE_BLOCKING.iter().any(|&(fn_name, ..)| fn_name == text) {
+            if text != "wait" && !NODE_BLOCKING.iter().any(|spec| spec.fn_name == text) {
                 return;
             }
         }
@@ -54,9 +146,12 @@ impl Extractor<'_> {
         let Some((call_name, async_alt)) = classify_blocking(symbol) else {
             return;
         };
+        let Some((from, from_at)) = self.enclosing.clone() else {
+            return;
+        };
         self.facts.blocking_calls.push(BlockingCall {
-            from: self.enclosing.clone(),
-            from_at: self.enclosing_at.clone(),
+            from,
+            from_at,
             in_async: self.in_async,
             call: call_name,
             async_alt,
@@ -67,24 +162,15 @@ impl Extractor<'_> {
 
 fn classify_blocking(symbol: P<Symbol>) -> Option<(&'static str, &'static str)> {
     let name = symbol.name();
-    if name == "wait" && owner_interface(symbol) == Some("Atomics") {
+    if name == "wait" && owner_name(symbol) == Some("Atomics") {
         return Some(("Atomics.wait", "Atomics.waitAsync"));
     }
-    for &(fn_name, module, call_name, async_alt) in NODE_BLOCKING {
-        if name == fn_name && declared_in_module(symbol, module) {
-            return Some((call_name, async_alt));
+    for spec in NODE_BLOCKING {
+        if name == spec.fn_name && declared_in_module(symbol, spec.module) {
+            return Some((spec.call_name, spec.async_alt));
         }
     }
     None
-}
-
-fn owner_interface(symbol: P<Symbol>) -> Option<&'static str> {
-    symbol
-        .declarations()
-        .first()
-        .and_then(|&decl| decl.parent())
-        .and_then(|parent| parent.name())
-        .map(|name| name.text())
 }
 
 fn declared_in_module(symbol: P<Symbol>, module: &str) -> bool {
@@ -101,9 +187,28 @@ fn declared_in_module(symbol: P<Symbol>, module: &str) -> bool {
             }
             cur = node.parent();
         }
-        ast::get_source_file_of_node(decl).is_some_and(|file| {
-            let path = file.file_name();
-            path.ends_with(&format!("/{module}.d.ts")) || path.ends_with(&format!("/{module}/index.d.ts"))
-        })
+        ast::get_source_file_of_node(decl).is_some_and(|file| ends_with_module_dts(file.file_name(), module))
     })
+}
+
+fn ends_with_module_dts(path: &str, module: &str) -> bool {
+    let Some(stem) = path.strip_suffix(".d.ts") else {
+        return false;
+    };
+    let stem = stem.strip_suffix("/index").unwrap_or(stem);
+    stem.strip_suffix(module).is_some_and(|prefix| prefix.ends_with('/'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ends_with_module_dts;
+
+    #[test]
+    fn matches_module_dts_without_allocating() {
+        assert!(ends_with_module_dts("/node_modules/@types/node/fs.d.ts", "fs"));
+        assert!(ends_with_module_dts("/node_modules/@types/node/fs/index.d.ts", "fs"));
+        assert!(!ends_with_module_dts("/node_modules/@types/node/myfs.d.ts", "fs"));
+        assert!(!ends_with_module_dts("/node_modules/@types/node/fs/index/index.d.ts", "fs"));
+        assert!(!ends_with_module_dts("fs.d.ts", "fs"));
+    }
 }

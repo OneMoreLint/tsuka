@@ -6,6 +6,13 @@ All notable changes to `tsuka` are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- `tsuka --help` and `--version` no longer panic on `BrokenPipe`, and CLI parsing accepts non-UTF-8 OS path arguments and `--` end-of-options.
+- `tsuka fix` now refuses untracked subdirectories inside a git repository unless `--allow-dirty` is passed, and reports accurate modified-file counts when subsumed edits are dropped.
+- Fixed edge cases in `exclude_paths` glob matching (UTF-8 `?` and linear-time `*`/`**`), `baseline` v2 version-mismatch diagnostics, `module-cycle` UTF-8 leading-slash paths, hoisted aliased imports, constructors/accessors inside `async` functions, generic `.parse<Config>()` calls, and scanner-based stub comment extraction.
+- `tsuka fix` and repeated in-process analyses now release `tsrs` compiler programs and per-run caches instead of retaining them for the process lifetime.
+
 ## [0.3.2] - 2026-12-17
 
 ### Changed

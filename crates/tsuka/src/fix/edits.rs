@@ -2,7 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use tsuka_semantic::FileOverride;
 use tsuka_semantic::facts::{ImplementsEntry, ImportBinding, Location};
+
+use super::FixError;
+use crate::starts_with_ignore_ascii_case;
 
 /// Replaces `[start, end)` (UTF-8 byte offsets in LF-normalized text) of `file` with `text`.
 /// `lines` marks a whole-line deletion, after which doubled blank lines or blank lines next to a brace go too.
@@ -39,7 +43,7 @@ impl Sources {
         Self { root: root.to_path_buf(), originals: BTreeMap::new() }
     }
 
-    fn ensure_loaded(&mut self, file: &str) -> Result<(), String> {
+    fn ensure_loaded(&mut self, file: &str) -> Result<(), FixError> {
         if !self.originals.contains_key(file) {
             let loaded = load_original(&self.root.join(file))?;
             self.originals.insert(file.to_owned(), loaded);
@@ -47,35 +51,49 @@ impl Sources {
         Ok(())
     }
 
-    pub(super) fn original(&mut self, file: &str) -> Result<Option<(&str, &Lines)>, String> {
+    pub(super) fn original(&mut self, file: &str) -> Result<Option<(&str, &Lines)>, FixError> {
         self.ensure_loaded(file)?;
         Ok(self.originals.get(file).and_then(|orig| orig.text.as_ref().map(|(text, lines)| (text.as_str(), lines))))
     }
 
-    /// Writes `texts` to disk, deleting files mapped to `None` and preserving original CRLF and BOM.
-    pub(super) fn write_to_disk(&mut self, texts: &BTreeMap<String, Option<String>>) -> Result<(), String> {
+    /// Writes `texts` to disk, deleting files marked `FileOverride::Delete` and preserving original CRLF and BOM.
+    pub(super) fn write_to_disk(&mut self, texts: &BTreeMap<String, FileOverride>) -> Result<(), FixError> {
         for (file, wanted) in texts {
             self.ensure_loaded(file)?;
             let path = self.root.join(file);
             match wanted {
-                None => {
-                    if let Err(err) = fs::remove_file(&path)
-                        && err.kind() != std::io::ErrorKind::NotFound
+                FileOverride::Delete => {
+                    if let Err(source) = fs::remove_file(&path)
+                        && source.kind() != std::io::ErrorKind::NotFound
                     {
-                        return Err(format!("cannot remove {}: {err}", path.display()));
+                        return Err(FixError::Io { op: "remove", path, source });
                     }
                 }
-                Some(content) => {
+                FileOverride::Replace(content) => {
                     let orig = self.originals.get(file);
                     let crlf = orig.is_some_and(|o| o.crlf);
                     let bom = orig.is_some_and(|o| o.bom);
-                    let encoded = if crlf { content.replace('\n', "\r\n") } else { content.clone() };
-                    let mut out = String::with_capacity(encoded.len() + if bom { 3 } else { 0 });
-                    if bom {
-                        out.push('\u{feff}');
+                    if !crlf && !bom {
+                        fs::write(&path, content).map_err(|source| FixError::Io { op: "write", path, source })?;
+                    } else {
+                        let extra = usize::from(bom) * 3
+                            + if crlf { content.bytes().filter(|&b| b == b'\n').count() } else { 0 };
+                        let mut out = String::with_capacity(content.len() + extra);
+                        if bom {
+                            out.push('\u{feff}');
+                        }
+                        if crlf {
+                            for (idx, part) in content.split('\n').enumerate() {
+                                if idx > 0 {
+                                    out.push_str("\r\n");
+                                }
+                                out.push_str(part);
+                            }
+                        } else {
+                            out.push_str(content);
+                        }
+                        fs::write(&path, out).map_err(|source| FixError::Io { op: "write", path, source })?;
                     }
-                    out.push_str(&encoded);
-                    fs::write(&path, out).map_err(|err| format!("cannot write {}: {err}", path.display()))?;
                 }
             }
         }
@@ -83,24 +101,27 @@ impl Sources {
     }
 }
 
-fn load_original(path: &Path) -> Result<Original, String> {
+fn load_original(path: &Path) -> Result<Original, FixError> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Original { text: None, crlf: false, bom: false });
         }
-        Err(err) => return Err(format!("cannot read {}: {err}", path.display())),
+        Err(source) => return Err(FixError::Io { op: "read", path: path.to_path_buf(), source }),
     };
-    let decoded = String::from_utf8(bytes).map_err(|err| format!("{} is not valid UTF-8: {err}", path.display()))?;
-    let (bom, stripped) = match decoded.strip_prefix('\u{feff}') {
-        Some(rest) => (true, rest),
-        None => (false, decoded.as_str()),
-    };
-    let crlf = stripped.contains("\r\n");
-    let text = if crlf || stripped.contains('\r') {
-        stripped.replace("\r\n", "\n").replace('\r', "\n")
+    let decoded =
+        String::from_utf8(bytes).map_err(|source| FixError::InvalidUtf8 { path: path.to_path_buf(), source })?;
+    let bom = decoded.starts_with('\u{feff}');
+    let crlf = decoded.contains("\r\n");
+    let text = if !bom && !decoded.contains('\r') {
+        decoded
     } else {
-        stripped.to_owned()
+        let stripped = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
+        if crlf || stripped.contains('\r') {
+            stripped.replace("\r\n", "\n").replace('\r', "\n")
+        } else {
+            stripped.to_owned()
+        }
     };
     let lines = Lines::new(&text);
     Ok(Original { text: Some((text, lines)), crlf, bom })
@@ -145,20 +166,16 @@ impl Lines {
         (start <= end).then_some((start, end))
     }
 
+    fn line_index(&self, offset: usize) -> usize {
+        self.starts.partition_point(|&start| start <= offset).saturating_sub(1)
+    }
+
     pub(super) fn line_start(&self, offset: usize) -> usize {
-        let idx = match self.starts.binary_search(&offset) {
-            Ok(i) => i,
-            Err(i) => i.saturating_sub(1),
-        };
-        self.starts.get(idx).copied().unwrap_or(0)
+        self.starts.get(self.line_index(offset)).copied().unwrap_or(0)
     }
 
     pub(super) fn next_line_start(&self, offset: usize) -> usize {
-        let idx = match self.starts.binary_search(&offset) {
-            Ok(i) => i,
-            Err(i) => i.saturating_sub(1),
-        };
-        self.starts.get(idx + 1).copied().unwrap_or(self.len)
+        self.starts.get(self.line_index(offset) + 1).copied().unwrap_or(self.len)
     }
 }
 
@@ -172,7 +189,7 @@ pub(super) struct Span {
 
 /// Where `offset` of the text before `spans` (sorted by `start`) sits after them; `None` if a span replaced it.
 pub(super) fn map_offset(offset: usize, spans: &[Span]) -> Option<usize> {
-    let mut shift: isize = 0;
+    let mut mapped = offset;
     for span in spans {
         if offset < span.start {
             break;
@@ -180,11 +197,10 @@ pub(super) fn map_offset(offset: usize, spans: &[Span]) -> Option<usize> {
         if offset < span.end {
             return None;
         }
-        let delta = isize::try_from(span.length).ok()? - isize::try_from(span.end - span.start).ok()?;
-        shift += delta;
+        let removed = span.end.checked_sub(span.start)?;
+        mapped = mapped.checked_sub(removed)?.checked_add(span.length)?;
     }
-    let shifted = isize::try_from(offset).ok()? + shift;
-    usize::try_from(shifted).ok()
+    Some(mapped)
 }
 
 pub(super) struct Edited {
@@ -192,16 +208,25 @@ pub(super) struct Edited {
     pub(super) spans: Vec<Vec<Span>>,
 }
 
+struct MergedEdit<'a> {
+    start: usize,
+    end: usize,
+    text: &'a str,
+    lines: bool,
+}
+
 /// Applies `edits` (all for one file) to `text`. Overlapping deletions merge; another edit overlapping an earlier
 /// one is dropped. Blank lines left doubled or next to a brace by whole-line deletions go too.
-pub(super) fn apply_edits(text: &str, mut edits: Vec<TextEdit>) -> Edited {
+pub(super) fn apply_edits(text: &str, mut edits: Vec<&TextEdit>) -> Edited {
     edits.sort_by(|a, b| (a.start, a.end, &a.text, a.lines).cmp(&(b.start, b.end, &b.text, b.lines)));
     edits.dedup();
-    let mut merged: Vec<TextEdit> = Vec::new();
+    let mut merged: Vec<MergedEdit<'_>> = Vec::with_capacity(edits.len());
     for edit in edits {
         match merged.last_mut() {
-            None => merged.push(edit),
-            Some(last) if edit.start >= last.end => merged.push(edit),
+            None => merged.push(MergedEdit { start: edit.start, end: edit.end, text: &edit.text, lines: edit.lines }),
+            Some(last) if edit.start >= last.end => {
+                merged.push(MergedEdit { start: edit.start, end: edit.end, text: &edit.text, lines: edit.lines });
+            }
             Some(last) if last.text.is_empty() && edit.text.is_empty() => {
                 last.end = last.end.max(edit.end);
                 last.lines = last.lines || edit.lines;
@@ -215,11 +240,12 @@ pub(super) fn apply_edits(text: &str, mut edits: Vec<TextEdit>) -> Edited {
     let mut seams = BTreeSet::new();
     let mut at = 0;
     for edit in merged {
+        debug_assert!(edit.start <= edit.end && at <= edit.start);
         if let Some(prefix) = text.get(at..edit.start) {
             out.push_str(prefix);
         }
         spans.push(Span { start: edit.start, end: edit.end, length: edit.text.len() });
-        out.push_str(&edit.text);
+        out.push_str(edit.text);
         if edit.lines {
             seams.insert(out.len());
         }
@@ -229,7 +255,7 @@ pub(super) fn apply_edits(text: &str, mut edits: Vec<TextEdit>) -> Edited {
         out.push_str(tail);
     }
 
-    let tidied = tidy_blank_lines(&out, &seams);
+    let tidied = tidy_blank_lines(out, &seams);
     let mut all_spans = Vec::with_capacity(1 + tidied.spans.len());
     all_spans.push(spans);
     all_spans.extend(tidied.spans);
@@ -237,34 +263,23 @@ pub(super) fn apply_edits(text: &str, mut edits: Vec<TextEdit>) -> Edited {
 }
 
 /// Removes blank lines left doubled, at the start/end of a file, or next to `{`/`}`/`(`/`)` at each `seam`.
-fn tidy_blank_lines(text: &str, seams: &BTreeSet<usize>) -> Edited {
+fn tidy_blank_lines(text: String, seams: &BTreeSet<usize>) -> Edited {
     if seams.is_empty() {
-        return Edited { text: text.to_owned(), spans: Vec::new() };
+        return Edited { text, spans: Vec::new() };
     }
+    let lines = Lines::new(&text);
     let raw_lines: Vec<&str> = text.split('\n').collect();
-    let mut starts = Vec::with_capacity(raw_lines.len());
-    let mut pos = 0;
-    for line in &raw_lines {
-        starts.push(pos);
-        pos += line.len() + 1;
-    }
     let count = if text.ends_with('\n') { raw_lines.len().saturating_sub(1) } else { raw_lines.len() };
-    let seam_lines: BTreeSet<usize> = seams
-        .iter()
-        .map(|&seam| match starts.binary_search(&seam) {
-            Ok(i) => i,
-            Err(i) => i.saturating_sub(1),
-        })
-        .collect();
+    let seam_lines: BTreeSet<usize> = seams.iter().map(|&seam| lines.line_index(seam)).collect();
     let deleted = needless_blank_lines(raw_lines.get(..count).unwrap_or(&raw_lines), &seam_lines);
     if deleted.is_empty() {
-        return Edited { text: text.to_owned(), spans: Vec::new() };
+        return Edited { text, spans: Vec::new() };
     }
 
     let mut out = String::with_capacity(text.len());
     let mut spans = Vec::with_capacity(deleted.len());
     for (i, line) in raw_lines.iter().enumerate() {
-        let start = starts.get(i).copied().unwrap_or(0);
+        let start = lines.starts.get(i).copied().unwrap_or(0);
         let end = if i + 1 < raw_lines.len() { start + line.len() + 1 } else { text.len() };
         if deleted.contains(&i) {
             spans.push(Span { start, end, length: 0 });
@@ -277,22 +292,9 @@ fn tidy_blank_lines(text: &str, seams: &BTreeSet<usize>) -> Edited {
 
 fn needless_blank_lines(lines: &[&str], seam_lines: &BTreeSet<usize>) -> BTreeSet<usize> {
     let mut deleted = BTreeSet::new();
-    let kept = |from: isize, step: isize, deleted: &BTreeSet<usize>| -> Option<usize> {
-        let mut idx = from;
-        while idx >= 0 && (idx as usize) < lines.len() {
-            let u = idx as usize;
-            if !deleted.contains(&u) {
-                return Some(u);
-            }
-            idx += step;
-        }
-        None
-    };
-
     for &seam in seam_lines {
-        let seam = seam as isize;
-        let above = kept(seam - 1, -1, &deleted);
-        let below = kept(seam, 1, &deleted);
+        let above = (0..seam.min(lines.len())).rev().find(|i| !deleted.contains(i));
+        let below = (seam..lines.len()).find(|i| !deleted.contains(i));
         let previous = above.and_then(|i| lines.get(i)).map(|line| line.trim());
         let next = below.and_then(|i| lines.get(i)).map(|line| line.trim());
         let opens = previous.is_none_or(|line| line.is_empty() || line.ends_with('{') || line.ends_with('('));
@@ -320,7 +322,8 @@ pub(super) fn delete_code(file: &str, text: &str, lines: &Lines, loc: &Location)
     let last_offset = if end > start { end - 1 } else { start };
     let line_end = lines.next_line_start(last_offset);
     let head = text.get(line_start..start)?;
-    let tail = text.get(end..line_end)?.strip_suffix('\n').unwrap_or_else(|| text.get(end..line_end).unwrap_or(""));
+    let raw_tail = text.get(end..line_end)?;
+    let tail = raw_tail.strip_suffix('\n').unwrap_or(raw_tail);
     if head.trim().is_empty() && is_ignorable_line_tail(tail) {
         return Some(TextEdit {
             file: file.to_owned(),
@@ -396,17 +399,23 @@ fn find_block_comment_start(text: &str, lines: &Lines, end_line_start: usize, en
     None
 }
 
+fn starts_with_keyword_ci(text: &str, keyword: &str) -> bool {
+    starts_with_ignore_ascii_case(text, keyword)
+        && text
+            .get(keyword.len()..)
+            .is_some_and(|tail| tail.chars().next().is_none_or(|ch| !ch.is_alphanumeric() && ch != '_'))
+}
+
 fn is_kept_comment_line(trimmed: &str) -> bool {
-    let lower = trimmed.to_ascii_lowercase();
-    let rest = lower.trim_start_matches('/').trim_start_matches('*').trim_start();
-    rest.starts_with("#region")
-        || rest.starts_with("#endregion")
-        || rest.starts_with("region")
-        || rest.starts_with("endregion")
-        || rest.starts_with("<editor-fold")
-        || rest.starts_with("</editor-fold")
-        || rest.starts_with("tsuka-ignore-file")
-        || rest.starts_with("@ts-")
+    let rest = trimmed.trim_start_matches('/').trim_start_matches('*').trim_start();
+    starts_with_keyword_ci(rest, "#region")
+        || starts_with_keyword_ci(rest, "#endregion")
+        || starts_with_keyword_ci(rest, "region")
+        || starts_with_keyword_ci(rest, "endregion")
+        || starts_with_ignore_ascii_case(rest, "<editor-fold")
+        || starts_with_ignore_ascii_case(rest, "</editor-fold")
+        || starts_with_ignore_ascii_case(rest, "tsuka-ignore-file")
+        || starts_with_ignore_ascii_case(rest, "@ts-")
 }
 
 fn is_ignorable_line_tail(tail: &str) -> bool {
@@ -421,7 +430,7 @@ pub(super) fn remove_implements_entry(
     lines: &Lines,
     entry: &ImplementsEntry,
 ) -> Option<TextEdit> {
-    if entry.clause_len <= 1 {
+    if entry.sole_in_clause {
         let (mut start, end) = lines.span(text, &entry.clause)?;
         let bytes = text.as_bytes();
         while start > 0 && matches!(bytes.get(start - 1), Some(b' ' | b'\t')) {
@@ -510,29 +519,20 @@ fn remove_comma_list_item(
 }
 
 /// Whether `text` contains only whitespace and JS/TS comments (no statements, imports, or declarations).
-pub(super) fn has_no_code(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b' ' | b'\t' | b'\n' | b'\r' => i += 1,
-            b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                i = (i + 2).min(bytes.len());
-            }
-            _ => return false,
+pub(super) fn has_no_code(mut text: &str) -> bool {
+    loop {
+        text = text.trim_start();
+        if text.is_empty() {
+            return true;
+        }
+        if let Some(rest) = text.strip_prefix("//") {
+            text = rest.split_once('\n').map_or("", |(_, tail)| tail);
+        } else if let Some(rest) = text.strip_prefix("/*") {
+            text = rest.split_once("*/").map_or("", |(_, tail)| tail);
+        } else {
+            return false;
         }
     }
-    true
 }
 
 #[cfg(test)]
@@ -558,7 +558,7 @@ mod tests {
         let text = "export class A {\n  /** doc */\n  count = 0;\n\n  keep = 1;\n}\n";
         let lines = Lines::new(text);
         let edit = delete_declaration("src/a.ts", text, &lines, &loc(3, 3, 3, 13)).unwrap();
-        let edited = apply_edits(text, vec![edit]);
+        let edited = apply_edits(text, vec![&edit]);
         assert_eq!(edited.text, "export class A {\n  keep = 1;\n}\n");
     }
 
@@ -567,7 +567,7 @@ mod tests {
         let text = "const x = 1; // tsuka-ignore[pass-through]: old\n";
         let lines = Lines::new(text);
         let edit = delete_code("src/a.ts", text, &lines, &loc(1, 14, 1, 48)).unwrap();
-        let edited = apply_edits(text, vec![edit]);
+        let edited = apply_edits(text, vec![&edit]);
         assert_eq!(edited.text, "const x = 1;\n");
     }
 
@@ -586,5 +586,17 @@ mod tests {
         assert!(has_no_code("  \n// header\n/* block */\n"));
         assert!(!has_no_code("// header\nexport const x = 1;\n"));
         assert!(!has_no_code("import \"./side-effect\";\n"));
+    }
+
+    #[test]
+    fn kept_comment_line_requires_exact_region_keyword() {
+        assert!(is_kept_comment_line("// #region helpers"));
+        assert!(is_kept_comment_line("// #ENDREGION"));
+        assert!(is_kept_comment_line("// region: utils"));
+        assert!(is_kept_comment_line("// endregion"));
+        assert!(is_kept_comment_line("// @ts-expect-error"));
+        assert!(is_kept_comment_line("// tsuka-ignore-file[pass-through]: ok"));
+        assert!(!is_kept_comment_line("// Regional settings"));
+        assert!(!is_kept_comment_line("// regions of interest"));
     }
 }

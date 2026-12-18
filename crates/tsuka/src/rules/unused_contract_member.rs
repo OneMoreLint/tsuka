@@ -3,21 +3,23 @@ use std::collections::{BTreeMap, BTreeSet};
 use tsuka_semantic::facts::{Class, ImplementsEntry, Interface, Location, Member, RefKind, SymbolKey};
 
 use super::single_impl_abstraction::{self, Modules};
-use super::{key, list_locations, list_names};
-use crate::Finding;
+use super::{Check, OVERWIDE, key, list_locations, list_names};
 use crate::fix::FixOp;
 use crate::index::Index;
+use crate::{Finding, Profile, Rule};
+
+pub(super) const RULE: Rule = Rule {
+    name: "unused-contract-member",
+    profile: Profile::Experimental,
+    category: OVERWIDE,
+    summary: "Interface members that no code uses through the interface.",
+    check: Check(check),
+    checks_tests: false,
+};
 
 /// Interfaces that classes implement. An interface no class implements describes data, and its unused members
 /// are a matter for other linters.
-pub fn check(index: &Index) -> Vec<Finding> {
-    let extended: BTreeSet<&SymbolKey> = index.interfaces.values().flat_map(|interface| &interface.extends).collect();
-    let mut implementers: BTreeMap<&SymbolKey, Vec<&Class>> = BTreeMap::new();
-    for &class in index.classes.values() {
-        for entry in &class.implements {
-            implementers.entry(&entry.target).or_default().push(class);
-        }
-    }
+fn check(index: &Index<'_>) -> Vec<Finding> {
     let mut modules: Option<Modules<'_>> = None;
     let mut findings = Vec::new();
     for interface in index.interfaces.values() {
@@ -25,17 +27,17 @@ pub fn check(index: &Index) -> Vec<Finding> {
         if interface.callable
             || index.is_public(key)
             || index.read_whole(key)
-            || index.refs_of(key).iter().any(|reference| reference.kind == RefKind::Keys)
+            || index.refs_of(key).iter().any(|reference| matches!(reference.kind, RefKind::Keys { .. }))
         {
             continue;
         }
-        let Some(classes) = implementers.get(key) else {
+        let Some(classes) = index.implementers.get(key) else {
             continue;
         };
         // If `single-impl-abstraction` reports the whole interface (i.e. it is not a dependency-inversion port),
         // its members need no finding of their own.
         if let [only] = classes.as_slice()
-            && single_impl_abstraction::is_sole_implementation(index, key, only, &extended)
+            && single_impl_abstraction::is_sole_implementation(index, key, only)
             && !modules.get_or_insert_with(|| Modules::new(index)).is_port(index, key, &only.key.file)
         {
             continue;
@@ -51,7 +53,7 @@ pub fn check(index: &Index) -> Vec<Finding> {
             })
             .collect();
         if !unused.is_empty() && unused.len() == interface.members.len() {
-            findings.push(unused_interface(index, interface, classes, &extended));
+            findings.push(unused_interface(index, interface, classes));
         } else {
             findings.extend(unused.into_iter().map(|member| unused_member(index, interface, member, classes)));
         }
@@ -59,33 +61,28 @@ pub fn check(index: &Index) -> Vec<Finding> {
     findings
 }
 
-fn unused_interface(
-    index: &Index,
-    interface: &Interface,
-    classes: &[&Class],
-    extended: &BTreeSet<&SymbolKey>,
-) -> Finding {
+fn unused_interface(index: &Index<'_>, interface: &Interface, classes: &[&Class]) -> Finding {
     let name = &interface.key.name;
     let implementers = list_names(classes.iter().map(|class| class.key.name.as_str()));
-    let implements: Vec<ImplementsEntry> = classes
+    let implements: Vec<&ImplementsEntry> = classes
         .iter()
-        .flat_map(|class| class.implements.iter().filter(|entry| entry.target == interface.key).cloned())
+        .flat_map(|class| class.implements.iter().filter(|entry| entry.target == interface.key))
         .collect();
     let refs = index.refs_of(&interface.key);
-    let only_class_implements = !extended.contains(&interface.key)
+    let only_class_implements = !index.extended_interfaces.contains(&interface.key)
         && !implements.is_empty()
         && refs.len() == implements.len()
         && refs.iter().all(|reference| reference.kind == RefKind::Implements);
     let mut autofix = Vec::new();
     if only_class_implements {
         autofix.push(FixOp::DeleteDeclaration(interface.decl_extent.clone()));
-        autofix.extend(implements.into_iter().map(FixOp::RemoveImplements));
+        autofix.extend(implements.into_iter().cloned().map(FixOp::RemoveImplements));
         autofix.extend(
-            index.import_bindings_of(&interface.key).iter().map(|binding| FixOp::RemoveImport((*binding).clone())),
+            index.import_bindings_of(&interface.key).iter().map(|&binding| FixOp::RemoveImport(binding.clone())),
         );
     }
     Finding {
-        rule: &super::UNUSED_CONTRACT_MEMBER,
+        rule: &RULE,
         key: key(&interface.key.file, name),
         at: interface.at.clone(),
         message: format!("no member of `{name}` is used through `{name}`"),
@@ -104,7 +101,7 @@ fn unused_interface(
     }
 }
 
-fn unused_member(index: &Index, interface: &Interface, member: &Member, classes: &[&Class]) -> Finding {
+fn unused_member(index: &Index<'_>, interface: &Interface, member: &Member, classes: &[&Class]) -> Finding {
     let contract = &interface.key.name;
     let name = &member.key.name;
     let implementers = list_names(classes.iter().map(|class| class.key.name.as_str()));
@@ -115,35 +112,8 @@ fn unused_member(index: &Index, interface: &Interface, member: &Member, classes:
         .flat_map(|implemented| index.refs_of(&implemented.key))
         .map(|reference| &reference.at)
         .collect();
-    let mut autofix = Vec::new();
-    if let Some(decl) = member.decl_extent.clone() {
-        autofix.push(FixOp::DeleteDeclaration(decl));
-    }
+    let autofix = member_autofix(index, interface, member, classes, !direct.is_empty());
     let (used, fix) = if direct.is_empty() {
-        for class in classes {
-            let other_super_declares = index
-                .ancestors(&class.key)
-                .skip(1)
-                .any(|base| base.members.iter().any(|base_member| base_member.key.name == *name))
-                || class
-                    .implements
-                    .iter()
-                    .filter(|other| other.target != interface.key)
-                    .filter_map(|other| index.interfaces.get(&other.target))
-                    .any(|other| other.members.iter().any(|other_member| other_member.key.name == *name));
-            if other_super_declares {
-                continue;
-            }
-            for implemented in class.members.iter().filter(|implemented| implemented.key.name == *name) {
-                if !implemented.decorated
-                    && !implemented.is_override
-                    && implemented.pure_initializer
-                    && let Some(decl) = implemented.decl_extent.clone()
-                {
-                    autofix.push(FixOp::DeleteDeclaration(decl));
-                }
-            }
-        }
         (
             format!("nothing uses `{name}` on {implementers} either"),
             format!("remove `{name}` from `{contract}` and from the classes"),
@@ -155,8 +125,8 @@ fn unused_member(index: &Index, interface: &Interface, member: &Member, classes:
         )
     };
     Finding {
-        rule: &super::UNUSED_CONTRACT_MEMBER,
-        key: key(&interface.key.file, &format!("{contract}.{name}")),
+        rule: &RULE,
+        key: key(&interface.key.file, format_args!("{contract}.{name}")),
         at: member.at.clone(),
         message: format!("`{contract}.{name}` is never used through `{contract}`"),
         evidence: vec![
@@ -175,10 +145,49 @@ fn unused_member(index: &Index, interface: &Interface, member: &Member, classes:
     }
 }
 
+fn member_autofix(
+    index: &Index<'_>,
+    interface: &Interface,
+    member: &Member,
+    classes: &[&Class],
+    has_direct_uses: bool,
+) -> Vec<FixOp> {
+    let mut ops: Vec<FixOp> = member.decl_extent.iter().cloned().map(FixOp::DeleteDeclaration).collect();
+    if has_direct_uses {
+        return ops;
+    }
+    let name = member.key.name.as_str();
+    for class in classes {
+        if declared_by_other_super(index, class, &interface.key, name) {
+            continue;
+        }
+        for implemented in class.members.iter().filter(|m| m.key.name == name) {
+            if !implemented.decorated
+                && !implemented.is_override
+                && implemented.pure_initializer
+                && let Some(decl) = &implemented.decl_extent
+            {
+                ops.push(FixOp::DeleteDeclaration(decl.clone()));
+            }
+        }
+    }
+    ops
+}
+
+fn declared_by_other_super(index: &Index<'_>, class: &Class, interface: &SymbolKey, name: &str) -> bool {
+    index.ancestors(&class.key).skip(1).any(|base| base.members.iter().any(|m| m.key.name == name))
+        || class
+            .implements
+            .iter()
+            .filter(|other| other.target != *interface)
+            .filter_map(|other| index.interfaces.get(&other.target))
+            .any(|other| other.members.iter().any(|m| m.key.name == name))
+}
+
 /// When TypeScript infers a value as a union of implementing classes (`A | B`), accessing `x.member` resolves to
 /// both `A.member` and `B.member` at the same location rather than `Interface.member`. Tracking the first owning
 /// class prevents a single class with get/set accessors or method overloads from counting twice.
-fn used_on_union(index: &Index, classes: &[&Class], name: &str) -> bool {
+fn used_on_union(index: &Index<'_>, classes: &[&Class], name: &str) -> bool {
     let mut first_owner: BTreeMap<&Location, &SymbolKey> = BTreeMap::new();
     for class in classes {
         for member in class.members.iter().filter(|member| member.key.name == name) {

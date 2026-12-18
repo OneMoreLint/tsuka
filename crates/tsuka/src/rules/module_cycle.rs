@@ -2,10 +2,19 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tsuka_semantic::facts::{Import, Location};
 
-use super::list_names;
-use crate::Finding;
+use super::{Check, STATE, list_names};
 use crate::graph;
 use crate::index::Index;
+use crate::{Finding, Profile, Rule};
+
+pub(super) const RULE: Rule = Rule {
+    name: "module-cycle",
+    profile: Profile::Architecture,
+    category: STATE,
+    summary: "Runtime import cycles between files or sibling directories.",
+    check: Check(check),
+    checks_tests: false,
+};
 
 /// The values one module or directory uses from another.
 struct Edge<'a> {
@@ -15,10 +24,25 @@ struct Edge<'a> {
 
 type Edges<'a> = BTreeMap<(usize, usize), Edge<'a>>;
 
+#[derive(Clone, Copy)]
+enum CycleScope {
+    Modules,
+    Directories,
+}
+
+impl CycleScope {
+    fn label(self) -> &'static str {
+        match self {
+            CycleScope::Modules => "modules",
+            CycleScope::Directories => "directories",
+        }
+    }
+}
+
 /// Production code only: tests are not checked, and an import from a test is not part of the design. Uses of
 /// types, `implements` included, are left out: they do not order module loading, and a cycle through types alone
 /// is common and harmless.
-pub fn check(index: &Index) -> Vec<Finding> {
+fn check(index: &Index<'_>) -> Vec<Finding> {
     let files: Vec<&str> = index.production_files().map(|file| file.path.as_str()).collect();
     let position: BTreeMap<&str, usize> = files.iter().enumerate().map(|(at, &path)| (path, at)).collect();
     let mut edges = Edges::new();
@@ -47,7 +71,7 @@ pub fn check(index: &Index) -> Vec<Finding> {
         for &file in &component {
             component_of[file] = Some(id);
         }
-        findings.push(report("modules", &files, &edges, &adjacency, &component));
+        findings.extend(report(CycleScope::Modules, &files, &edges, &adjacency, &component));
     }
     // A cycle of files already explains the cycle it makes between their directories.
     edges.retain(|&(from, to), _| component_of[from].is_none() || component_of[from] != component_of[to]);
@@ -56,8 +80,8 @@ pub fn check(index: &Index) -> Vec<Finding> {
 }
 
 /// Cycles between sibling directories, built from the uses between files in different subdirectories.
-fn directory_cycles(files: &[&str], file_edges: &Edges) -> Vec<Finding> {
-    let mut by_parent: BTreeMap<&str, BTreeMap<(&str, &str), Edge>> = BTreeMap::new();
+fn directory_cycles(files: &[&str], file_edges: &Edges<'_>) -> Vec<Finding> {
+    let mut by_parent: BTreeMap<&str, BTreeMap<(&str, &str), Edge<'_>>> = BTreeMap::new();
     for (&(from, to), edge) in file_edges {
         let Some((parent, from_dir, to_dir)) = sibling_dirs(files[from], files[to]) else {
             continue;
@@ -69,17 +93,18 @@ fn directory_cycles(files: &[&str], file_edges: &Edges) -> Vec<Finding> {
     for edges in by_parent.into_values() {
         let names: Vec<&str> =
             edges.keys().flat_map(|&(from, to)| [from, to]).collect::<BTreeSet<_>>().into_iter().collect();
-        let id = |name: &str| names.binary_search(&name).expect("every end is named");
-        let indexed: Edges = edges.into_iter().map(|((from, to), edge)| ((id(from), id(to)), edge)).collect();
+        let id: BTreeMap<&str, usize> = names.iter().enumerate().map(|(at, &name)| (name, at)).collect();
+        let indexed: Edges<'_> =
+            edges.into_iter().filter_map(|((from, to), edge)| Some(((*id.get(from)?, *id.get(to)?), edge))).collect();
         let adjacency = adjacency(names.len(), &indexed);
         for component in graph::cycles(&adjacency) {
-            findings.push(report("directories", &names, &indexed, &adjacency, &component));
+            findings.extend(report(CycleScope::Directories, &names, &indexed, &adjacency, &component));
         }
     }
     findings
 }
 
-fn adjacency(count: usize, edges: &Edges) -> Vec<Vec<usize>> {
+fn adjacency(count: usize, edges: &Edges<'_>) -> Vec<Vec<usize>> {
     let mut adjacency = vec![Vec::new(); count];
     for &(from, to) in edges.keys() {
         adjacency[from].push(to);
@@ -100,17 +125,21 @@ fn sibling_dirs<'a>(from: &'a str, to: &'a str) -> Option<(&'a str, &'a str, &'a
     let to_dir = to.rsplit_once('/')?.0;
     let mut from_parts = from_dir.split('/');
     let mut to_parts = to_dir.split('/');
-    let mut shared_len = 0usize;
+    let mut shared_len: Option<usize> = None;
     loop {
         match (from_parts.next(), to_parts.next()) {
             (Some(a), Some(b)) if a == b => {
-                shared_len = if shared_len == 0 { a.len() } else { shared_len + 1 + a.len() };
+                shared_len = Some(match shared_len {
+                    None => a.len(),
+                    Some(len) => len + 1 + a.len(),
+                });
             }
             (Some(a), Some(b)) => {
-                let parent = &from_dir[..shared_len];
-                let from_end = if shared_len == 0 { a.len() } else { shared_len + 1 + a.len() };
-                let to_end = if shared_len == 0 { b.len() } else { shared_len + 1 + b.len() };
-                return Some((parent, &from_dir[..from_end], &to_dir[..to_end]));
+                let (parent, prefix_len) = match shared_len {
+                    None => ("", 0),
+                    Some(len) => (&from_dir[..len], len + 1),
+                };
+                return Some((parent, &from_dir[..prefix_len + a.len()], &to_dir[..prefix_len + b.len()]));
             }
             _ => return None,
         }
@@ -119,7 +148,14 @@ fn sibling_dirs<'a>(from: &'a str, to: &'a str) -> Option<(&'a str, &'a str, &'a
 
 /// Reports a strongly connected `component` through the shortest cycle that contains its weakest edge: the one
 /// with the fewest symbols, then the first by its ends.
-fn report(what: &str, names: &[&str], edges: &Edges, adjacency: &[Vec<usize>], component: &[usize]) -> Finding {
+fn report(
+    scope: CycleScope,
+    names: &[&str],
+    edges: &Edges<'_>,
+    adjacency: &[Vec<usize>],
+    component: &[usize],
+) -> Option<Finding> {
+    let what = scope.label();
     let inside = |node: usize| component.binary_search(&node).is_ok();
     let ((from, to), weakest) = component
         .iter()
@@ -128,20 +164,20 @@ fn report(what: &str, names: &[&str], edges: &Edges, adjacency: &[Vec<usize>], c
                 .iter()
                 .copied()
                 .filter(move |&to| inside(to))
-                .map(move |to| ((from, to), &edges[&(from, to)]))
+                .filter_map(move |to| edges.get(&(from, to)).map(|edge| ((from, to), edge)))
         })
-        .min_by_key(|&((from, to), edge)| (edge.symbols.len(), from, to))
-        .expect("a cycle has edges");
+        .min_by_key(|&((from, to), edge)| (edge.symbols.len(), from, to))?;
     let mut cycle = vec![from];
-    cycle.extend(graph::shortest_path(adjacency, to, from, inside).expect("a cycle leads back"));
+    cycle.extend(graph::shortest_path(adjacency, to, from, inside)?);
 
     let mut evidence: Vec<String> = cycle
-        .windows(2)
-        .map(|pair| {
-            let symbols = list_names(edges[&(pair[0], pair[1])].symbols.iter().copied());
-            format!("`{}` uses {symbols} from `{}`", names[pair[0]], names[pair[1]])
+        .array_windows()
+        .map(|&[a, b]| {
+            let edge = edges.get(&(a, b))?;
+            let symbols = list_names(edge.symbols.iter().copied());
+            Some(format!("`{}` uses {symbols} from `{}`", names[a], names[b]))
         })
-        .collect();
+        .collect::<Option<Vec<_>>>()?;
     let others: Vec<&str> = component.iter().filter(|node| !cycle.contains(node)).map(|&node| names[node]).collect();
     if !others.is_empty() {
         evidence.push(format!(
@@ -154,8 +190,8 @@ fn report(what: &str, names: &[&str], edges: &Edges, adjacency: &[Vec<usize>], c
     let needs = if weakest.symbols.len() == 1 { "it" } else { "them" };
     let mut members: Vec<&str> = component.iter().map(|&node| names[node]).collect();
     members.sort_unstable();
-    Finding {
-        rule: &super::MODULE_CYCLE,
+    Some(Finding {
+        rule: &RULE,
         key: format!("{what}:{}", members.join(",")),
         at: weakest.first_use.clone(),
         message: format!("{what} depend on each other in a cycle: {}", path.join(" → ")),
@@ -167,7 +203,21 @@ fn report(what: &str, names: &[&str], edges: &Edges, adjacency: &[Vec<usize>], c
             from = names[from],
             to = names[to],
         ),
-        legit_if: "the files are one unit that is always loaded and changed together".into(),
+        legit_if: "the files are one unit that is always loaded and changed together".to_owned(),
         autofix: Vec::new(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sibling_dirs_handles_leading_slash_utf8_paths() {
+        assert_eq!(sibling_dirs("/日本/a/x.ts", "/日本/b/y.ts"), Some(("/日本", "/日本/a", "/日本/b")));
+        assert_eq!(sibling_dirs("/a/x.ts", "/b/y.ts"), Some(("", "/a", "/b")));
+        assert_eq!(sibling_dirs("src/a/x.ts", "src/b/y.ts"), Some(("src", "src/a", "src/b")));
+        assert_eq!(sibling_dirs("a/x.ts", "b/y.ts"), Some(("", "a", "b")));
+        assert_eq!(sibling_dirs("src/a/x.ts", "src/a/sub/y.ts"), None);
     }
 }

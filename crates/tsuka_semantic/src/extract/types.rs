@@ -1,10 +1,11 @@
-use tsrs_ast::{self as ast, Kind, Node, NodeFlags, SymbolFlags};
+use tsrs_ast::{self as ast, Kind, Node, NodeFlags, Symbol, SymbolFlags};
 use tsrs_checker::Type;
 use tsrs_checker::types::{ObjectFlags, SignatureKind, TypeFlags, TypeFormatFlags};
 use tsrs_core::P;
 
-use super::{Extractor, callee_function, source_text};
-use crate::facts::{Instantiation, Returns, SymbolKey, TypeName, TypeParam};
+use super::refs::RefMeta;
+use super::{Extractor, callee_function, is_equality, is_statement_list, source_text, string_literal};
+use crate::facts::{Instantiation, NullCleanup, NullCleanupKind, RefKind, Returns, SymbolKey, TypeName, TypeParam};
 
 impl Extractor<'_> {
     /// Whether a parameter is optional or explicitly annotated with a type that admits `null` or `undefined`.
@@ -144,6 +145,147 @@ impl Extractor<'_> {
         })
     }
 
+    /// `x == null`, `x === undefined`, `typeof x === "undefined"`, `x ?? y`, `x?.y`, `x?.[y]` or `x?.()` on a
+    /// parameter.
+    pub(super) fn null_check(&mut self, node: P<Node>) {
+        let Some(checked) =
+            null_checked(node).map(ast::skip_parentheses).filter(|checked| checked.kind() == Kind::Identifier)
+        else {
+            return;
+        };
+        let Some(to) = self.param_key(checked) else {
+            return;
+        };
+        let at = self.loc(node);
+        self.push_single_ref(to.clone(), RefKind::NullCheck, at, RefMeta::default());
+        self.record_null_cleanup(node, to);
+    }
+
+    /// `if (x == null) ...` (without an `else`) on a parameter: dead once `x` is non-nullish.
+    pub(super) fn null_guard(&mut self, node: P<Node>) {
+        let data = node.as_if_statement();
+        if data.else_statement.is_some() || !node.parent().is_some_and(is_statement_list) {
+            return;
+        }
+        let Some(param) = self.null_guard_param(data.expression) else {
+            return;
+        };
+        self.facts.null_cleanups.push(NullCleanup {
+            param,
+            kind: NullCleanupKind::DeleteNullGuard,
+            at: self.loc(node),
+        });
+    }
+
+    /// `x!` directly on a parameter identifier.
+    pub(super) fn non_null_assertion(&mut self, node: P<Node>) {
+        let operand = node.as_non_null_expression().expression();
+        let inner = ast::skip_parentheses(operand);
+        if inner.kind() != Kind::Identifier {
+            return;
+        }
+        let Some(param) = self.param_key(inner) else {
+            return;
+        };
+        self.facts.null_cleanups.push(NullCleanup {
+            param,
+            kind: NullCleanupKind::DeleteSpan,
+            at: self.tail_loc(operand, node),
+        });
+    }
+
+    fn record_null_cleanup(&mut self, node: P<Node>, param: SymbolKey) {
+        match node.kind() {
+            Kind::PropertyAccessExpression | Kind::ElementAccessExpression | Kind::CallExpression => {
+                if let Some(qdot) = node.question_dot_token() {
+                    let kind = if node.kind() == Kind::PropertyAccessExpression {
+                        NullCleanupKind::OptionalDot
+                    } else {
+                        NullCleanupKind::DeleteSpan
+                    };
+                    self.facts.null_cleanups.push(NullCleanup { param, kind, at: self.loc(qdot) });
+                }
+            }
+            Kind::BinaryExpression => {
+                let data = node.as_binary_expression();
+                if data.operator_token.kind() == Kind::QuestionQuestionToken {
+                    self.facts.null_cleanups.push(NullCleanup {
+                        param,
+                        kind: NullCleanupKind::DeleteSpan,
+                        at: self.tail_loc(data.left, node),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn param_key(&mut self, identifier: P<Node>) -> Option<SymbolKey> {
+        let &declaration = self
+            .checker
+            .get_symbol_at_location_exported(identifier)
+            .and_then(|symbol| symbol.declarations().first())?;
+        (declaration.kind() == Kind::Parameter).then(|| self.decl_key(declaration))?
+    }
+
+    /// If `expr` is strictly a nullish test of one parameter (`x == null`, `x === undefined`, `typeof x === "undefined"`,
+    /// or `||` of such tests on the same parameter), returns that parameter's key.
+    fn null_guard_param(&mut self, expr: P<Node>) -> Option<SymbolKey> {
+        let expr = ast::skip_parentheses(expr);
+        if expr.kind() != Kind::BinaryExpression {
+            return None;
+        }
+        let data = expr.as_binary_expression();
+        let (left, right) = (data.left, data.right.get());
+        match data.operator_token.kind() {
+            Kind::BarBarToken => {
+                let a = self.null_guard_param(left)?;
+                let b = self.null_guard_param(right)?;
+                (a == b).then_some(a)
+            }
+            Kind::EqualsEqualsToken | Kind::EqualsEqualsEqualsToken => {
+                let target = ast::skip_parentheses(nullish_compared(left, right)?);
+                (target.kind() == Kind::Identifier).then(|| self.param_key(target))?
+            }
+            _ => None,
+        }
+    }
+
+    /// `Box<string>`, `ns.Box<string>` in a type, or `Base<string>` / `ns.Base<string>` after `extends`, instantiates
+    /// a project generic.
+    pub(super) fn type_instantiation(&mut self, identifier: P<Node>, symbol: P<Symbol>) {
+        let mut named = identifier;
+        while let Some(parent) = named.parent()
+            && ((parent.kind() == Kind::QualifiedName && parent.as_qualified_name().right == named)
+                || (parent.kind() == Kind::PropertyAccessExpression && parent.name() == Some(named)))
+        {
+            named = parent;
+        }
+        let Some(reference) = named.parent().filter(|parent| match parent.kind() {
+            Kind::TypeReference => parent.as_type_reference_node().type_name == named,
+            Kind::ExpressionWithTypeArguments => parent.expression() == Some(named),
+            _ => false,
+        }) else {
+            return;
+        };
+        let Some(&declaration) = symbol
+            .declarations()
+            .first()
+            .filter(|declaration| matches!(declaration.kind(), Kind::ClassDeclaration | Kind::InterfaceDeclaration))
+        else {
+            return;
+        };
+        let Some(generic) = generic_declaration(declaration) else {
+            return;
+        };
+        let Some(target) = self.instantiation_target(reference, declaration, generic) else {
+            return;
+        };
+        let instance = self.checker.get_type_from_type_node_exported(reference);
+        let arguments = self.checker.get_type_arguments_exported(instance);
+        self.instantiation(reference, target, generic, arguments);
+    }
+
     /// Returns the declaration's key when `used` is an external instantiation of a non-public project generic.
     pub(super) fn instantiation_target(
         &mut self,
@@ -158,16 +300,10 @@ impl Extractor<'_> {
     }
 
     /// Records the type arguments of a call, a `new` or a type reference to a non-public project generic.
-    pub(super) fn instantiation(
-        &mut self,
-        used: P<Node>,
-        target: SymbolKey,
-        generic: P<Node>,
-        arguments: Vec<P<Type>>,
-    ) {
+    pub(super) fn instantiation(&mut self, used: P<Node>, target: SymbolKey, generic: P<Node>, arguments: &[P<Type>]) {
         let explicit = !used.type_arguments().is_empty();
         let count = generic.type_parameters().len();
-        let args = arguments.into_iter().take(count).map(|argument| self.type_name(argument)).collect();
+        let args = arguments.iter().take(count).map(|&argument| self.type_name(argument)).collect();
         self.facts.instantiations.push(Instantiation { target, at: self.loc(used), explicit, args });
     }
 
@@ -210,15 +346,6 @@ impl Extractor<'_> {
         }
     }
 
-    /// The generic function, class or interface that `declaration` declares, if it has type parameters.
-    pub(super) fn generic_declaration(&self, declaration: P<Node>) -> Option<P<Node>> {
-        let generic = match declaration.kind() {
-            Kind::ClassDeclaration | Kind::InterfaceDeclaration => declaration,
-            _ => callee_function(declaration)?,
-        };
-        (!generic.type_parameters().is_empty()).then_some(generic)
-    }
-
     /// Whether an optional or `= {}` parameter's type is a dependency-injection bag whose fields hold injected
     /// functions or modules (e.g. `{ fs?: typeof fs; now?: () => number }`).
     pub(super) fn is_di_bag(&mut self, param: P<Node>) -> bool {
@@ -230,8 +357,8 @@ impl Extractor<'_> {
         if !object.flags().contains(TypeFlags::Object) {
             return false;
         }
-        let properties = self.checker.get_properties_of_type_exported(object).to_vec();
-        properties.into_iter().any(|prop| {
+        let properties = self.checker.get_properties_of_type_exported(object);
+        properties.iter().any(|&prop| {
             let prop_type = self.checker.get_type_of_symbol_exported(prop);
             let prop_type = self.checker.get_non_nullable_type(prop_type);
             !self.checker.get_signatures_of_type_exported(prop_type, SignatureKind::Call).is_empty()
@@ -240,21 +367,30 @@ impl Extractor<'_> {
                 })
         })
     }
+}
 
-    pub(super) fn type_params(&self, declaration: P<Node>) -> Vec<TypeParam> {
-        declaration
-            .type_parameters()
-            .iter()
-            .map(|&param| {
-                let data = param.as_type_parameter_declaration();
-                TypeParam {
-                    name: data.name().text().to_string(),
-                    constrained: data.constraint().is_some(),
-                    has_default: data.default_type().is_some(),
-                }
-            })
-            .collect()
-    }
+/// The generic function, class or interface that `declaration` declares, if it has type parameters.
+pub(super) fn generic_declaration(declaration: P<Node>) -> Option<P<Node>> {
+    let generic = match declaration.kind() {
+        Kind::ClassDeclaration | Kind::InterfaceDeclaration => declaration,
+        _ => callee_function(declaration)?,
+    };
+    (!generic.type_parameters().is_empty()).then_some(generic)
+}
+
+pub(super) fn type_params(declaration: P<Node>) -> Vec<TypeParam> {
+    declaration
+        .type_parameters()
+        .iter()
+        .map(|&param| {
+            let data = param.as_type_parameter_declaration();
+            TypeParam {
+                name: data.name().text().to_string(),
+                constrained: data.constraint().is_some(),
+                has_default: data.default_type().is_some(),
+            }
+        })
+        .collect()
 }
 
 pub(super) fn explicit_nullish_annotation(annotation: P<Node>) -> bool {
@@ -327,4 +463,46 @@ fn collect_returns(node: P<Node>, returns: &mut Vec<P<Node>>) {
         }
         false
     });
+}
+
+/// The operand that `node` checks for `null` or `undefined`.
+fn null_checked(node: P<Node>) -> Option<P<Node>> {
+    if node.kind() != Kind::BinaryExpression {
+        return node.question_dot_token().and(node.expression());
+    }
+    let data = node.as_binary_expression();
+    let (left, right) = (data.left, data.right.get());
+    match data.operator_token.kind() {
+        Kind::QuestionQuestionToken => Some(left),
+        operator if is_equality(operator) => nullish_compared(left, right),
+        _ => None,
+    }
+}
+
+fn nullish_compared(left: P<Node>, right: P<Node>) -> Option<P<Node>> {
+    if is_nullish(right) {
+        Some(left)
+    } else if is_nullish(left) {
+        Some(right)
+    } else {
+        typeof_undefined(left, right).or_else(|| typeof_undefined(right, left))
+    }
+}
+
+/// `x` in `typeof x === "undefined"`.
+fn typeof_undefined(typeof_side: P<Node>, other: P<Node>) -> Option<P<Node>> {
+    let typeof_side = ast::skip_parentheses(typeof_side);
+    if typeof_side.kind() != Kind::TypeOfExpression || string_literal(other) != Some("undefined") {
+        return None;
+    }
+    typeof_side.expression()
+}
+
+fn is_nullish(node: P<Node>) -> bool {
+    let node = ast::skip_parentheses(node);
+    match node.kind() {
+        Kind::NullKeyword | Kind::VoidExpression => true,
+        Kind::Identifier => node.text() == "undefined",
+        _ => false,
+    }
 }

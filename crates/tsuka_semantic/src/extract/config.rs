@@ -2,7 +2,7 @@ use tsrs_ast::{self as ast, Kind, Node, NodeFlags};
 use tsrs_checker::types::TypeFlags;
 use tsrs_core::P;
 
-use super::{Extractor, declared_in_libs, is_top_level_var, source_text};
+use super::{Extractor, contains_ascii_ci, declared_in_libs, is_top_level_var, member_or_ident, source_text};
 use crate::facts::{ConfigField, ConfigLoad, ConfigType, SymbolKey};
 
 const CONFIG_SUFFIXES: &[&str] = &[
@@ -27,6 +27,9 @@ const CONFIG_SUFFIXES: &[&str] = &[
 
 const ZOD_PARSE_METHODS: &[&str] = &["parse", "safeParse", "parseAsync", "safeParseAsync"];
 const STRONG_CONFIG_LOADERS: &[&str] = &["cleanEnv", "cosmiconfig", "cosmiconfigSync", "convict", "dotenv"];
+const GENERIC_LOADER_EXACT: &[&str] = &["opts", "options", "config", "env", "flags", "args", "parse"];
+const GENERIC_LOADER_PREFIXES: &[&str] =
+    &["parse", "load", "read", "decode", "getconfig", "getoptions", "getsettings", "getenv"];
 
 impl Extractor<'_> {
     pub(super) fn config_interface(&mut self, interface: P<Node>) {
@@ -141,8 +144,9 @@ impl Extractor<'_> {
         let Some(callee) = call.expression().map(ast::skip_parentheses) else {
             return;
         };
-        // 1. `ConfigSchema.parse(input)` / `.safeParse(...)`
-        if callee.kind() == Kind::PropertyAccessExpression
+        // 1. `ConfigSchema.parse(input)` / `.safeParse(...)` (skip when explicit type args like `parser.parse<AppConfig>`)
+        if call.type_arguments().is_empty()
+            && callee.kind() == Kind::PropertyAccessExpression
             && callee.name().is_some_and(|name| ZOD_PARSE_METHODS.contains(&name.text()))
             && let Some(receiver) = callee.expression()
             && let Some(schema_decl) =
@@ -160,11 +164,13 @@ impl Extractor<'_> {
             return;
         }
         // 2. Generic config/options loader call `loadConfig<AppConfig>(...)`, `hub.opts<HubOptions>()`, etc.
-        if !call.type_arguments().is_empty() && is_generic_config_loader(callee) {
-            let strong_source = is_strong_loader_callee(callee);
-            for &arg in call.type_arguments() {
-                for target in self.type_node_targets(arg) {
-                    self.facts.config_loads.push(ConfigLoad { target, at: self.loc(call), strong_source });
+        if !call.type_arguments().is_empty() {
+            let strong_source = is_strong_loader_text(source_text(callee));
+            if strong_source || is_generic_config_loader_name(callee) {
+                for &arg in call.type_arguments() {
+                    for target in self.type_node_targets(arg) {
+                        self.facts.config_loads.push(ConfigLoad { target, at: self.loc(call), strong_source });
+                    }
                 }
             }
         }
@@ -181,11 +187,11 @@ impl Extractor<'_> {
         let Some(callee) = expr.expression().map(ast::skip_parentheses) else {
             return;
         };
-        let is_parse = is_json_or_config_parse(callee);
-        if !is_parse {
+        let callee_text = source_text(callee);
+        let strong_source = is_strong_loader_text(callee_text);
+        if !strong_source && callee_text != "JSON.parse" {
             return;
         }
-        let strong_source = is_strong_loader_callee(callee);
         if let Some(type_node) = node.type_node() {
             for target in self.type_node_targets(type_node) {
                 self.facts.config_loads.push(ConfigLoad { target, at: self.loc(node), strong_source });
@@ -196,7 +202,7 @@ impl Extractor<'_> {
     fn config_field(&mut self, member: P<Node>) -> Option<ConfigField> {
         let name = member.name().filter(|n| n.kind() != Kind::ComputedPropertyName)?;
         let key = self.decl_key(member)?;
-        let nested = member.type_node().map(|t| self.type_node_targets(t)).unwrap_or_default();
+        let nested = member.type_node().map_or_else(Vec::new, |t| self.type_node_targets(t));
         Some(ConfigField { key, at: self.loc(name), deprecated: ast::is_deprecated_declaration(member), nested })
     }
 
@@ -214,6 +220,7 @@ impl Extractor<'_> {
         }
         let node = ast::skip_type_parentheses(node);
         match node.kind() {
+            // Primitive, literal, and callable type syntax can never reference a project config type.
             Kind::StringKeyword
             | Kind::NumberKeyword
             | Kind::BooleanKeyword
@@ -262,8 +269,7 @@ impl Extractor<'_> {
             }
             Kind::TypeReference => {
                 let tr = node.as_type_reference_node();
-                if let Some(sym) = self.resolve(tr.type_name)
-                    && let Some(&decl) = sym.declarations().first()
+                if let Some(decl) = self.resolve_decl(tr.type_name)
                     && let Some(key) = self.decl_key(decl)
                 {
                     out.push(key);
@@ -295,14 +301,12 @@ impl Extractor<'_> {
             return;
         }
         if let Some(alias) = t.alias().and_then(|alias| alias.symbol())
-            && let Some(&decl) = alias.declarations().first()
-            && let Some(key) = self.decl_key(decl)
+            && let Some(key) = self.symbol_decl_key(alias)
         {
             out.push(key);
         }
         if let Some(sym) = t.symbol()
-            && let Some(&decl) = sym.declarations().first()
-            && let Some(key) = self.decl_key(decl)
+            && let Some(key) = self.symbol_decl_key(sym)
         {
             out.push(key);
         }
@@ -363,9 +367,7 @@ impl Extractor<'_> {
         let mut cur = ast::skip_parentheses(expr);
         for _ in 0..6 {
             match cur.kind() {
-                Kind::Identifier => {
-                    return self.resolve(cur)?.declarations().first().copied();
-                }
+                Kind::Identifier => return self.resolve_decl(cur),
                 Kind::CallExpression => {
                     let callee = cur.expression().map(ast::skip_parentheses)?;
                     if callee.kind() == Kind::PropertyAccessExpression {
@@ -381,23 +383,14 @@ impl Extractor<'_> {
     }
 }
 
-fn is_generic_config_loader(callee: P<Node>) -> bool {
-    if is_strong_loader_callee(callee) {
-        return true;
-    }
-    let name = match callee.kind() {
-        Kind::Identifier => Some(callee.text()),
-        Kind::PropertyAccessExpression => callee.name().map(|n| n.text()),
-        _ => None,
-    };
-    let Some(name) = name else {
+fn is_generic_config_loader_name(callee: P<Node>) -> bool {
+    let Some(name) = member_or_ident(callee).map(|n| n.text()) else {
         return false;
     };
-    let lower = name.to_ascii_lowercase();
-    matches!(lower.as_str(), "opts" | "options" | "config" | "env" | "flags" | "args" | "parse")
-        || ["parse", "load", "read", "decode", "getconfig", "getoptions", "getsettings", "getenv"]
-            .iter()
-            .any(|prefix| lower.starts_with(prefix))
+    GENERIC_LOADER_EXACT.iter().any(|exact| name.eq_ignore_ascii_case(exact))
+        || GENERIC_LOADER_PREFIXES.iter().any(|prefix| {
+            name.as_bytes().get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+        })
 }
 
 fn is_config_name(name: &str) -> bool {
@@ -409,13 +402,13 @@ fn is_zod_symbol(symbol: P<tsrs_ast::Symbol>) -> bool {
         let mut cur = decl.parent();
         while let Some(node) = cur {
             if node.kind() == Kind::ModuleDeclaration
-                && node.name().is_some_and(|n| n.text().to_ascii_lowercase().contains("zod"))
+                && node.name().is_some_and(|n| contains_ascii_ci(n.text(), b"zod"))
             {
                 return true;
             }
             cur = node.parent();
         }
-        ast::get_source_file_of_node(decl).is_some_and(|file| file.file_name().to_ascii_lowercase().contains("zod"))
+        ast::get_source_file_of_node(decl).is_some_and(|file| contains_ascii_ci(file.file_name(), b"zod"))
     })
 }
 
@@ -425,21 +418,14 @@ fn is_env_or_config_input(arg: P<Node>) -> bool {
         || text.contains("import.meta.env")
         || text.contains("Deno.env")
         || text.contains("Bun.env")
-        || text.to_ascii_lowercase().contains("config")
+        || contains_ascii_ci(text, b"config")
 }
 
-fn is_strong_loader_callee(callee: P<Node>) -> bool {
-    let text = source_text(callee);
-    let lower = text.to_ascii_lowercase();
+fn is_strong_loader_text(text: &str) -> bool {
     STRONG_CONFIG_LOADERS.iter().any(|name| text.contains(name))
-        || lower.contains("toml")
-        || lower.contains("yaml")
-        || lower.contains("loadconfig")
-        || lower.contains("readconfig")
-        || lower.contains("parseconfig")
-}
-
-fn is_json_or_config_parse(callee: P<Node>) -> bool {
-    let text = source_text(callee);
-    text == "JSON.parse" || is_strong_loader_callee(callee)
+        || contains_ascii_ci(text, b"toml")
+        || contains_ascii_ci(text, b"yaml")
+        || contains_ascii_ci(text, b"loadconfig")
+        || contains_ascii_ci(text, b"readconfig")
+        || contains_ascii_ci(text, b"parseconfig")
 }

@@ -1,9 +1,9 @@
 use std::collections::BTreeSet;
-
-use serde::Serialize;
+use std::fmt;
+use std::ops::RangeInclusive;
 
 /// A declaration, identified by where its name is written. Paths are relative to the project root.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SymbolKey {
     pub file: String,
     pub pos: u32,
@@ -11,13 +11,19 @@ pub struct SymbolKey {
 }
 
 /// A node's span: 1-based lines, and 1-based columns in UTF-16 code units. The end column is the one after the node.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Location {
     pub file: String,
     pub line: u32,
     pub column: u32,
     pub end_line: u32,
     pub end_column: u32,
+}
+
+impl fmt::Display for Location {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}:{}", self.file, self.line, self.column)
+    }
 }
 
 #[derive(Debug)]
@@ -32,14 +38,22 @@ pub struct ProgramFacts {
     pub cli_only_packages: BTreeSet<String>,
 }
 
+/// What role a source file plays in the project.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    #[default]
+    Production,
+    Test,
+    /// Non-production files that are not unit tests: Storybook stories, fixtures, mocks, benchmarks and examples.
+    Support,
+    /// The header marks the file `@generated` or `@ts-nocheck`, or its path sits in a generated/vendored directory.
+    Generated,
+}
+
 #[derive(Debug, Default)]
 pub struct FileFacts {
     pub path: String,
-    pub test: bool,
-    /// Non-production files that are not unit tests: Storybook stories, fixtures, mocks, benchmarks and examples.
-    pub support: bool,
-    /// The header marks the file `@generated` or `@ts-nocheck`: it is generated or vendored.
-    pub generated: bool,
+    pub kind: FileKind,
     pub functions: Vec<Function>,
     pub calls: Vec<Call>,
     pub classes: Vec<Class>,
@@ -94,8 +108,14 @@ pub struct FileFacts {
     pub error_text_checks: Vec<ErrorTextCheck>,
 }
 
+impl FileFacts {
+    pub fn is_production(&self) -> bool {
+        self.kind == FileKind::Production
+    }
+}
+
 /// A call edge between two project callables (functions or class methods).
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct CallEdge {
     pub from: SymbolKey,
     pub to: SymbolKey,
@@ -103,40 +123,46 @@ pub struct CallEdge {
     pub to_async: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct AsyncCallable {
     pub key: SymbolKey,
     pub at: Location,
-    /// Function/method named `main`, `bootstrap`, `init`, or `start`.
+    /// Function/method named `main`, `bootstrap`, `init`, `start`, or `run`.
     pub is_startup_name: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct BlockingCall {
-    pub from: Option<SymbolKey>,
-    pub from_at: Option<Location>,
+    pub from: SymbolKey,
+    pub from_at: Location,
     pub in_async: bool,
     pub call: &'static str,
     pub async_alt: &'static str,
     pub at: Location,
 }
 
-#[derive(Clone, Debug)]
+/// Enclosing class metadata for a method stub.
+#[derive(Debug)]
+pub struct MethodOwner {
+    pub class: SymbolKey,
+    pub inherited: bool,
+    pub class_comments: Vec<String>,
+}
+
+#[derive(Debug)]
 pub struct Stub {
     pub key: SymbolKey,
     pub at: Location,
-    pub owner_class: Option<SymbolKey>,
-    pub inherited: bool,
-    /// Short summary of the constant returned, or empty for a bare `void` body.
-    pub returns: String,
+    pub owner: Option<MethodOwner>,
+    /// Short summary of the constant returned, or `None` for a bare `void` body.
+    pub returns: Option<String>,
     pub unused_params: Vec<String>,
     pub param_count: usize,
     pub comments: Vec<String>,
-    pub class_comments: Vec<String>,
     pub is_default_or_route_export: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct ConfigType {
     pub key: SymbolKey,
     /// True when the type's name carries a configuration suffix (`*Config`, `*Settings`, `*Options`, etc.).
@@ -144,7 +170,7 @@ pub struct ConfigType {
     pub fields: Vec<ConfigField>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct ConfigField {
     pub key: SymbolKey,
     pub at: Location,
@@ -153,7 +179,7 @@ pub struct ConfigField {
     pub nested: Vec<SymbolKey>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct ConfigLoad {
     pub target: SymbolKey,
     pub at: Location,
@@ -161,18 +187,33 @@ pub struct ConfigLoad {
     pub strong_source: bool,
 }
 
-#[derive(Clone, Debug)]
+/// Static message text carried by a `throw` or `Promise.reject`.
+#[derive(Debug, Clone)]
+pub enum ErrorMessage {
+    /// A single static string literal.
+    Exact(String),
+    /// Static literal chunks of a template literal or `+` concatenation.
+    Parts(Vec<String>),
+}
+
+impl ErrorMessage {
+    pub fn parts(&self) -> &[String] {
+        match self {
+            Self::Exact(text) => std::slice::from_ref(text),
+            Self::Parts(parts) => parts,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct ThrownError {
     pub from: Option<SymbolKey>,
     pub at: Location,
-    /// Set when the thrown message is a single static string literal.
-    pub exact_message: Option<String>,
-    /// Static literal chunks of the message (single element for string literal, multiple for template literals).
-    pub message_parts: Vec<String>,
+    pub message: ErrorMessage,
     pub error_class: Option<SymbolKey>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextMatchMethod {
     Includes,
     StartsWith,
@@ -193,7 +234,7 @@ impl TextMatchMethod {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct ErrorTextCheck {
     pub at: Location,
     pub method: TextMatchMethod,
@@ -207,7 +248,7 @@ pub struct ErrorTextCheck {
 }
 
 /// A compiler error reported by TypeScript (`tsrs`) for a project source file.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TypeError {
     pub at: Location,
     pub code: i32,
@@ -215,14 +256,14 @@ pub struct TypeError {
 }
 
 /// A null-handling expression or guard on a parameter that becomes dead if the parameter is non-nullish.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct NullCleanup {
     pub param: SymbolKey,
     pub kind: NullCleanupKind,
     pub at: Location,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NullCleanupKind {
     /// Replace `?.` with `.` (for `x?.prop`).
     OptionalDot,
@@ -233,7 +274,7 @@ pub enum NullCleanupKind {
 }
 
 /// A named `import { ... }` specifier that resolves to a project declaration.
-#[derive(Clone, Debug)]
+#[derive(Debug, Clone)]
 pub struct ImportBinding {
     pub target: SymbolKey,
     /// The full `import ...;` statement.
@@ -246,28 +287,43 @@ pub struct ImportBinding {
 }
 
 /// One entry in a class's `implements` clause that targets a project interface.
-#[derive(Clone, Debug)]
+#[derive(Debug, Clone)]
 pub struct ImplementsEntry {
     pub target: SymbolKey,
     /// The full `implements ...` heritage clause.
     pub clause: Location,
     /// This specific entry (`Plugin` or `Plugin<T>`).
     pub entry: Location,
-    /// How many entries the `implements` clause holds in total.
-    pub clause_len: usize,
+    /// True when this entry is the only one in the `implements` clause.
+    pub sole_in_clause: bool,
+}
+
+/// Which lines a `tsuka-ignore` directive covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectiveScope {
+    File,
+    /// Its own line when code comes before it, otherwise the next line of code and, below decorator lines, the
+    /// declaration they decorate.
+    Lines(RangeInclusive<u32>),
+}
+
+impl DirectiveScope {
+    pub fn covers(&self, line: u32) -> bool {
+        match self {
+            Self::File => true,
+            Self::Lines(range) => range.contains(&line),
+        }
+    }
 }
 
 /// A `// tsuka-ignore[<rule>,...]: <reason>` comment, or `tsuka-ignore-file` for the whole file.
 #[derive(Debug)]
 pub struct Directive {
     pub at: Location,
-    pub file_wide: bool,
+    pub scope: DirectiveScope,
     /// Sorted; empty when the brackets are missing or empty.
     pub rules: Vec<String>,
     pub reason: Option<String>,
-    /// The lines a line directive covers: its own line when code comes before it, otherwise the next line of code
-    /// and, below decorator lines, the declaration they decorate.
-    pub lines: (u32, u32),
 }
 
 /// `Date.now()`, `process.hrtime()`, or `setTimeout` and `setInterval` with a delay, resolved to the lib or Node
@@ -276,6 +332,23 @@ pub struct Directive {
 pub struct ClockRead {
     pub call: &'static str,
     pub at: Location,
+}
+
+/// Extra metadata recorded for `RefKind::Write` and `RefKind::Mutate` references.
+#[derive(Debug, Default, Clone)]
+pub struct WriteMeta {
+    /// For a member write or mutation, the declared symbol of the receiver expression (`obj` in `obj.prop = x`
+    /// or `ns.obj` in `ns.obj.prop = x`).
+    pub receiver: Option<SymbolKey>,
+    /// A member is written or changed on an object that the enclosing function, or the module, has just created
+    /// with `new` or an object literal and holds in a variable.
+    pub fresh: bool,
+    /// A member is written or changed on a value whose type is a mapped type (such as `Partial<T>`, `Pick<T, ...>`,
+    /// or `{ [K in keyof T]: ... }`), which borrows property declarations from `T` without being an instance of it.
+    pub mapped_receiver: bool,
+    /// For a standalone `RefKind::Write` expression statement whose receiver and assigned value are pure (effect-free),
+    /// the span of the entire statement.
+    pub statement: Option<Location>,
 }
 
 /// A use of a project declaration by name.
@@ -288,23 +361,10 @@ pub struct Ref {
     pub at: Location,
     /// For a member reference, the innermost class whose body the reference is written in.
     pub from_class: Option<SymbolKey>,
-    /// For a member write or mutation, the declared symbol of the receiver expression (`obj` in `obj.prop = x`
-    /// or `ns.obj` in `ns.obj.prop = x`).
-    pub receiver: Option<SymbolKey>,
-    /// A member is written or changed on an object that the enclosing function, or the module, has just created
-    /// with `new` or an object literal and holds in a variable.
-    pub fresh: bool,
-    /// A member is written or changed on a value whose type is a mapped type (such as `Partial<T>`, `Pick<T, ...>`,
-    /// or `{ [K in keyof T]: ... }`), which borrows property declarations from `T` without being an instance of it.
-    pub mapped_receiver: bool,
-    /// For a standalone `RefKind::Write` expression statement whose receiver and assigned value are pure (effect-free),
-    /// the span of the entire statement.
-    pub write_statement: Option<Location>,
+    /// Extra metadata for `RefKind::Write` and `RefKind::Mutate` references.
+    pub write: Option<Box<WriteMeta>>,
     /// True when the reference is written as a plain identifier (`foo`), not as a member access (`ns.foo`).
     pub direct_ident: bool,
-    /// For `RefKind::Keys`: true when the wrapper is a safe utility like `Partial<T>`, `Readonly<T>`, or `Required<T>`
-    /// that preserves individual property reads rather than iterating all keys.
-    pub safe_keys: bool,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -326,8 +386,11 @@ pub enum RefKind {
     /// A type position, `typeof` in a type included.
     Type,
     /// A type position that reads the type's member names: `keyof`, an indexed access, or a type argument of a
-    /// type alias such as `Partial` or `Pick`.
-    Keys,
+    /// type alias such as `Partial` or `Pick`. `safe` is true for wrappers (`Partial`, `Readonly`, `Required`) that
+    /// preserve individual property reads rather than iterating all keys.
+    Keys {
+        safe: bool,
+    },
     InstanceOf,
     Extends,
     /// A class names the type in `implements`, or an object of the type is made without a class of its own: an
@@ -343,7 +406,7 @@ pub enum RefKind {
 impl RefKind {
     /// A use of the value rather than of the type: the kinds that order module loading.
     pub fn by_value(self) -> bool {
-        !matches!(self, RefKind::Type | RefKind::Keys | RefKind::Implements)
+        !matches!(self, RefKind::Type | RefKind::Keys { .. } | RefKind::Implements)
     }
 }
 
@@ -366,13 +429,19 @@ pub struct Class {
     pub members: Vec<Member>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visibility {
+    Public,
+    Protected,
+    Private,
+}
+
 #[derive(Debug)]
 pub struct Member {
     pub key: SymbolKey,
     pub at: Location,
     pub kind: MemberKind,
-    pub is_private: bool,
-    pub is_protected: bool,
+    pub visibility: Visibility,
     pub is_static: bool,
     pub decorated: bool,
     /// A base type declares a member with the same name, so the member can be read through that type.
@@ -389,7 +458,7 @@ pub struct Member {
     pub is_override: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct MethodForward {
     pub field: SymbolKey,
     pub target_owner: SymbolKey,
@@ -458,15 +527,34 @@ pub struct TypeParam {
     pub has_default: bool,
 }
 
+/// A parameter's default initializer (`= expr`).
+#[derive(Debug)]
+pub struct ParamDefault {
+    pub text: String,
+    /// The default expression computes a runtime value or references an injected/ambient dependency rather than a
+    /// static constant.
+    pub ambient: bool,
+    /// For a parameter with both an explicit type annotation and a default initializer (`unit: string = "ms"`), the
+    /// span from the end of the type annotation to the end of the initializer (` = "ms"`).
+    pub tail: Option<Location>,
+}
+
+/// A source span and the replacement type text with `null` and `undefined` stripped.
+#[derive(Debug)]
+pub struct TypeReplacement {
+    pub at: Location,
+    pub text: String,
+}
+
 #[derive(Debug)]
 pub struct Param {
     /// `None` for a destructuring pattern.
     pub key: Option<SymbolKey>,
     pub at: Location,
-    pub default: Option<String>,
-    /// The default expression computes a runtime value or references an injected/ambient dependency rather than a
-    /// static constant.
-    pub ambient_default: bool,
+    pub default: Option<ParamDefault>,
+    /// True when an optional (`?`) parameter is typed as a dependency-injection bag whose fields hold injected
+    /// functions or modules.
+    pub di_bag: bool,
     pub rest: bool,
     /// Its declared type admits `null` or `undefined`, `?` included.
     pub nullable: bool,
@@ -474,10 +562,7 @@ pub struct Param {
     pub question: Option<Location>,
     /// When the explicit type annotation contains `null`/`undefined` in a union and has remaining non-nullish
     /// members, the annotation span and the replacement type text with `null` and `undefined` stripped.
-    pub non_nullish_type: Option<(Location, String)>,
-    /// For a parameter with both an explicit type annotation and a default initializer (`unit: string = "ms"`), the
-    /// span from the end of the type annotation to the end of the initializer (` = "ms"`).
-    pub default_tail: Option<Location>,
+    pub non_nullish_type: Option<TypeReplacement>,
 }
 
 /// A return type that the function declares and that admits `null` or `undefined`.
@@ -502,12 +587,20 @@ pub struct Instantiation {
     pub args: Vec<Option<TypeName>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct TypeName {
     /// Fully qualified, so that two types with the same name differ.
     pub qualified: String,
     pub shown: String,
 }
+
+impl PartialEq for TypeName {
+    fn eq(&self, other: &Self) -> bool {
+        self.qualified == other.qualified
+    }
+}
+
+impl Eq for TypeName {}
 
 #[derive(Debug)]
 pub struct BodyShape {
@@ -584,3 +677,5 @@ impl PartialEq for ArgValue {
         }
     }
 }
+
+impl Eq for ArgValue {}

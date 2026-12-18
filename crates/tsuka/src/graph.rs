@@ -1,7 +1,9 @@
 //! Directed graphs over node indices. Adjacency lists must be sorted for the output to be deterministic.
 
+use std::collections::VecDeque;
+
 /// Strongly connected components with more than one node, each sorted, in order of their smallest node.
-pub fn cycles(adjacency: &[Vec<usize>]) -> Vec<Vec<usize>> {
+pub(crate) fn cycles(adjacency: &[Vec<usize>]) -> Vec<Vec<usize>> {
     const UNSEEN: usize = usize::MAX;
     let count = adjacency.len();
     let mut order = vec![UNSEEN; count];
@@ -27,10 +29,12 @@ pub fn cycles(adjacency: &[Vec<usize>]) -> Vec<Vec<usize>> {
             }
             if let Some(&target) = adjacency[node].get(*edge) {
                 *edge += 1;
-                if order[target] == UNSEEN {
-                    calls.push((target, 0));
-                } else if on_stack[target] {
-                    low[node] = low[node].min(order[target]);
+                if let Some(&target_order) = order.get(target) {
+                    if target_order == UNSEEN {
+                        calls.push((target, 0));
+                    } else if on_stack[target] {
+                        low[node] = low[node].min(target_order);
+                    }
                 }
                 continue;
             }
@@ -58,49 +62,113 @@ pub fn cycles(adjacency: &[Vec<usize>]) -> Vec<Vec<usize>> {
     components
 }
 
-/// All nodes reachable from `start` via directed edges in `adjacency`.
-pub fn reachable_from(adjacency: &[Vec<usize>], start: usize) -> Vec<bool> {
+/// Whether `to` is reachable from `from` via directed edges in `adjacency`.
+pub(crate) fn can_reach(adjacency: &[Vec<usize>], from: usize, to: usize) -> bool {
+    if from >= adjacency.len() || to >= adjacency.len() {
+        return false;
+    }
+    if from == to {
+        return true;
+    }
     let mut seen = vec![false; adjacency.len()];
-    seen[start] = true;
-    let mut queue = std::collections::VecDeque::from([start]);
+    seen[from] = true;
+    let mut queue = VecDeque::from([from]);
     while let Some(node) = queue.pop_front() {
         for &target in &adjacency[node] {
-            if !seen[target] {
-                seen[target] = true;
+            if target == to {
+                return true;
+            }
+            if let Some(target_seen) = seen.get_mut(target)
+                && !*target_seen
+            {
+                *target_seen = true;
                 queue.push_back(target);
             }
         }
     }
-    seen
+    false
 }
 
 /// The shortest path from `from` to `to` through nodes allowed by `inside`, both ends included.
-pub fn shortest_path(
+pub(crate) fn shortest_path(
     adjacency: &[Vec<usize>],
     from: usize,
     to: usize,
     inside: impl Fn(usize) -> bool,
 ) -> Option<Vec<usize>> {
     let mut previous = vec![None; adjacency.len()];
-    let mut queue = std::collections::VecDeque::from([from]);
-    previous[from] = Some(from);
+    *previous.get_mut(from)? = Some(from);
+    let mut queue = VecDeque::from([from]);
     while let Some(node) = queue.pop_front() {
         if node == to {
             let mut path = vec![to];
-            while let Some(&last) = path.last()
-                && last != from
-            {
-                path.push(previous[last].expect("every queued node has a predecessor"));
+            let mut cur = to;
+            while cur != from {
+                let prev = previous[cur]?;
+                path.push(prev);
+                cur = prev;
             }
             path.reverse();
             return Some(path);
         }
         for &target in &adjacency[node] {
-            if inside(target) && previous[target].is_none() {
-                previous[target] = Some(node);
+            if inside(target)
+                && let Some(slot) = previous.get_mut(target)
+                && slot.is_none()
+            {
+                *slot = Some(node);
                 queue.push_back(target);
             }
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_and_out_of_bounds_graphs_do_not_panic() {
+        let empty: Vec<Vec<usize>> = Vec::new();
+        assert!(cycles(&empty).is_empty());
+        assert!(!can_reach(&empty, 0, 0));
+        assert_eq!(shortest_path(&empty, 0, 0, |_| true), None);
+
+        let small = vec![vec![99], vec![]];
+        assert!(cycles(&small).is_empty());
+        assert!(!can_reach(&small, 0, 5));
+        assert!(!can_reach(&small, 5, 0));
+        assert_eq!(shortest_path(&small, 5, 0, |_| true), None);
+    }
+
+    #[test]
+    fn singletons_self_loops_and_diamond_dag_have_no_multi_node_cycles() {
+        let self_loop = vec![vec![0]];
+        assert!(cycles(&self_loop).is_empty());
+        assert!(can_reach(&self_loop, 0, 0));
+        assert_eq!(shortest_path(&self_loop, 0, 0, |_| true), Some(vec![0]));
+
+        // 0 -> 1, 0 -> 2, 1 -> 3, 2 -> 3
+        let diamond = vec![vec![1, 2], vec![3], vec![3], vec![]];
+        assert!(cycles(&diamond).is_empty());
+        assert!(can_reach(&diamond, 0, 3));
+        assert!(!can_reach(&diamond, 3, 0));
+        assert!(!can_reach(&diamond, 1, 2));
+        assert_eq!(shortest_path(&diamond, 0, 3, |_| true), Some(vec![0, 1, 3]));
+        assert_eq!(shortest_path(&diamond, 0, 3, |n| n != 1), Some(vec![0, 2, 3]));
+        assert_eq!(shortest_path(&diamond, 0, 3, |n| n != 1 && n != 2), None);
+    }
+
+    #[test]
+    fn finds_multiple_sccs_and_disconnected_components() {
+        // Component A: 0 <-> 1, bridge 1 -> 2, Component B: 2 -> 3 -> 4 -> 2, isolated 5
+        let adj = vec![vec![1], vec![0, 2], vec![3], vec![4], vec![2], vec![]];
+        assert_eq!(cycles(&adj), vec![vec![0, 1], vec![2, 3, 4]]);
+        assert!(can_reach(&adj, 0, 4));
+        assert!(!can_reach(&adj, 2, 0));
+        assert!(!can_reach(&adj, 0, 5));
+        assert_eq!(shortest_path(&adj, 0, 4, |_| true), Some(vec![0, 1, 2, 3, 4]));
+        assert_eq!(shortest_path(&adj, 0, 4, |n| n != 2), None);
+    }
 }
