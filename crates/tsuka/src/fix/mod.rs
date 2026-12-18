@@ -1,7 +1,10 @@
 mod edits;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fmt::{self, Write as _};
+use std::fs;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -134,7 +137,7 @@ pub fn fix(root: &Path, options: &Options, fixing: &FixOptions) -> Result<Fixed,
         require_tracked(root, &files).map_err(FixError::DirtyTree)?;
     }
 
-    let existing = locate_errors(&mut sources, &baseline_errors)?;
+    let existing = locate_errors(&mut sources, &plan.changes, &baseline_errors)?;
     let mut fixer =
         Fixer { root, sem_options: &sem_options, sources: &mut sources, existing, broken: Vec::new(), verified: None };
     let all_indices: Vec<usize> = (0..plan.changes.len()).collect();
@@ -147,7 +150,7 @@ pub fn fix(root: &Path, options: &Options, fixing: &FixOptions) -> Result<Fixed,
     } else {
         let after_facts = if let Some(verified) = verified {
             if !fixing.dry_run {
-                sources.write_to_disk(&verified.texts)?;
+                sources.write_to_disk(&verified.draft)?;
             }
             verified.facts
         } else {
@@ -155,7 +158,7 @@ pub fn fix(root: &Path, options: &Options, fixing: &FixOptions) -> Result<Fixed,
             let overlay = if fixing.dry_run {
                 draft.texts
             } else {
-                sources.write_to_disk(&draft.texts)?;
+                sources.write_to_disk(&draft)?;
                 BTreeMap::new()
             };
             tsuka_semantic::analyze_overlay(root, &sem_options, &overlay).map_err(FixError::Analysis)?
@@ -211,8 +214,8 @@ fn plan(sources: &mut Sources, findings: &[Finding], notes: &[Note]) -> Result<P
 }
 
 /// Of the `proposed` changes, in priority order, keeps those that do not clash with an earlier change.
-/// Edits completely inside an earlier deletion are dropped (they go with the deleted lines); a change whose
-/// edits all sit inside an earlier deletion is dropped silently.
+/// A change whose edits all sit inside an earlier deletion is dropped silently: it goes with the deleted lines.
+/// A change with only some edits there clashes, since it would be left half done if the deletion were backed out.
 fn choose(proposed: Vec<(Applied, Option<Vec<TextEdit>>)>) -> Plan {
     let mut changes: Vec<Change> = Vec::new();
     let mut unmatched = Vec::new();
@@ -221,29 +224,24 @@ fn choose(proposed: Vec<(Applied, Option<Vec<TextEdit>>)>) -> Plan {
             unmatched.push(info);
             continue;
         };
-        let remaining: Vec<TextEdit> = edits
-            .into_iter()
-            .filter(|edit| {
-                !changes.iter().flat_map(|change| &change.edits).any(|other| {
-                    other.text.is_empty()
-                        && other.file == edit.file
-                        && other.start <= edit.start
-                        && edit.end <= other.end
-                })
+        let earlier = || changes.iter().flat_map(|change| &change.edits);
+        let deleted = |edit: &TextEdit| {
+            earlier().any(|other| {
+                other.text.is_empty() && other.file == edit.file && other.start <= edit.start && edit.end <= other.end
             })
-            .collect();
-        if remaining.is_empty() {
+        };
+        let subsumed = edits.iter().filter(|edit| deleted(edit)).count();
+        if subsumed == edits.len() {
             continue;
         }
-        info.files = remaining.iter().map(|edit| edit.file.clone()).collect();
-        let has_clash = remaining.iter().any(|edit| {
-            changes.iter().flat_map(|change| &change.edits).any(|other| other != edit && other.overlaps(edit))
-        });
+        info.files = edits.iter().map(|edit| edit.file.clone()).collect();
+        let has_clash =
+            subsumed > 0 || edits.iter().any(|edit| earlier().any(|other| other != edit && other.overlaps(edit)));
         if has_clash {
             unmatched.push(info);
             continue;
         }
-        changes.push(Change { info, edits: remaining });
+        changes.push(Change { info, edits });
     }
     Plan { changes, unmatched }
 }
@@ -278,20 +276,40 @@ fn plan_ops(sources: &mut Sources, ops: &[FixOp]) -> Result<Option<Vec<TextEdit>
     Ok(Some(edits))
 }
 
+/// Where a TypeScript error sits: a byte offset in a file the draft edits, or the line and UTF-16 column in a file
+/// it leaves alone.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum ErrorAt {
+    Offset(usize),
+    LineColumn(u32, u32),
+}
+
+/// A TypeScript error before the fixes. `offset` is only known in files that some change edits: `tsuka fix`
+/// reads no other file, so those need not be UTF-8.
 struct LocatedError {
     file: String,
     code: i32,
-    offset: usize,
+    line: u32,
+    column: u32,
+    offset: Option<usize>,
 }
 
-fn locate_errors(sources: &mut Sources, errors: &[TypeError]) -> Result<Vec<LocatedError>, FixError> {
+fn locate_errors(
+    sources: &mut Sources,
+    changes: &[Change],
+    errors: &[TypeError],
+) -> Result<Vec<LocatedError>, FixError> {
+    let edited: BTreeSet<&str> =
+        changes.iter().flat_map(|change| &change.edits).map(|edit| edit.file.as_str()).collect();
     let mut located = Vec::with_capacity(errors.len());
     for err in errors {
-        if let Some((text, lines)) = sources.original(&err.at.file)?
-            && let Some(offset) = lines.offset(text, err.at.line, err.at.column)
-        {
-            located.push(LocatedError { file: err.at.file.clone(), code: err.code, offset });
-        }
+        let offset = if edited.contains(err.at.file.as_str()) {
+            sources.original(&err.at.file)?.and_then(|(text, lines)| lines.offset(text, err.at.line, err.at.column))
+        } else {
+            None
+        };
+        let (line, column) = (err.at.line, err.at.column);
+        located.push(LocatedError { file: err.at.file.clone(), code: err.code, line, column, offset });
     }
     Ok(located)
 }
@@ -338,7 +356,7 @@ fn build_draft(sources: &mut Sources, changes: &[Change], chosen: &[usize]) -> R
 }
 
 struct Verified {
-    texts: BTreeMap<String, FileOverride>,
+    draft: Draft,
     facts: ProgramFacts,
 }
 
@@ -397,51 +415,49 @@ impl Fixer<'_> {
                 Err(error) => return Ok(Some(error.to_string())),
             }
         };
-        if let Some(fresh) = self.first_fresh_error(&errors, &draft)? {
+        if let Some(fresh) = self.first_fresh_error(&errors, &draft) {
             return Ok(Some(format!("{}: TS{}: {}", fresh.at, fresh.code, fresh.message)));
         }
         if let Some(facts) = facts {
-            self.verified = Some(Verified { texts: draft.texts, facts });
+            self.verified = Some(Verified { draft, facts });
         }
         Ok(None)
     }
 
-    fn first_fresh_error<'a>(
-        &mut self,
-        errors: &'a [TypeError],
-        draft: &Draft,
-    ) -> Result<Option<&'a TypeError>, FixError> {
-        let mut expected: BTreeMap<(&str, i32, usize), usize> = BTreeMap::new();
+    fn first_fresh_error<'a>(&self, errors: &'a [TypeError], draft: &Draft) -> Option<&'a TypeError> {
+        let mut expected: BTreeMap<(&str, i32, ErrorAt), usize> = BTreeMap::new();
         for err in &self.existing {
-            if let Some(at) = draft.map_offset(&err.file, err.offset) {
+            let at = if draft.texts.contains_key(&err.file) {
+                err.offset.and_then(|offset| draft.map_offset(&err.file, offset)).map(ErrorAt::Offset)
+            } else {
+                Some(ErrorAt::LineColumn(err.line, err.column))
+            };
+            if let Some(at) = at {
                 *expected.entry((err.file.as_str(), err.code, at)).or_default() += 1;
             }
         }
         let mut draft_lines: BTreeMap<&str, Lines> = BTreeMap::new();
         for err in errors {
-            let offset = match draft.texts.get(&err.at.file) {
+            let at = match draft.texts.get(&err.at.file) {
                 Some(FileOverride::Replace(edited)) => {
                     let lines = draft_lines.entry(err.at.file.as_str()).or_insert_with(|| Lines::new(edited));
-                    lines.offset(edited, err.at.line, err.at.column)
+                    lines.offset(edited, err.at.line, err.at.column).map(ErrorAt::Offset)
                 }
                 Some(FileOverride::Delete) => None,
-                None => self
-                    .sources
-                    .original(&err.at.file)?
-                    .and_then(|(text, lines)| lines.offset(text, err.at.line, err.at.column)),
+                None => Some(ErrorAt::LineColumn(err.at.line, err.at.column)),
             };
-            let Some(offset) = offset else {
-                return Ok(Some(err));
+            let Some(at) = at else {
+                return Some(err);
             };
-            if let Some(count) = expected.get_mut(&(err.at.file.as_str(), err.code, offset))
+            if let Some(count) = expected.get_mut(&(err.at.file.as_str(), err.code, at))
                 && *count > 0
             {
                 *count -= 1;
                 continue;
             }
-            return Ok(Some(err));
+            return Some(err);
         }
-        Ok(None)
+        None
     }
 }
 
@@ -499,6 +515,48 @@ fn require_tracked(root: &Path, files: &BTreeSet<&str>) -> Result<(), String> {
          --allow-dirty:\n{}",
         String::from_utf8_lossy(&output.stderr).trim_end()
     ))
+}
+
+/// Replaces the contents of `path` so that a crash never leaves it half written: writes a temporary file next to
+/// the file and renames it over. A symlink stays a symlink (the file it points to is replaced), the file keeps its
+/// permissions, and a read-only file is refused as `fs::write` would. A hard-linked file comes apart from its other
+/// names.
+pub fn write_atomically(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let mut target = path.to_path_buf();
+    let mut hops = 0;
+    while let Ok(link) = fs::read_link(&target) {
+        hops += 1;
+        if hops > 40 {
+            return Err(io::Error::other("too many levels of symbolic links"));
+        }
+        target.pop();
+        target.push(link);
+    }
+    let permissions = match fs::metadata(&target) {
+        Ok(meta) if meta.permissions().readonly() => return Err(io::ErrorKind::PermissionDenied.into()),
+        Ok(meta) => Some(meta.permissions()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
+    let mut temp_name = OsString::from(".");
+    temp_name.push(target.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+    temp_name.push(format!(".tsuka-{}.tmp", std::process::id()));
+    let temp = target.with_file_name(temp_name);
+    // `create_new` never follows a symlink planted at the temporary name.
+    let file = fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+    let written = fill(file, permissions, contents).and_then(|()| fs::rename(&temp, &target));
+    if written.is_err() {
+        let _ = fs::remove_file(&temp); // Best effort: the write error is the one to report.
+    }
+    written
+}
+
+fn fill(mut file: fs::File, permissions: Option<fs::Permissions>, contents: &[u8]) -> io::Result<()> {
+    if let Some(permissions) = permissions {
+        file.set_permissions(permissions)?;
+    }
+    file.write_all(contents)?;
+    file.sync_all()
 }
 
 /// The human-readable summary `tsuka fix` prints.
@@ -572,6 +630,34 @@ fn counted(count: usize, noun: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn proposed(label: &str, edits: &[(usize, usize, &str)]) -> (Applied, Option<Vec<TextEdit>>) {
+        let at = Location { file: "src/a.ts".into(), line: 1, column: 1, end_line: 1, end_column: 1 };
+        let info = Applied { rule: None, at, label: label.into(), files: BTreeSet::new() };
+        let edits = edits
+            .iter()
+            .map(|&(start, end, text)| TextEdit {
+                file: "src/a.ts".into(),
+                start,
+                end,
+                text: text.into(),
+                lines: false,
+            })
+            .collect();
+        (info, Some(edits))
+    }
+
+    #[test]
+    fn choose_refuses_a_change_left_half_inside_an_earlier_deletion() {
+        let plan = choose(vec![
+            proposed("delete", &[(10, 30, "")]),
+            proposed("half", &[(12, 15, "x"), (40, 45, "y")]),
+            proposed("inside", &[(20, 25, "z")]),
+        ]);
+        let labels = |items: Vec<&Applied>| items.into_iter().map(|info| info.label.clone()).collect::<Vec<_>>();
+        assert_eq!(labels(plan.changes.iter().map(|change| &change.info).collect()), ["delete"]);
+        assert_eq!(labels(plan.unmatched.iter().collect()), ["half"]);
+    }
 
     #[test]
     fn fix_order_names_only_known_rules() {
