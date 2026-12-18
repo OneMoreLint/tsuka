@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use tsuka_semantic::facts::{ErrorMessage, ErrorTextCheck, SymbolKey, TextMatchMethod, ThrownError};
 
-use super::{Check, OVERWIDE, key, list_locations, snippet};
+use super::{Check, OVERWIDE, key, list, snippet};
 use crate::index::Index;
 use crate::{Finding, Profile, Rule, ends_with_ignore_ascii_case, starts_with_ignore_ascii_case};
 
@@ -154,7 +154,7 @@ fn report(check: &ErrorTextCheck, first: &ThrownError, matched: &[&ThrownError])
             check.method.label()
         ),
         evidence: vec![
-            format!("matches thrown message at {}", list_locations(matched.iter().map(|thrown| &thrown.at))),
+            format!("matches thrown message at {}", list(matched.iter().map(|thrown| &thrown.at))),
             "error messages are prose for humans: rewording the message silently breaks this branch".to_owned(),
         ],
         fix,

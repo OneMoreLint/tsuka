@@ -1,7 +1,7 @@
 use tsuka_semantic::facts::{Call, Function, Location, NullCleanupKind, Param, RefKind, Returns};
 
 use super::invariant_argument::{self, ParamLabel};
-use super::{Check, OVERWIDE, key, list_locations, snippet};
+use super::{Check, OVERWIDE, key, list, snippet};
 use crate::fix::FixOp;
 use crate::index::Index;
 use crate::{Finding, Profile, Rule};
@@ -77,12 +77,12 @@ fn param_finding(index: &Index<'_>, function: &Function, param: &Param, position
         format!(
             "{} {noun}, tests included, {verb} a value whose type rules out `null` and `undefined`: {}",
             calls.len(),
-            list_locations(calls.iter().map(|call| &call.at))
+            list(calls.iter().map(|call| &call.at))
         ),
         format!("`{name}` is not passed around as a value and is not reachable from an entry point"),
     ];
     if !checks.is_empty() {
-        evidence.push(format!("these checks of {label} are then dead: {}", list_locations(checks)));
+        evidence.push(format!("these checks of {label} are then dead: {}", list(checks)));
         fix.push_str(", and remove the checks");
     }
     let mut autofix = Vec::new();

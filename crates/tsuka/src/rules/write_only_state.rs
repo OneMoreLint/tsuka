@@ -1,6 +1,6 @@
 use tsuka_semantic::facts::{Location, MemberKind, Ref, RefKind, SymbolKey, Visibility};
 
-use super::{Check, STATE, key, list_locations};
+use super::{Check, STATE, key, list};
 use crate::fix::FixOp;
 use crate::index::Index;
 use crate::{Finding, Profile, Rule};
@@ -93,7 +93,7 @@ fn report(key: String, name: &str, at: &Location, writes: &[&Ref], exported: &st
         at: at.clone(),
         message: format!("`{name}` is written but never read"),
         evidence: vec![
-            format!("written at {}", list_locations(writes.iter().map(|write| &write.at))),
+            format!("written at {}", list(writes.iter().map(|write| &write.at))),
             format!(
                 "no code, tests included, reads it by name or reads the whole object; `{exported}` is not reachable \
                  from an entry point"
