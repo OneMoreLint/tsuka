@@ -1,0 +1,10 @@
+A test that `tsconfig.json` leaves out gets `greet` through a helper that re-exports it, and passes `null`.
+
+--- tests/helpers.ts
++++
+export { greet } from "../src/users.js";
+--- tests/users.test.ts
++++
+import { greet } from "./helpers.js";
+
+console.log(greet(null, "!"));

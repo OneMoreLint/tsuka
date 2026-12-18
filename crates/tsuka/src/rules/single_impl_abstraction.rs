@@ -122,7 +122,7 @@ impl<'a> Modules<'a> {
         let mut edges: BTreeMap<(usize, usize), Option<&SymbolKey>> = BTreeMap::new();
         for (from, file) in index.production_files().enumerate() {
             for reference in file.refs.iter().filter(|reference| reference.import != Import::None) {
-                if let Some(&to) = position.get(reference.to.file.as_str()).filter(|&&to| to != from) {
+                if let Some(&to) = position.get(reference.to.file.as_ref()).filter(|&&to| to != from) {
                     edges
                         .entry((from, to))
                         .and_modify(|sole| {
@@ -149,7 +149,7 @@ impl<'a> Modules<'a> {
     /// naming the implementation where the abstraction is named would make a module cycle.
     pub(super) fn is_port(&self, index: &Index<'_>, abstraction: &SymbolKey, implementation_file: &str) -> bool {
         let (Some(&declared), Some(&implemented)) =
-            (self.position.get(abstraction.file.as_str()), self.position.get(implementation_file))
+            (self.position.get(abstraction.file.as_ref()), self.position.get(implementation_file))
         else {
             return false;
         };
@@ -169,7 +169,7 @@ impl<'a> Modules<'a> {
             .refs_of(abstraction)
             .iter()
             .filter(|reference| reference.kind != RefKind::Implements)
-            .filter_map(|reference| self.position.get(reference.at.file.as_str()))
+            .filter_map(|reference| self.position.get(reference.at.file.as_ref()))
             .any(|&user| user != implemented && from_implemented.get(user).copied().unwrap_or(false))
     }
 }

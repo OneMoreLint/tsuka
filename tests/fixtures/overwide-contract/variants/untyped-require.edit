@@ -1,0 +1,7 @@
+A test loads the module with `require`, whose result is untyped, so calls through it cannot be counted.
+
+--- test/users.test.ts
++++
+const users = require("../src/users.js");
+
+console.log(users.greet());

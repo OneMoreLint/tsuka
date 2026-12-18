@@ -149,7 +149,7 @@ fn is_reachable_in_production(index: &Index<'_>, stub: &Stub) -> bool {
 fn report(stub: &Stub, comment: &str) -> Finding {
     let display_name = match &stub.owner {
         Some(owner) => format!("{}.{}", owner.class.name, stub.key.name),
-        None => stub.key.name.clone(),
+        None => stub.key.name.to_string(),
     };
     let returns_desc = match &stub.returns {
         None => "does nothing".to_owned(),

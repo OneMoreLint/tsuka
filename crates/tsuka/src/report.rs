@@ -26,7 +26,7 @@ pub fn pretty(root: &Path, outcome: &Outcome, color: bool) -> String {
             writeln!(out, "{paint}{}[{}]{reset}{bold}: {}{reset}", severity.name(), finding.rule.name, finding.message);
         let _ = writeln!(out, "{:gutter$}{bold_cyan}-->{reset} {at}", "");
 
-        let source = sources.entry(&at.file).or_insert_with(|| read_source(&root.join(&at.file))).as_deref();
+        let source = sources.entry(&at.file).or_insert_with(|| read_source(&root.join(&*at.file))).as_deref();
         if let Some(snippet) = source.and_then(|text| extract_snippet(text, at)) {
             let offset = snippet.offset;
             let width = snippet.width;

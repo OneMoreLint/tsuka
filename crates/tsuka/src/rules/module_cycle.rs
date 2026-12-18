@@ -50,10 +50,10 @@ fn check(index: &Index<'_>) -> Vec<Finding> {
         let values =
             file.refs.iter().filter(|reference| reference.import == Import::Value && reference.kind.by_value());
         for reference in values {
-            let Some(&to) = position.get(reference.to.file.as_str()).filter(|&&to| to != from) else {
+            let Some(&to) = position.get(reference.to.file.as_ref()).filter(|&&to| to != from) else {
                 continue;
             };
-            let name = reference.to.name.as_str();
+            let name = reference.to.name.as_ref();
             edges
                 .entry((from, to))
                 .and_modify(|edge| {

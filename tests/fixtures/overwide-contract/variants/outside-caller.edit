@@ -1,0 +1,18 @@
+A script that `tsconfig.json` leaves out imports `greet` and passes `null`, so its calls count. Nothing in the
+script is checked or counted as production code: `label` would be overwide, and `welcome` would be a clone of
+`greet`.
+
+--- scripts/seed.ts
++++
+import { greet, type User } from "../src/users.js";
+
+function label(name: string | null): string {
+  return name ?? "anon";
+}
+
+export function welcome(user: User | null, punctuation?: string): string {
+  if (user == null) return "hi";
+  return `hi ${user?.name}${punctuation ?? "!"}`;
+}
+
+console.log(greet(null), label("seed"), welcome(null));

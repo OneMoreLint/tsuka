@@ -64,7 +64,7 @@ pub(super) fn directives(path: &str, file: P<SourceFile>) -> Vec<Directive> {
                     DirectiveScope::Lines(first..=last)
                 }
             };
-            let at = Location { file: path.to_owned(), line, column, end_line, end_column };
+            let at = Location { file: super::intern(path), line, column, end_line, end_column };
             Some(Directive { at, scope, rules: parsed.rules, reason: parsed.reason })
         })
         .collect()

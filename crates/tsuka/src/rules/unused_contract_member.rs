@@ -63,7 +63,7 @@ fn check(index: &Index<'_>) -> Vec<Finding> {
 
 fn unused_interface(index: &Index<'_>, interface: &Interface, classes: &[&Class]) -> Finding {
     let name = &interface.key.name;
-    let implementers = list_names(classes.iter().map(|class| class.key.name.as_str()));
+    let implementers = list_names(classes.iter().map(|class| class.key.name.as_ref()));
     let implements: Vec<&ImplementsEntry> = classes
         .iter()
         .flat_map(|class| class.implements.iter().filter(|entry| entry.target == interface.key))
@@ -104,7 +104,7 @@ fn unused_interface(index: &Index<'_>, interface: &Interface, classes: &[&Class]
 fn unused_member(index: &Index<'_>, interface: &Interface, member: &Member, classes: &[&Class]) -> Finding {
     let contract = &interface.key.name;
     let name = &member.key.name;
-    let implementers = list_names(classes.iter().map(|class| class.key.name.as_str()));
+    let implementers = list_names(classes.iter().map(|class| class.key.name.as_ref()));
     let direct: BTreeSet<&Location> = classes
         .iter()
         .flat_map(|class| &class.members)
@@ -156,12 +156,12 @@ fn member_autofix(
     if has_direct_uses {
         return ops;
     }
-    let name = member.key.name.as_str();
+    let name = member.key.name.as_ref();
     for class in classes {
         if declared_by_other_super(index, class, &interface.key, name) {
             continue;
         }
-        for implemented in class.members.iter().filter(|m| m.key.name == name) {
+        for implemented in class.members.iter().filter(|m| m.key.name.as_ref() == name) {
             if !implemented.decorated
                 && !implemented.is_override
                 && implemented.pure_initializer
@@ -175,13 +175,13 @@ fn member_autofix(
 }
 
 fn declared_by_other_super(index: &Index<'_>, class: &Class, interface: &SymbolKey, name: &str) -> bool {
-    index.ancestors(&class.key).skip(1).any(|base| base.members.iter().any(|m| m.key.name == name))
+    index.ancestors(&class.key).skip(1).any(|base| base.members.iter().any(|m| m.key.name.as_ref() == name))
         || class
             .implements
             .iter()
             .filter(|other| other.target != *interface)
             .filter_map(|other| index.interfaces.get(&other.target))
-            .any(|other| other.members.iter().any(|m| m.key.name == name))
+            .any(|other| other.members.iter().any(|m| m.key.name.as_ref() == name))
 }
 
 /// When TypeScript infers a value as a union of implementing classes (`A | B`), accessing `x.member` resolves to
@@ -190,7 +190,7 @@ fn declared_by_other_super(index: &Index<'_>, class: &Class, interface: &SymbolK
 fn used_on_union(index: &Index<'_>, classes: &[&Class], name: &str) -> bool {
     let mut first_owner: BTreeMap<&Location, &SymbolKey> = BTreeMap::new();
     for class in classes {
-        for member in class.members.iter().filter(|member| member.key.name == name) {
+        for member in class.members.iter().filter(|member| member.key.name.as_ref() == name) {
             for reference in index.refs_of(&member.key) {
                 if *first_owner.entry(&reference.at).or_insert(&class.key) != &class.key {
                     return true;

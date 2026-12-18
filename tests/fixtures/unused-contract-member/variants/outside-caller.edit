@@ -1,0 +1,8 @@
+A script that `tsconfig.json` leaves out calls `size` through `Store`.
+
+--- scripts/report.ts
++++
+import { MemoryStore, type Store } from "../src/store.js";
+
+const store: Store = new MemoryStore();
+console.log(store.size());

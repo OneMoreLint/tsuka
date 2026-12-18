@@ -38,7 +38,7 @@ pub(super) struct ParamLabel<'a> {
 
 impl<'a> ParamLabel<'a> {
     pub(super) fn new(param: &'a Param, position: usize) -> Self {
-        ParamLabel { name: param.key.as_ref().map(|key| key.name.as_str()), position }
+        ParamLabel { name: param.key.as_ref().map(|key| key.name.as_ref()), position }
     }
 
     pub(super) fn finding_key(&self, file: &str, function: &str) -> String {

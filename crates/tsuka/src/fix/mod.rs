@@ -65,6 +65,16 @@ pub(crate) enum FixOp {
     RemoveImport(ImportBinding),
 }
 
+impl FixOp {
+    pub(crate) fn file(&self) -> &str {
+        match self {
+            Self::Replace(at, _) | Self::DeleteCode(at) | Self::DeleteDeclaration(at) => &at.file,
+            Self::RemoveImplements(entry) => &entry.clause.file,
+            Self::RemoveImport(binding) => &binding.statement.file,
+        }
+    }
+}
+
 /// Options specific to `tsuka fix`, next to the rule selection `Options` shared with `check`.
 #[derive(Debug, Default)]
 pub struct FixOptions {
@@ -118,6 +128,8 @@ pub fn fix(root: &Path, options: &Options, fixing: &FixOptions) -> Result<Fixed,
     let (facts, baseline_errors) =
         tsuka_semantic::analyze_with_diagnostics(root, &sem_options).map_err(FixError::Analysis)?;
     let mut before = evaluate(&facts, options);
+    // The analyses that check the edits each hold a program; these facts would sit under every one of them.
+    drop(facts);
     before.hide_baselined(&fixing.baselined);
 
     let mut sources = Sources::new(root);
@@ -249,25 +261,18 @@ fn choose(proposed: Vec<(Applied, Option<Vec<TextEdit>>)>) -> Plan {
 fn plan_ops(sources: &mut Sources, ops: &[FixOp]) -> Result<Option<Vec<TextEdit>>, FixError> {
     let mut edits = Vec::with_capacity(ops.len());
     for op in ops {
-        let edit = match op {
-            FixOp::Replace(loc, replacement) => sources.original(&loc.file)?.and_then(|(text, lines)| {
+        let file = op.file();
+        let edit = sources.original(file)?.and_then(|(text, lines)| match op {
+            FixOp::Replace(loc, replacement) => {
                 let (start, end) = lines.span(text, loc)?;
                 let text = normalize_newlines(replacement).into_owned();
-                Some(TextEdit { file: loc.file.clone(), start, end, text, lines: false })
-            }),
-            FixOp::DeleteCode(loc) => {
-                sources.original(&loc.file)?.and_then(|(text, lines)| delete_code(&loc.file, text, lines, loc))
+                Some(TextEdit { file: file.to_owned(), start, end, text, lines: false })
             }
-            FixOp::DeleteDeclaration(loc) => {
-                sources.original(&loc.file)?.and_then(|(text, lines)| delete_declaration(&loc.file, text, lines, loc))
-            }
-            FixOp::RemoveImplements(entry) => sources
-                .original(&entry.clause.file)?
-                .and_then(|(text, lines)| remove_implements_entry(&entry.clause.file, text, lines, entry)),
-            FixOp::RemoveImport(binding) => sources
-                .original(&binding.statement.file)?
-                .and_then(|(text, lines)| remove_import_binding(&binding.statement.file, text, lines, binding)),
-        };
+            FixOp::DeleteCode(loc) => delete_code(file, text, lines, loc),
+            FixOp::DeleteDeclaration(loc) => delete_declaration(file, text, lines, loc),
+            FixOp::RemoveImplements(entry) => remove_implements_entry(file, text, lines, entry),
+            FixOp::RemoveImport(binding) => remove_import_binding(file, text, lines, binding),
+        });
         let Some(edit) = edit else {
             return Ok(None);
         };
@@ -303,13 +308,13 @@ fn locate_errors(
         changes.iter().flat_map(|change| &change.edits).map(|edit| edit.file.as_str()).collect();
     let mut located = Vec::with_capacity(errors.len());
     for err in errors {
-        let offset = if edited.contains(err.at.file.as_str()) {
+        let offset = if edited.contains(&*err.at.file) {
             sources.original(&err.at.file)?.and_then(|(text, lines)| lines.offset(text, err.at.line, err.at.column))
         } else {
             None
         };
         let (line, column) = (err.at.line, err.at.column);
-        located.push(LocatedError { file: err.at.file.clone(), code: err.code, line, column, offset });
+        located.push(LocatedError { file: err.at.file.to_string(), code: err.code, line, column, offset });
     }
     Ok(located)
 }
@@ -438,9 +443,9 @@ impl Fixer<'_> {
         }
         let mut draft_lines: BTreeMap<&str, Lines> = BTreeMap::new();
         for err in errors {
-            let at = match draft.texts.get(&err.at.file) {
+            let at = match draft.texts.get(&*err.at.file) {
                 Some(FileOverride::Replace(edited)) => {
-                    let lines = draft_lines.entry(err.at.file.as_str()).or_insert_with(|| Lines::new(edited));
+                    let lines = draft_lines.entry(err.at.file.as_ref()).or_insert_with(|| Lines::new(edited));
                     lines.offset(edited, err.at.line, err.at.column).map(ErrorAt::Offset)
                 }
                 Some(FileOverride::Delete) => None,
@@ -449,7 +454,7 @@ impl Fixer<'_> {
             let Some(at) = at else {
                 return Some(err);
             };
-            if let Some(count) = expected.get_mut(&(err.at.file.as_str(), err.code, at))
+            if let Some(count) = expected.get_mut(&(err.at.file.as_ref(), err.code, at))
                 && *count > 0
             {
                 *count -= 1;

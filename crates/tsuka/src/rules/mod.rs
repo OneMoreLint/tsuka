@@ -73,7 +73,7 @@ fn key(file: &str, name: impl fmt::Display) -> String {
 fn callable_name(index: &Index<'_>, callable: &SymbolKey) -> String {
     match index.owner_of(callable) {
         Some(class) => format!("{}.{}", class.key.name, callable.name),
-        None => callable.name.clone(),
+        None => callable.name.to_string(),
     }
 }
 

@@ -359,7 +359,7 @@ mod tests {
         std::fs::write(fixture.join("package.json"), "{ broken").unwrap();
         std::fs::write(fixture.join("index.ts"), "export const b = 2;\n").unwrap();
         let facts = analyze(dir.path(), &Options { checkers: Some(1) }).unwrap();
-        let public: Vec<_> = facts.public.iter().map(|key| key.name.as_str()).collect();
+        let public: Vec<_> = facts.public.iter().map(|key| key.name.as_ref()).collect();
         assert_eq!(public, ["a"]);
 
         std::fs::write(dir.path().join("package.json"), "{ broken").unwrap();

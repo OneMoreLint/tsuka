@@ -51,7 +51,7 @@ fn check_class(index: &Index<'_>, class: &Class) -> Option<Finding> {
             groups
                 .entry((&fwd.field, &fwd.target_owner))
                 .or_default()
-                .push((member.key.name.as_str(), fwd.target_method.as_str()));
+                .push((member.key.name.as_ref(), fwd.target_method.as_str()));
         }
     }
     let ((_, target_owner), forwarders) = groups.into_iter().max_by_key(|(k, v)| (v.len(), Reverse(*k)))?;

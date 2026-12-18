@@ -10,7 +10,9 @@ mod refs;
 mod stubs;
 mod types;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use tsrs_ast::{self as ast, FunctionFlags, Kind, Node, NodeFlags, SourceFile, Symbol, SymbolFlags};
 use tsrs_checker::{Checker, Type};
@@ -30,15 +32,30 @@ pub(crate) struct CheckerCache {
     handed_out: BTreeMap<P<Type>, Vec<SymbolKey>>,
 }
 
+/// What the extraction of one file needs to know about the rest of the program.
+pub(crate) struct FileContext<'a> {
+    pub(crate) root: &'a str,
+    pub(crate) public: &'a BTreeSet<SymbolKey>,
+    /// The file is outside `tsconfig.json` and read only because it imports the project.
+    pub(crate) outside: bool,
+    /// The project file that a module specifier names from a containing file.
+    pub(crate) own_module: &'a (dyn Fn(&str, &str) -> Option<P<SourceFile>> + Sync),
+}
+
 pub(crate) fn file_facts(
-    root: &str,
+    context: &FileContext<'_>,
     checker: &mut Checker,
     file: P<SourceFile>,
-    public: &BTreeSet<SymbolKey>,
     cache: &mut CheckerCache,
 ) -> FileFacts {
+    let FileContext { root, public, outside, own_module } = *context;
     let path = relative(root, file.file_name());
-    let kind = classify_path(&path, is_generated(file));
+    let kind = match classify_path(&path, is_generated(file)) {
+        // Code that `tsconfig.json` leaves out is evidence like a test: it varies arguments, but its own bodies,
+        // stubs and configuration never make a project file look used or duplicated.
+        FileKind::Production if outside => FileKind::Support,
+        kind => kind,
+    };
     let directives = if matches!(kind, FileKind::Generated | FileKind::Support) {
         Vec::new()
     } else {
@@ -52,7 +69,9 @@ pub(crate) fn file_facts(
         checker,
         public,
         cache,
-        facts: FileFacts { kind, directives, path, ..FileFacts::default() },
+        own_module,
+        path: intern(&path),
+        facts: FileFacts { kind, directives, path, outside, ..FileFacts::default() },
         enclosing: None,
         in_async: false,
         has_aliased_import,
@@ -155,7 +174,9 @@ struct Extractor<'a> {
     checker: &'a mut Checker,
     public: &'a BTreeSet<SymbolKey>,
     cache: &'a mut CheckerCache,
+    own_module: &'a (dyn Fn(&str, &str) -> Option<P<SourceFile>> + Sync),
     facts: FileFacts,
+    path: Arc<str>,
     enclosing: Option<(SymbolKey, Location)>,
     in_async: bool,
     has_aliased_import: bool,
@@ -189,7 +210,7 @@ impl Extractor<'_> {
     fn span_loc(&self, start: u32, end: u32) -> Location {
         let (line, column) = line_and_column(self.file, start);
         let (end_line, end_column) = line_and_column(self.file, end);
-        Location { file: self.facts.path.clone(), line, column, end_line, end_column }
+        Location { file: Arc::clone(&self.path), line, column, end_line, end_column }
     }
 
     pub(super) fn decl_key(&mut self, declaration: P<Node>) -> Option<SymbolKey> {
@@ -250,6 +271,7 @@ impl Extractor<'_> {
             }
             Kind::CallExpression => {
                 self.call(node);
+                self.untyped_require(node);
                 if prod {
                     self.blocking_call(node);
                     self.config_load_call(node);
@@ -277,7 +299,12 @@ impl Extractor<'_> {
                 }
             }
             Kind::PropertyAccessExpression if prod => self.null_check(node),
-            Kind::Identifier | Kind::PrivateIdentifier => self.reference(node),
+            Kind::Identifier | Kind::PrivateIdentifier => {
+                self.reference(node);
+                if prod && node.kind() == Kind::Identifier {
+                    self.truthiness_check(node);
+                }
+            }
             Kind::ClassDeclaration => {
                 self.class(node);
                 if prod {
@@ -576,9 +603,27 @@ pub(crate) fn key_of_declaration(root: &str, declaration: P<Node>) -> Option<Sym
     }
     let name = declaration.name();
     Some(SymbolKey {
-        file: relative(root, file.file_name()),
+        file: intern(crate::under_root(root, file.file_name()).unwrap_or(file.file_name())),
         pos: token_pos_in(file, name.unwrap_or(declaration)),
-        name: name.map_or("default", key_name).to_string(),
+        name: intern(name.map_or("default", key_name)),
+    })
+}
+
+thread_local! {
+    static INTERNED: RefCell<BTreeSet<Arc<str>>> = const { RefCell::new(BTreeSet::new()) };
+}
+
+/// The shared copy of `text`. Facts repeat a few paths and names in every reference, and a copy of each per
+/// reference was most of their memory. The set lives as long as its thread and holds only the project's paths and
+/// declaration names.
+pub(crate) fn intern(text: &str) -> Arc<str> {
+    INTERNED.with_borrow_mut(|interned| {
+        if let Some(shared) = interned.get(text) {
+            return Arc::clone(shared);
+        }
+        let shared: Arc<str> = Arc::from(text);
+        interned.insert(Arc::clone(&shared));
+        shared
     })
 }
 
@@ -723,7 +768,7 @@ mod tests {
             )],
         );
         let file = facts.files.iter().find(|f| f.path == "src/a.ts").unwrap();
-        let names: Vec<_> = file.stubs.iter().map(|s| (s.key.name.as_str(), s.comments.as_slice())).collect();
+        let names: Vec<_> = file.stubs.iter().map(|s| (&*s.key.name, s.comments.as_slice())).collect();
         assert_eq!(names.len(), 3);
         assert_eq!(names[0].0, "emptyInline");
         assert_eq!(names[0].1, ["TODO inline"]);
@@ -749,7 +794,7 @@ mod tests {
             )],
         );
         let file = facts.files.iter().find(|f| f.path == "src/a.ts").unwrap();
-        assert!(file.config_loads.iter().any(|load| load.target.name == "AppConfig"));
+        assert!(file.config_loads.iter().any(|load| &*load.target.name == "AppConfig"));
     }
 
     #[test]

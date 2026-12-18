@@ -18,10 +18,18 @@ error[overwide-contract]: `requireUser` declares `User | undefined`, but never r
 
 ## Fixing automatically
 
-`tsuka fix` strips `?`, `| null`, and `| undefined` from explicit parameter and return unions, and cleans up dead null handling on un-reassigned parameters (`?.`, `??`, `!`, and `if (x == null)` guards without `else`), verifying every batch in memory with `tsrs`.
+`tsuka fix` strips `?`, `| null`, and `| undefined` from explicit parameter and return unions, and removes the dead checks that follow on un-reassigned parameters, verifying every batch in memory with `tsrs`:
+
+- `x?.y` becomes `x.y`, and `x ?? y` and `x!` become `x`.
+- `if (x == null) ...` and `if (!x) ...` without `else` are deleted.
+- `x && y` and `x != null && y` become `y`, `x ? a : b` and `x == null ? b : a` become `a`, and `!!x` used as a value becomes `true`.
+
+Truth tests count as checks only when the parameter's type, without `null` and `undefined`, is an object, so `""` and `0` cannot make them false. When a check has no safe mechanical edit, such as `if (x) { ... }`, the fix leaves the parameter unchanged and the finding stays.
 
 ## When it stays silent
 
+- Calls from files that `tsconfig.json` leaves out but that import the function's module, such as tests in an excluded directory.
+- Functions whose module is loaded with an untyped `require()`, because calls through the result cannot be counted.
 - Calls that omit the argument or pass `null`/`undefined`/`any`/a generic type parameter, or unchecked index reads (`arr[i]`, `map[k]`, non-tuple array destructuring, `as` assertions) when `noUncheckedIndexedAccess` is off.
 - `async` functions, named aliases like `ReactNode`, reachable function ends, parameters with defaults or identical constants (left to `invariant-argument`), and test-only functions.
 - Functions exported from an entry point or passed around as callback values.

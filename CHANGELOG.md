@@ -6,6 +6,18 @@ All notable changes to `tsuka` are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- `tsuka fix` uses much less memory: it frees each compiler program when it is done with it, so memory no longer grows with every analysis. `tsuka check` also has a slightly lower peak.
+- When files outside `tsconfig.json` import the project, `tsuka check` and `tsuka fix` are slower. tsuka reads these files in extra compiler programs, a few hundred files at a time, which keeps the peak memory down.
+- `tsrs` lazy `.d.ts` parsing is off, because the memory it took was never given back. tsuka now uses 4 checkers on every machine, so memory does not grow with the core count.
+
+### Fixed
+
+- Files below the project root that `tsconfig.json` leaves out but that import its files, such as tests in an excluded `tests/` directory or scripts, now count as callers. `overwide-contract`, `invariant-argument` and `unused-contract-member` no longer report a parameter or member that such a file uses, and `tsuka fix` rejects edits that break their type checking. Nothing in these files is reported or edited.
+- A module loaded with an untyped `require("./module")` or `jest.requireActual("./module")` no longer gets `overwide-contract`, `invariant-argument`, or `speculative-generic` findings on its exports, because calls through the untyped value cannot be counted.
+- `overwide-contract` now lists truth tests on object parameters (`!x`, `!!x`, `x && y`, `x ? a : b`, `if (!x)`) among the checks that become dead, and `tsuka fix` removes them. When a listed check has no safe mechanical edit, such as `if (x) { ... }`, or the parameter is reassigned, `tsuka fix` leaves the parameter unchanged instead of leaving a dead check behind.
+
 ## [0.4.0] - 2026-12-18
 
 ### Changed
