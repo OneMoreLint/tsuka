@@ -1,0 +1,7 @@
+A misspelled `tsuka-ignore-files` silences nothing and gets a note instead of passing as prose.
+
+--- src/service.ts
+import { findUser
++++
+// tsuka-ignore-files[pass-through]: these wrappers are the module's public names
+import { findUser

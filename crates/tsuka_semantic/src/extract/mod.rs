@@ -44,6 +44,8 @@ pub(crate) fn file_facts(
     } else {
         directives::directives(&path, file)
     };
+    // Only the blocking-call and clock checks of production and test files use it.
+    let has_aliased_import = matches!(kind, FileKind::Production | FileKind::Test) && has_aliased_import(checker, file);
     let mut extractor = Extractor {
         root,
         file,
@@ -53,7 +55,7 @@ pub(crate) fn file_facts(
         facts: FileFacts { kind, directives, path, ..FileFacts::default() },
         enclosing: None,
         in_async: false,
-        has_aliased_import: has_aliased_import(file),
+        has_aliased_import,
     };
     file.as_node().for_each_child(&mut |child| {
         extractor.visit(child);
@@ -62,23 +64,49 @@ pub(crate) fn file_facts(
     extractor.facts
 }
 
-fn has_aliased_import(file: P<SourceFile>) -> bool {
+/// Whether a call in `file` may name a lib function by another name: through `import { x as y }`, or through an
+/// import of what a module re-exports under another name (`export { readFileSync as read }`).
+fn has_aliased_import(checker: &mut Checker, file: P<SourceFile>) -> bool {
     file.statements().nodes().iter().any(|&stmt| {
-        stmt.kind() == Kind::ImportDeclaration
-            && stmt
-                .as_import_declaration()
-                .import_clause
-                .and_then(|clause| clause.as_import_clause().named_bindings)
-                .filter(|bindings| bindings.kind() == Kind::NamedImports)
-                .is_some_and(|named| {
-                    named
-                        .as_named_imports()
-                        .elements()
-                        .nodes()
-                        .iter()
-                        .any(|&spec| spec.as_import_specifier().property_name().is_some())
+        if stmt.kind() != Kind::ImportDeclaration {
+            return false;
+        }
+        let Some(clause) = stmt.as_import_declaration().import_clause.map(|clause| clause.as_import_clause()) else {
+            return false;
+        };
+        if clause.name.is_some_and(|name| imports_renamed(checker, name)) {
+            return true;
+        }
+        match clause.named_bindings {
+            Some(named) if named.kind() == Kind::NamedImports => {
+                named.as_named_imports().elements().nodes().iter().any(|&spec| {
+                    spec.as_import_specifier().property_name().is_some()
+                        || spec.name().is_some_and(|name| imports_renamed(checker, name))
                 })
+            }
+            // `import * as io`: `io.read()` calls a renamed lib function when the module re-exports one.
+            Some(namespace) => {
+                let Some(module) = namespace.name().and_then(|name| checker.get_symbol_at_location_exported(name))
+                else {
+                    return false;
+                };
+                let module = resolve_alias(checker, module);
+                let exports = checker.get_exports_of_module_exported(module);
+                exports.into_iter().any(|export| renamed_lib_symbol(checker, export, export.name()))
+            }
+            None => false,
+        }
     })
+}
+
+fn imports_renamed(checker: &mut Checker, name: P<Node>) -> bool {
+    checker.get_symbol_at_location_exported(name).is_some_and(|symbol| renamed_lib_symbol(checker, symbol, name.text()))
+}
+
+/// Whether `symbol` resolves to a lib symbol declared under a name other than `name`.
+fn renamed_lib_symbol(checker: &mut Checker, symbol: P<Symbol>, name: &str) -> bool {
+    let target = resolve_alias(checker, symbol);
+    target.name() != name && declared_in_libs(target)
 }
 
 fn classify_path(path: &str, generated_header: bool) -> FileKind {
@@ -550,8 +578,17 @@ pub(crate) fn key_of_declaration(root: &str, declaration: P<Node>) -> Option<Sym
     Some(SymbolKey {
         file: relative(root, file.file_name()),
         pos: token_pos_in(file, name.unwrap_or(declaration)),
-        name: name.map_or("default", source_text).to_string(),
+        name: name.map_or("default", key_name).to_string(),
     })
+}
+
+/// The property name a literal name declares, without quotes (`'foo': string` declares `foo`), so that it matches
+/// reads of the property. Other names, such as binding patterns and computed names, keep their source text.
+fn key_name(name: P<Node>) -> &'static str {
+    match name.kind() {
+        Kind::StringLiteral | Kind::NoSubstitutionTemplateLiteral | Kind::NumericLiteral => name.text(),
+        _ => source_text(name),
+    }
 }
 
 pub(super) fn node_pos(node: P<Node>) -> u32 {

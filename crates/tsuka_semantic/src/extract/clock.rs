@@ -34,25 +34,33 @@ impl Extractor<'_> {
         let call_name = match symbol.name() {
             "now" if owner_name(symbol) == Some("DateConstructor") && !benign_date_now(call) => "Date.now",
             "hrtime" => "process.hrtime",
-            timer @ ("setTimeout" | "setInterval") if waits(call, timer, symbol) => timer,
+            "setTimeout" if waits(call, Timer::Timeout, symbol) => "setTimeout",
+            "setInterval" if waits(call, Timer::Interval, symbol) => "setInterval",
             _ => return,
         };
         self.facts.clock_reads.push(ClockRead { call: call_name, at: self.loc(call) });
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Timer {
+    Timeout,
+    Interval,
+}
+
 /// Whether a `setTimeout` or `setInterval` call waits for real time: it has a delay other than `0`, and it is not
 /// a guard that fails a hanging test or a timeout raced against the real work.
-fn waits(call: P<Node>, timer: &str, symbol: P<Symbol>) -> bool {
+fn waits(call: P<Node>, timer: Timer, symbol: P<Symbol>) -> bool {
     // `setTimeout(ms)` from `timers/promises` takes the delay first.
     let promised = declared_in_module(symbol, "timers/promises");
     let Some(delay) = call.arguments().get(usize::from(!promised)).map(|&delay| ast::skip_parentheses(delay)) else {
         return false;
     };
+    // The scanner gives numeric literals their canonical text, so `0.0`, `0x0` and `0_0` read `0` here too.
     if delay.kind() == Kind::NumericLiteral && delay.text() == "0" {
         return false;
     }
-    if timer != "setTimeout" {
+    if timer == Timer::Interval {
         return true;
     }
     if !promised && call.arguments().first().is_some_and(|&callback| is_hang_guard_callback(callback)) {
@@ -159,10 +167,7 @@ fn const_number_capped(node: P<Node>, depth: u32) -> Option<f64> {
     }
     let node = ast::skip_parentheses(node);
     match node.kind() {
-        Kind::NumericLiteral => {
-            let text = node.text();
-            if text.contains('_') { text.replace('_', "").parse().ok() } else { text.parse().ok() }
-        }
+        Kind::NumericLiteral => node.text().parse().ok(),
         Kind::PrefixUnaryExpression => {
             let data = node.as_prefix_unary_expression();
             let value = const_number_capped(data.operand, depth + 1)?;
@@ -256,5 +261,22 @@ mod tests {
         let file = facts.files.iter().find(|file| file.path == "src/a.test.ts").unwrap();
         let calls: Vec<_> = file.clock_reads.iter().map(|read| read.call).collect();
         assert_eq!(calls, ["setTimeout"]);
+    }
+
+    #[test]
+    fn numeric_literals_count_in_any_spelling() {
+        let dir = crate::tests::TempDir::new("numeric-spellings");
+        let source = "export function tick(f: () => void) {\n\
+                      setTimeout(f, 0.0); setTimeout(f, 0x0); setTimeout(f, 0e0); setTimeout(f, 0_0);\n\
+                      setInterval(f, 0b0); setTimeout(f, 0.5); setInterval(f, 10);\n\
+                      return [Date.now() + 10_000, Date.now() + 1_0];\n}\n";
+        let overlay = BTreeMap::from([
+            ("tsconfig.json".to_owned(), FileOverride::Replace(r#"{ "include": ["src"] }"#.to_owned())),
+            ("src/a.test.ts".to_owned(), FileOverride::Replace(source.to_owned())),
+        ]);
+        let facts = analyze_overlay(dir.path(), &Options { checkers: Some(1) }, &overlay).unwrap();
+        let file = facts.files.iter().find(|file| file.path == "src/a.test.ts").unwrap();
+        let calls: Vec<_> = file.clock_reads.iter().map(|read| (read.call, read.at.column)).collect();
+        assert_eq!(calls, [("setTimeout", 22), ("setInterval", 42), ("Date.now", 30)]);
     }
 }
