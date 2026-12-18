@@ -1,0 +1,13 @@
+A script that `tsconfig.json` leaves out leaves out `punctuation` and passes a global that a project declaration
+file declares. The script's program has the declaration file too, so the global is a `User`, not an unknown name of
+type `any`, and `user` stays overwide.
+
+--- src/env.d.ts
++++
+declare const guest: import("./users.js").User;
+
+--- scripts/seed.ts
++++
+import { greet } from "../src/users.js";
+
+console.log(greet(guest));

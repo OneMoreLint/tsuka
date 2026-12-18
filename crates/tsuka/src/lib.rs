@@ -175,22 +175,32 @@ pub(crate) fn evaluate(facts: &ProgramFacts, options: &Options) -> Outcome {
     let exclude_globs: Vec<Vec<&str>> = options.exclude_paths.iter().map(|glob| split_glob(glob)).collect();
     let excluded_path = |path: &str| exclude_globs.iter().any(|glob| glob_segments_match(glob, path));
     // Facts from tests, support files and generated code inform the rules, but only the test rules check tests,
-    // and nothing checks generated or support code (stories, fixtures, mocks, benchmarks, examples).
-    let excluded: BTreeSet<&str> = facts
-        .files
-        .iter()
-        .filter(|file| matches!(file.kind, FileKind::Generated | FileKind::Support) || excluded_path(&file.path))
-        .map(|file| file.path.as_str())
-        .collect();
+    // and nothing checks generated or support code (stories, fixtures, mocks, benchmarks, examples), or files that
+    // `tsconfig.json` leaves out.
+    let mut excluded: BTreeSet<&str> = BTreeSet::new();
+    let mut outside: BTreeSet<&str> = BTreeSet::new();
+    for file in &facts.files {
+        if file.outside {
+            outside.insert(&file.path);
+        }
+        if file.outside || matches!(file.kind, FileKind::Generated | FileKind::Support) || excluded_path(&file.path) {
+            excluded.insert(&file.path);
+        }
+    }
     let active: Vec<rules::Check> =
         RULES.iter().filter(|rule| options.rules.contains(rule.name)).map(|rule| rule.check).collect();
     let mut findings: Vec<Finding> = run_rules(&active, &index, options.checkers)
         .into_iter()
         .filter(|finding| {
-            !excluded.contains(finding.at.file.as_str()) && (!index.in_test(&finding.at) || finding.rule.checks_tests)
+            !excluded.contains(finding.at.file.as_ref()) && (!index.in_test(&finding.at) || finding.rule.checks_tests)
         })
         .collect();
     sort_findings(&mut findings);
+    for finding in &mut findings {
+        if finding.autofix.iter().any(|op| outside.contains(op.file())) {
+            finding.autofix.clear();
+        }
+    }
     let directives =
         facts.files.iter().filter(|file| !excluded.contains(file.path.as_str())).flat_map(|file| &file.directives);
     suppress::apply(findings, directives, &options.rules)

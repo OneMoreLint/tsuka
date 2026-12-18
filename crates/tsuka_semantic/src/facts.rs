@@ -1,19 +1,20 @@
 use std::collections::BTreeSet;
 use std::fmt;
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 
 /// A declaration, identified by where its name is written. Paths are relative to the project root.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SymbolKey {
-    pub file: String,
+    pub file: Arc<str>,
     pub pos: u32,
-    pub name: String,
+    pub name: Arc<str>,
 }
 
 /// A node's span: 1-based lines, and 1-based columns in UTF-16 code units. The end column is the one after the node.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Location {
-    pub file: String,
+    pub file: Arc<str>,
     pub line: u32,
     pub column: u32,
     pub end_line: u32,
@@ -54,6 +55,9 @@ pub enum FileKind {
 pub struct FileFacts {
     pub path: String,
     pub kind: FileKind,
+    /// `tsconfig.json` leaves the file out; it is read only because it imports the project, so its uses are
+    /// evidence, but nothing in it is checked or fixed.
+    pub outside: bool,
     pub functions: Vec<Function>,
     pub calls: Vec<Call>,
     pub classes: Vec<Class>,
@@ -84,7 +88,7 @@ pub struct FileFacts {
     /// In a test file: a call of `it` or `test`, so the file holds test cases rather than only setup.
     pub test_cases: bool,
     pub directives: Vec<Directive>,
-    /// Dead null-handling sites on parameters (`x?.y`, `x ?? fallback`, `x!`, `if (x == null) ...`).
+    /// Dead null-handling sites on parameters (`x?.y`, `x ?? fallback`, `x!`, `if (x == null) ...`, `x && y`, ...).
     pub null_cleanups: Vec<NullCleanup>,
     /// Named `import { ... }` specifiers pointing to project declarations.
     pub import_bindings: Vec<ImportBinding>,
@@ -263,14 +267,20 @@ pub struct NullCleanup {
     pub at: Location,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NullCleanupKind {
     /// Replace `?.` with `.` (for `x?.prop`).
     OptionalDot,
-    /// Delete the span directly (`?.` on `x?.[k]`/`x?.()`, `!` on `x!`, or ` ?? fallback`).
+    /// Delete the span directly (`?.` on `x?.[k]`/`x?.()`, `!` on `x!`, ` ?? fallback`, or `x && ` and
+    /// `x == null || ` before the live operand).
     DeleteSpan,
-    /// Delete an `if (x == null) ...` statement without an `else` branch.
+    /// Delete an `if (x == null) ...` or `if (!x) ...` statement without an `else` branch.
     DeleteNullGuard,
+    /// Replace the span with the text: the live branch of `x ? a : b`, or the constant result of a check used as a
+    /// value.
+    Replace(String),
+    /// No mechanical edit removes the check, such as `if (x) { ... }`; the fix leaves the parameter as it is.
+    Manual,
 }
 
 /// A named `import { ... }` specifier that resolves to a project declaration.
@@ -330,8 +340,27 @@ pub struct Directive {
 /// declarations. `new Date()` is left out: tests use it for any date at all.
 #[derive(Debug)]
 pub struct ClockRead {
-    pub call: &'static str,
+    pub call: ClockCall,
     pub at: Location,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClockCall {
+    DateNow,
+    Hrtime,
+    SetTimeout,
+    SetInterval,
+}
+
+impl ClockCall {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DateNow => "Date.now",
+            Self::Hrtime => "process.hrtime",
+            Self::SetTimeout => "setTimeout",
+            Self::SetInterval => "setInterval",
+        }
+    }
 }
 
 /// Extra metadata recorded for `RefKind::Write` and `RefKind::Mutate` references.
@@ -399,14 +428,18 @@ pub enum RefKind {
     Implements,
     /// A method of `Array`, `Map`, `Set`, `WeakMap` or `WeakSet` that changes the collection is called on the value.
     Mutate,
-    /// A parameter is checked for `null` or `undefined`: `x == null`, `x === undefined`, `x?.y` or `x ?? y`.
+    /// The value escapes into a value that the checker cannot follow, such as the untyped result of
+    /// `require("./module")` in TypeScript, so its uses are unknown.
+    Escape,
+    /// A parameter is checked for `null` or `undefined`: `x == null`, `x === undefined`, `x?.y`, `x ?? y`, or a
+    /// truth test such as `!x` or `x && y` on an object type.
     NullCheck,
 }
 
 impl RefKind {
     /// A use of the value rather than of the type: the kinds that order module loading.
     pub fn by_value(self) -> bool {
-        !matches!(self, RefKind::Type | RefKind::Keys { .. } | RefKind::Implements)
+        !matches!(self, RefKind::Type | RefKind::Keys { .. } | RefKind::Implements | RefKind::Escape)
     }
 }
 

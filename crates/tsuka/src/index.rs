@@ -107,7 +107,7 @@ impl<'a> Index<'a> {
     }
 
     pub(crate) fn in_test(&self, at: &Location) -> bool {
-        self.tests.contains(at.file.as_str())
+        self.tests.contains(at.file.as_ref())
     }
 
     pub(crate) fn is_public(&self, key: &SymbolKey) -> bool {
@@ -115,7 +115,7 @@ impl<'a> Index<'a> {
     }
 
     pub(crate) fn used_as_value(&self, key: &SymbolKey) -> bool {
-        self.refs_of(key).iter().any(|reference| reference.kind == RefKind::Read)
+        self.refs_of(key).iter().any(|reference| matches!(reference.kind, RefKind::Read | RefKind::Escape))
     }
 
     /// Whether code may read the property `name` without naming a particular class member.

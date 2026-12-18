@@ -1,4 +1,6 @@
-use tsuka_semantic::facts::{Call, Function, Location, NullCleanupKind, Param, RefKind, Returns};
+use tsuka_semantic::facts::{
+    Call, Function, Location, NullCleanup, NullCleanupKind, Param, RefKind, Returns, SymbolKey,
+};
 
 use super::invariant_argument::{self, ParamLabel};
 use super::{Check, OVERWIDE, key, list, snippet};
@@ -92,16 +94,11 @@ fn param_finding(index: &Index<'_>, function: &Function, param: &Param, position
     if let Some(replacement) = &param.non_nullish_type {
         autofix.push(FixOp::Replace(replacement.at.clone(), replacement.text.clone()));
     }
-    if !autofix.is_empty()
-        && let Some(param_key) = &param.key
-        && index.refs_of(param_key).iter().all(|r| r.kind != RefKind::Write)
-    {
-        for cleanup in index.null_cleanups_of(param_key) {
-            autofix.push(match cleanup.kind {
-                NullCleanupKind::OptionalDot => FixOp::Replace(cleanup.at.clone(), ".".to_owned()),
-                NullCleanupKind::DeleteSpan => FixOp::Replace(cleanup.at.clone(), String::new()),
-                NullCleanupKind::DeleteNullGuard => FixOp::DeleteCode(cleanup.at.clone()),
-            });
+    if !autofix.is_empty() {
+        match param.key.as_ref().and_then(|param_key| cleanups(index, param_key)) {
+            Some(cleanups) => autofix.extend(cleanups),
+            // Narrowing the type and leaving a listed check behind makes the check dead code that linters reject.
+            None => autofix.clear(),
         }
     }
     Finding {
@@ -114,6 +111,36 @@ fn param_finding(index: &Index<'_>, function: &Function, param: &Param, position
         legit_if: format!("callers outside the project leave it out; then export `{name}` from an entry point"),
         autofix,
     }
+}
+
+/// The edits that remove every dead check of a parameter, or `None` when one of them has no safe edit, the
+/// parameter is reassigned, or two edits overlap.
+fn cleanups(index: &Index<'_>, param: &SymbolKey) -> Option<Vec<FixOp>> {
+    let mut sites: Vec<&NullCleanup> = index.null_cleanups_of(param).to_vec();
+    if sites.is_empty() {
+        return Some(Vec::new());
+    }
+    if index.refs_of(param).iter().any(|reference| reference.kind == RefKind::Write) {
+        return None;
+    }
+    sites.sort_by(|a, b| a.at.cmp(&b.at));
+    let overlap = sites.windows(2).any(|pair| {
+        let (a, b) = (&pair[0].at, &pair[1].at);
+        a.file == b.file && (b.line, b.column) < (a.end_line, a.end_column)
+    });
+    if overlap {
+        return None;
+    }
+    sites
+        .into_iter()
+        .map(|cleanup| match &cleanup.kind {
+            NullCleanupKind::OptionalDot => Some(FixOp::Replace(cleanup.at.clone(), ".".to_owned())),
+            NullCleanupKind::DeleteSpan => Some(FixOp::Replace(cleanup.at.clone(), String::new())),
+            NullCleanupKind::DeleteNullGuard => Some(FixOp::DeleteCode(cleanup.at.clone())),
+            NullCleanupKind::Replace(text) => Some(FixOp::Replace(cleanup.at.clone(), text.clone())),
+            NullCleanupKind::Manual => None,
+        })
+        .collect()
 }
 
 fn return_finding(function: &Function, returns: &Returns) -> Finding {

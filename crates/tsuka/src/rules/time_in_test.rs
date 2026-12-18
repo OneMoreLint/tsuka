@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use tsuka_semantic::facts::FileKind;
+use tsuka_semantic::facts::{ClockCall, FileKind};
 
 use super::{Check, list, list_names};
 use crate::index::Index;
@@ -26,9 +26,9 @@ fn check(index: &Index<'_>) -> Vec<Finding> {
         .filter(|file| file.test_cases && !file.fake_timers)
         .filter_map(|file| {
             let reads: Vec<_> =
-                file.clock_reads.iter().filter(|read| !(file.date_mocked && read.call == "Date.now")).collect();
+                file.clock_reads.iter().filter(|read| !(file.date_mocked && read.call == ClockCall::DateNow)).collect();
             let first = reads.first()?;
-            let calls: BTreeSet<&str> = reads.iter().map(|read| read.call).collect();
+            let calls: BTreeSet<&str> = reads.iter().map(|read| read.call.label()).collect();
             Some(Finding {
                 rule: &RULE,
                 key: file.path.clone(),

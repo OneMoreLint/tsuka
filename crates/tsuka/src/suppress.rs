@@ -16,13 +16,13 @@ pub(crate) fn apply<'a>(
     for directive in directives {
         match problem(directive) {
             Some(message) => notes.push(Note { at: directive.at.clone(), message, removable_directive: false }),
-            None => valid_by_file.entry(directive.at.file.as_str()).or_default().push((directive, false)),
+            None => valid_by_file.entry(directive.at.file.as_ref()).or_default().push((directive, false)),
         }
     }
 
     let mut outcome = Outcome::default();
     for finding in findings {
-        let covering = valid_by_file.get_mut(finding.at.file.as_str()).and_then(|directives| {
+        let covering = valid_by_file.get_mut(finding.at.file.as_ref()).and_then(|directives| {
             directives.iter_mut().find(|(directive, _)| {
                 directive.scope.covers(finding.at.line) && directive.rules.iter().any(|name| name == finding.rule.name)
             })

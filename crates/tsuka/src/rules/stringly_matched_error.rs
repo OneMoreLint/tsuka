@@ -128,11 +128,11 @@ fn matches_thrown(check: &ErrorTextCheck, thrown: &ThrownError) -> bool {
 }
 
 fn report(index: &Index<'_>, check: &ErrorTextCheck, first: &ThrownError, matched: &[&ThrownError]) -> Finding {
-    let producer = first.from.as_ref().map_or_else(|| first.at.file.clone(), |from| callable_name(index, from));
+    let producer = first.from.as_ref().map_or_else(|| first.at.file.to_string(), |from| callable_name(index, from));
     let needle = snippet(&check.needle, 40);
     // `catcher>thrower:needle`, where the catcher is the function the check is in, so that the same check in two
     // functions of one file gets two keys.
-    let thrower = first.from.as_ref().map_or_else(|| first.at.file.clone(), |from| callable_key(index, from));
+    let thrower = first.from.as_ref().map_or_else(|| first.at.file.to_string(), |from| callable_key(index, from));
     let needle_lower = check.needle.to_ascii_lowercase();
     let finding_key = match &check.holder {
         Some(site) => key(&check.at.file, format_args!("{}>{thrower}:{needle_lower}", callable_name(index, site))),

@@ -80,7 +80,7 @@ fn class_leaks(index: &Index<'_>, class: &Class) -> Vec<Finding> {
         .members
         .iter()
         .filter(|member| member.kind == MemberKind::Method)
-        .map(|member| member.key.name.as_str())
+        .map(|member| member.key.name.as_ref())
         .collect();
     if methods.is_empty() {
         return Vec::new();

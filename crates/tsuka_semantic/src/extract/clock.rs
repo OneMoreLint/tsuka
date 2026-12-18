@@ -3,7 +3,7 @@ use tsrs_core::P;
 
 use super::blocking::declared_in_module;
 use super::{Extractor, declared_in_libs, member_or_ident, owner_name, static_member_names, string_literal};
-use crate::facts::ClockRead;
+use crate::facts::{ClockCall, ClockRead};
 
 const WIDE_MARGIN_MS: f64 = 10_000.0;
 
@@ -32,10 +32,10 @@ impl Extractor<'_> {
             return;
         };
         let call_name = match symbol.name() {
-            "now" if owner_name(symbol) == Some("DateConstructor") && !benign_date_now(call) => "Date.now",
-            "hrtime" => "process.hrtime",
-            "setTimeout" if waits(call, Timer::Timeout, symbol) => "setTimeout",
-            "setInterval" if waits(call, Timer::Interval, symbol) => "setInterval",
+            "now" if owner_name(symbol) == Some("DateConstructor") && !benign_date_now(call) => ClockCall::DateNow,
+            "hrtime" => ClockCall::Hrtime,
+            "setTimeout" if waits(call, Timer::Timeout, symbol) => ClockCall::SetTimeout,
+            "setInterval" if waits(call, Timer::Interval, symbol) => ClockCall::SetInterval,
             _ => return,
         };
         self.facts.clock_reads.push(ClockRead { call: call_name, at: self.loc(call) });
@@ -259,7 +259,7 @@ mod tests {
         ]);
         let facts = analyze_overlay(dir.path(), &Options { checkers: Some(1) }, &overlay).unwrap();
         let file = facts.files.iter().find(|file| file.path == "src/a.test.ts").unwrap();
-        let calls: Vec<_> = file.clock_reads.iter().map(|read| read.call).collect();
+        let calls: Vec<_> = file.clock_reads.iter().map(|read| read.call.label()).collect();
         assert_eq!(calls, ["setTimeout"]);
     }
 
@@ -276,7 +276,7 @@ mod tests {
         ]);
         let facts = analyze_overlay(dir.path(), &Options { checkers: Some(1) }, &overlay).unwrap();
         let file = facts.files.iter().find(|file| file.path == "src/a.test.ts").unwrap();
-        let calls: Vec<_> = file.clock_reads.iter().map(|read| (read.call, read.at.column)).collect();
+        let calls: Vec<_> = file.clock_reads.iter().map(|read| (read.call.label(), read.at.column)).collect();
         assert_eq!(calls, [("setTimeout", 22), ("setInterval", 42), ("Date.now", 30)]);
     }
 }

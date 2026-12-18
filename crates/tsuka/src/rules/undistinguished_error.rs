@@ -63,7 +63,7 @@ fn distinguished(index: &Index<'_>, class: &Class) -> bool {
 }
 
 fn has_read_error_fields(index: &Index<'_>, class: &Class) -> bool {
-    class.members.iter().filter(|member| !ERROR_MEMBERS.contains(&member.key.name.as_str())).any(|member| {
+    class.members.iter().filter(|member| !ERROR_MEMBERS.contains(&member.key.name.as_ref())).any(|member| {
         member.inherited
             || index.read_structurally(&member.key.name)
             || index.refs_of(&member.key).iter().any(|reference| reference.kind != RefKind::Write)

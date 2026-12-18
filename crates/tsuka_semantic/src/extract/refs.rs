@@ -156,6 +156,32 @@ impl Extractor<'_> {
         RefMeta { import: Import::None, from_class: self.class_around(site), write, direct_ident: false }
     }
 
+    /// `require("./x")` with an untyped result, as in a TypeScript file without `import x = require("./x")`, or
+    /// `jest.requireActual("./x")`. Every export of the project module escapes into a value that the checker cannot
+    /// follow, so its calls cannot be counted.
+    pub(super) fn untyped_require(&mut self, call: P<Node>) {
+        let loader = member_or_ident(call.as_call_expression().expression).map(|name| name.text());
+        if !matches!(loader, Some("require" | "requireActual" | "requireMock")) {
+            return;
+        }
+        let Some(specifier) = call.arguments().first().and_then(|&argument| string_literal(argument)) else {
+            return;
+        };
+        if !self.checker.get_type_at_location(call).flags().intersects(TypeFlags::AnyOrUnknown) {
+            return;
+        }
+        let Some(module) = (self.own_module)(specifier, self.file.file_name()).and_then(|file| file.symbol()) else {
+            return;
+        };
+        let at = self.loc(call);
+        for export in self.checker.get_exports_of_module_exported(module) {
+            let target = resolve_alias(self.checker, export);
+            if let Some(key) = self.symbol_decl_key(target) {
+                self.push_single_ref(key, RefKind::Escape, at.clone(), RefMeta::default());
+            }
+        }
+    }
+
     pub(super) fn push_null_check_ref(&mut self, to: SymbolKey, at: Location) {
         self.push_single_ref(to, RefKind::NullCheck, at, RefMeta::default());
     }

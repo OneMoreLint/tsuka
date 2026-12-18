@@ -160,13 +160,9 @@ impl Extractor<'_> {
         self.record_null_cleanup(node, to);
     }
 
-    /// `if (x == null) ...` (without an `else`) on a parameter: dead once `x` is non-nullish.
+    /// `if (x == null) ...` or `if (!x) ...` (without an `else`) on a parameter: dead once `x` is non-nullish.
     pub(super) fn null_guard(&mut self, node: P<Node>) {
-        let data = node.as_if_statement();
-        if data.else_statement.is_some() || !node.parent().is_some_and(is_statement_list) {
-            return;
-        }
-        let Some(param) = self.null_guard_param(data.expression) else {
+        let Some(param) = self.guarded_param(node) else {
             return;
         };
         self.facts.null_cleanups.push(NullCleanup {
@@ -174,6 +170,158 @@ impl Extractor<'_> {
             kind: NullCleanupKind::DeleteNullGuard,
             at: self.loc(node),
         });
+    }
+
+    /// The parameter whose null guard the `if` statement `node` is: it has no `else`, sits in a statement list and
+    /// tests nothing but that parameter.
+    fn guarded_param(&mut self, node: P<Node>) -> Option<SymbolKey> {
+        let data = node.as_if_statement();
+        if data.else_statement.is_some() || !node.parent().is_some_and(is_statement_list) {
+            return None;
+        }
+        self.null_guard_param(data.expression)
+    }
+
+    /// `x`, `!x` or `!!x` tested for truth on a parameter whose type makes only `null` and `undefined` falsy: the
+    /// left operand of `&&` or `||`, the condition of `?:`, `if`, `while` or `do`, or a negation used as a value.
+    pub(super) fn truthiness_check(&mut self, identifier: P<Node>) {
+        let mut test = identifier;
+        let mut value = true;
+        while let Some(parent) = test.parent() {
+            match parent.kind() {
+                Kind::ParenthesizedExpression => {}
+                Kind::PrefixUnaryExpression
+                    if parent.as_prefix_unary_expression().operator == Kind::ExclamationToken =>
+                {
+                    value = !value;
+                }
+                _ => break,
+            }
+            test = parent;
+        }
+        let Some(parent) = test.parent() else {
+            return;
+        };
+        let tested = match parent.kind() {
+            Kind::BinaryExpression => {
+                let data = parent.as_binary_expression();
+                (data.left == test || test != identifier)
+                    && matches!(data.operator_token.kind(), Kind::AmpersandAmpersandToken | Kind::BarBarToken)
+            }
+            Kind::ConditionalExpression => parent.as_conditional_expression().condition == test,
+            Kind::IfStatement | Kind::WhileStatement | Kind::DoStatement => parent.expression() == Some(test),
+            _ => test != identifier,
+        };
+        if !tested {
+            return;
+        }
+        let Some(param) = self.truthy_param_key(identifier) else {
+            return;
+        };
+        let at = self.loc(test);
+        self.push_null_check_ref(param.clone(), at);
+        self.dead_test(test, param, value);
+    }
+
+    /// The key of the parameter that `identifier` names, when a truth test on it is a null check.
+    fn truthy_param_key(&mut self, identifier: P<Node>) -> Option<SymbolKey> {
+        let declaration = self.param_declaration(identifier).filter(|&param| self.truthy_unless_nullish(param))?;
+        self.decl_key(declaration)
+    }
+
+    /// Whether every value of the parameter's declared type other than `null` and `undefined` is an object that no
+    /// string, number or boolean is assignable to, so a truth test on it is a null check.
+    fn truthy_unless_nullish(&mut self, param: P<Node>) -> bool {
+        if !self.nullable_param(param) {
+            return false;
+        }
+        let Some(annotation) = param.type_node() else {
+            return false;
+        };
+        let declared = self.checker.get_type_from_type_node_exported(annotation);
+        let parts: &[P<Type>] = if declared.flags().contains(TypeFlags::Union) {
+            declared.types()
+        } else {
+            std::slice::from_ref(&declared)
+        };
+        let primitives =
+            [self.checker.get_string_type(), self.checker.get_number_type(), self.checker.get_boolean_type()];
+        parts.iter().all(|&part| {
+            part.flags().intersects(TypeFlags::Nullable | TypeFlags::Void)
+                || (is_object(part)
+                    && !primitives
+                        .iter()
+                        .any(|&primitive| self.checker.is_type_assignable_to_exported(primitive, part)))
+        })
+    }
+
+    /// Records how to remove `test`, a check of `param` whose result is `value` once `param` is non-nullish. A
+    /// check without a safe mechanical edit is recorded as manual, so the fix leaves the parameter as it is.
+    fn dead_test(&mut self, test: P<Node>, param: SymbolKey, value: bool) {
+        if self.in_null_guard(test, &param) {
+            return;
+        }
+        let mut outer = test;
+        while let Some(parent) = outer.parent().filter(|parent| parent.kind() == Kind::ParenthesizedExpression) {
+            outer = parent;
+        }
+        let parent = outer.parent();
+        let (kind, at) = match parent.map(|parent| (parent, parent.kind())) {
+            Some((parent, Kind::ConditionalExpression)) if parent.as_conditional_expression().condition == outer => {
+                let data = parent.as_conditional_expression();
+                let live = if value { data.when_true } else { data.when_false };
+                (NullCleanupKind::Replace(source_text(live).to_owned()), self.loc(parent))
+            }
+            Some((parent, Kind::BinaryExpression)) => {
+                let data = parent.as_binary_expression();
+                let (left, right) = (data.left, data.right.get());
+                let identity = match data.operator_token.kind() {
+                    Kind::AmpersandAmpersandToken => Some(true),
+                    Kind::BarBarToken => Some(false),
+                    _ => None,
+                };
+                if identity != Some(value) {
+                    (NullCleanupKind::Manual, self.loc(outer))
+                } else if left == outer {
+                    let start = super::token_pos_in(self.file, outer);
+                    (NullCleanupKind::DeleteSpan, self.span_loc(start, super::token_pos_in(self.file, right)))
+                } else {
+                    (NullCleanupKind::DeleteSpan, self.tail_loc(left, outer))
+                }
+            }
+            Some((
+                _,
+                Kind::VariableDeclaration
+                | Kind::ReturnStatement
+                | Kind::PropertyAssignment
+                | Kind::ArrowFunction
+                | Kind::CallExpression
+                | Kind::JsxExpression,
+            )) => (NullCleanupKind::Replace(value.to_string()), self.loc(outer)),
+            _ => (NullCleanupKind::Manual, self.loc(outer)),
+        };
+        self.facts.null_cleanups.push(NullCleanup { param, kind, at });
+    }
+
+    /// Whether `test` sits in the condition of an `if` statement that is a null guard of `param`, which the guard's
+    /// own cleanup deletes as a whole.
+    fn in_null_guard(&mut self, test: P<Node>, param: &SymbolKey) -> bool {
+        let mut condition = test;
+        while let Some(parent) = condition.parent() {
+            let widens = match parent.kind() {
+                Kind::ParenthesizedExpression => true,
+                Kind::BinaryExpression => parent.as_binary_expression().operator_token.kind() == Kind::BarBarToken,
+                _ => false,
+            };
+            if !widens {
+                break;
+            }
+            condition = parent;
+        }
+        condition
+            .parent()
+            .filter(|parent| parent.kind() == Kind::IfStatement && parent.as_if_statement().expression == condition)
+            .is_some_and(|statement| self.guarded_param(statement).as_ref() == Some(param))
     }
 
     /// `x!` directly on a parameter identifier.
@@ -207,12 +355,18 @@ impl Extractor<'_> {
             }
             Kind::BinaryExpression => {
                 let data = node.as_binary_expression();
-                if data.operator_token.kind() == Kind::QuestionQuestionToken {
-                    self.facts.null_cleanups.push(NullCleanup {
+                match data.operator_token.kind() {
+                    Kind::QuestionQuestionToken => self.facts.null_cleanups.push(NullCleanup {
                         param,
                         kind: NullCleanupKind::DeleteSpan,
                         at: self.tail_loc(data.left, node),
-                    });
+                    }),
+                    operator if is_equality(operator) => {
+                        let value =
+                            matches!(operator, Kind::ExclamationEqualsToken | Kind::ExclamationEqualsEqualsToken);
+                        self.dead_test(node, param, value);
+                    }
+                    _ => {}
                 }
             }
             _ => {}
@@ -220,19 +374,32 @@ impl Extractor<'_> {
     }
 
     fn param_key(&mut self, identifier: P<Node>) -> Option<SymbolKey> {
+        let declaration = self.param_declaration(identifier)?;
+        self.decl_key(declaration)
+    }
+
+    fn param_declaration(&mut self, identifier: P<Node>) -> Option<P<Node>> {
         let &declaration = self
             .checker
             .get_symbol_at_location_exported(identifier)?
             .declarations()
             .first()
             .filter(|declaration| declaration.kind() == Kind::Parameter)?;
-        self.decl_key(declaration)
+        Some(declaration)
     }
 
     /// If `expr` is strictly a nullish test of one parameter (`x == null`, `x === undefined`, `typeof x === "undefined"`,
-    /// or `||` of such tests on the same parameter), returns that parameter's key.
+    /// `!x` on an object type, or `||` of such tests on the same parameter), returns that parameter's key.
     fn null_guard_param(&mut self, expr: P<Node>) -> Option<SymbolKey> {
         let expr = ast::skip_parentheses(expr);
+        if expr.kind() == Kind::PrefixUnaryExpression {
+            let data = expr.as_prefix_unary_expression();
+            let operand = ast::skip_parentheses(data.operand);
+            if data.operator != Kind::ExclamationToken || operand.kind() != Kind::Identifier {
+                return None;
+            }
+            return self.truthy_param_key(operand);
+        }
         if expr.kind() != Kind::BinaryExpression {
             return None;
         }
@@ -454,6 +621,16 @@ fn type_may_be_nullish(t: P<Type>, nullish: TypeFlags) -> bool {
     flags.intersects(TypeFlags::AnyOrUnknown | nullish | TypeFlags::Void | TypeFlags::Never | TypeFlags::Instantiable)
         || (flags.intersects(TypeFlags::UnionOrIntersection)
             && t.types().iter().any(|&part| type_may_be_nullish(part, nullish)))
+}
+
+/// An object, array, function or `object`, or an intersection of them. A primitive may still be assignable to it, as
+/// `""` is to `{}`.
+fn is_object(t: P<Type>) -> bool {
+    let flags = t.flags();
+    if flags.contains(TypeFlags::Intersection) {
+        return t.types().iter().all(|&part| is_object(part));
+    }
+    flags.intersects(TypeFlags::Object | TypeFlags::NonPrimitive)
 }
 
 /// The `return` statements of a function body, without those of nested functions and classes.

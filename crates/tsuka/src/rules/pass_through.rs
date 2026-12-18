@@ -68,13 +68,13 @@ fn report(index: &Index<'_>, head: &Function) -> Option<Finding> {
         return None;
     }
     let target_name = match target {
-        Target::Workspace(key) => key.name.as_str(),
+        Target::Workspace(key) => key.name.as_ref(),
         Target::External(text) => text.as_str(),
     };
     let call: Cow<'_, str> =
         if last.construct { Cow::Owned(format!("new {target_name}")) } else { Cow::Borrowed(target_name) };
-    let names: Vec<&str> = chain.iter().map(|function| function.key.name.as_str()).collect();
-    let head_name = head.key.name.as_str();
+    let names: Vec<&str> = chain.iter().map(|function| function.key.name.as_ref()).collect();
+    let head_name = head.key.name.as_ref();
 
     // A `new Class(...)` factory passed around as a value cannot be replaced with `new Class`.
     if last.construct && index.used_as_value(&head.key) {
@@ -145,7 +145,7 @@ fn pass_through_autofix(index: &Index<'_>, head: &Function, chain: &[&Function],
             return Vec::new();
         };
         let head_name = &head.key.name;
-        let replacement = if last.callee_text == *head_name {
+        let replacement = if *last.callee_text == **head_name {
             format!("export {{ {head_name} }};")
         } else {
             format!("export {{ {} as {head_name} }};", last.callee_text)

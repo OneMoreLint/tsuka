@@ -131,6 +131,147 @@ fn overwide_contract_fixes_params_returns_cleanups_and_preserves_crlf() {
 }
 
 #[test]
+fn overwide_contract_removes_truth_tests_and_skips_params_with_checks_it_cannot_remove() {
+    let dir = scratch("overwide-truth-tests");
+    write_files(
+        &dir,
+        &[
+            ("tsconfig.json", TSCONFIG),
+            (
+                "src/session.ts",
+                "export interface Session {\n\
+                 \x20 id: string;\n\
+                 }\n\
+                 \n\
+                 export function active(session: Session | null, ready: boolean): boolean {\n\
+                 \x20 return !!session && ready;\n\
+                 }\n\
+                 \n\
+                 export function label(session: Session | null): string {\n\
+                 \x20 return session ? session.id : \"none\";\n\
+                 }\n\
+                 \n\
+                 export function describe(session: Session | null): string {\n\
+                 \x20 return session == null ? \"none\" : session.id;\n\
+                 }\n\
+                 \n\
+                 export function owner(session?: Session): string {\n\
+                 \x20 if (!session) throw new Error(\"no session\");\n\
+                 \x20 return session.id;\n\
+                 }\n\
+                 \n\
+                 export function kept(session: Session | null): string {\n\
+                 \x20 if (session) {\n\
+                 \x20   return session.id;\n\
+                 \x20 }\n\
+                 \x20 return \"none\";\n\
+                 }\n\
+                 \n\
+                 export function text(name: string | null): string {\n\
+                 \x20 return name || \"anon\";\n\
+                 }\n",
+            ),
+            (
+                "src/main.ts",
+                "import { active, describe, kept, label, owner, text, type Session } from \"./session.js\";\n\
+                 \n\
+                 const ada: Session = { id: \"1\" };\n\
+                 const bob: Session = { id: \"2\" };\n\
+                 console.log(active(ada, true), active(bob, false), label(ada), label(bob), describe(ada), describe(bob));\n\
+                 console.log(owner(ada), owner(bob), kept(ada), kept(bob), text(\"a\"), text(\"b\"));\n",
+            ),
+        ],
+    );
+
+    let fixed = fix(&dir, &Options::default(), &allow_dirty()).unwrap();
+    assert!(fixed.broken.is_empty(), "broken: {:?}", fixed.broken);
+    assert!(fixed.unmatched.is_empty(), "unmatched: {:?}", fixed.unmatched);
+    assert_eq!(fixed.applied.len(), 5);
+    assert_eq!(fixed.left.findings.len(), 1, "left: {:?}", fixed.left.findings);
+    assert_eq!(fixed.left.findings[0].key, "src/session.ts#kept(session)");
+    assert!(
+        fixed.left.findings[0]
+            .evidence
+            .iter()
+            .any(|line| line.starts_with("these checks of `session` are then dead: ")),
+        "evidence: {:?}",
+        fixed.left.findings[0].evidence
+    );
+
+    let session = fs::read_to_string(dir.join("src/session.ts")).unwrap();
+    assert!(session.contains("export function active(session: Session, ready: boolean): boolean {\n  return ready;"));
+    assert!(session.contains("export function label(session: Session): string {\n  return session.id;"));
+    assert!(session.contains("export function describe(session: Session): string {\n  return session.id;"));
+    assert!(session.contains("export function owner(session: Session): string {\n  return session.id;"));
+    assert!(session.contains("export function kept(session: Session | null): string {\n  if (session) {"));
+    assert!(session.contains("export function text(name: string): string {\n  return name || \"anon\";"));
+}
+
+#[test]
+fn files_outside_tsconfig_are_evidence_only() {
+    let dir = scratch("outside-evidence");
+    write_files(
+        &dir,
+        &[
+            ("tsconfig.json", TSCONFIG),
+            (
+                "src/plugins.ts",
+                "export interface Plugin {\n\
+                 \x20 setup(): void;\n\
+                 }\n\
+                 \n\
+                 export class Analytics implements Plugin {\n\
+                 \x20 setup() {}\n\
+                 }\n\
+                 \n\
+                 export function formatPrice(amount: number, currency: string): string {\n\
+                 \x20 const rounded = Math.round(amount * 100) / 100;\n\
+                 \x20 const [whole, cents = \"00\"] = rounded.toFixed(2).split(\".\");\n\
+                 \x20 const grouped = whole.replace(/\\B(?=(\\d{3})+(?!\\d))/g, \",\");\n\
+                 \x20 return `${currency} ${grouped}.${cents}`;\n\
+                 }\n",
+            ),
+            (
+                "src/main.ts",
+                "import { Analytics, formatPrice } from \"./plugins.js\";\n\
+                 \n\
+                 new Analytics().setup();\n\
+                 console.log(formatPrice(1, \"EUR\"));\n",
+            ),
+            (
+                "scripts/report.ts",
+                "import { formatPrice, type Plugin } from \"../src/plugins.js\";\n\
+                 \n\
+                 class Fake implements Plugin {\n\
+                 \x20 setup() {}\n\
+                 }\n\
+                 \n\
+                 export const showTotal = (value: number, unit: string): string => {\n\
+                 \x20 const rounded = Math.round(value * 100) / 100;\n\
+                 \x20 const [whole, cents = \"00\"] = rounded.toFixed(2).split(\".\");\n\
+                 \x20 const grouped = whole.replace(/\\B(?=(\\d{3})+(?!\\d))/g, \",\");\n\
+                 \x20 return `${unit} ${grouped}.${cents}`;\n\
+                 };\n\
+                 \n\
+                 new Fake().setup();\n\
+                 console.log(formatPrice(2, \"USD\"), showTotal(3, \"GBP\"));\n",
+            ),
+        ],
+    );
+    let script = fs::read_to_string(dir.join("scripts/report.ts")).unwrap();
+
+    let checked = tsuka::check(&dir, &Options::default()).unwrap();
+    let rules: Vec<&str> = checked.findings.iter().map(|finding| finding.rule.name).collect();
+    assert_eq!(rules, ["unused-contract-member"], "findings: {:?}", checked.findings);
+
+    // Removing `Plugin` would also remove its import from the script, which tsuka never edits.
+    let fixed = fix(&dir, &Options::default(), &allow_dirty()).unwrap();
+    assert!(fixed.applied.is_empty(), "applied: {:?}", fixed.applied);
+    assert!(fixed.broken.is_empty(), "broken: {:?}", fixed.broken);
+    assert_eq!(fs::read_to_string(dir.join("scripts/report.ts")).unwrap(), script);
+}
+
+#[test]
 fn overwide_contract_bisects_out_a_fix_that_breaks_type_checking() {
     let dir = scratch("overwide-bisect");
     write_files(
@@ -146,8 +287,7 @@ fn overwide_contract_bisects_out_a_fix_that_breaks_type_checking() {
                  }\n\
                  \n\
                  export function breaks(user: User | null): string {\n\
-                 \x20 if (user == null) return \"anon\";\n\
-                 \x20 const name = user.name;\n\
+                 \x20 const name = String(user);\n\
                  \x20 user = null;\n\
                  \x20 return name;\n\
                  }\n",

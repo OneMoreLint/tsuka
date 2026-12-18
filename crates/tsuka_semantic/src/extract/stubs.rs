@@ -57,7 +57,7 @@ impl Extractor<'_> {
             .collect();
         let is_default_or_route_export = ast::has_syntactic_modifier(declaration, ModifierFlags::Default)
             || (ast::has_syntactic_modifier(comment_anchor, ModifierFlags::Export)
-                && ROUTE_EXPORTS.contains(&key.name.as_str()));
+                && ROUTE_EXPORTS.contains(&&*key.name));
         self.facts.stubs.push(Stub {
             key,
             at: self.name_loc(declaration),

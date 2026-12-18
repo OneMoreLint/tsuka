@@ -15,6 +15,7 @@ tsrs_ast.workspace = true
 tsrs_checker.workspace = true
 tsrs_compiler.workspace = true
 tsrs_core.workspace = true
+tsrs_module.workspace = true
 tsrs_tsoptions.workspace = true
 tsrs_vfs.workspace = true
 tsrs_scanner.workspace = true

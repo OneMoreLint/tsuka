@@ -9,20 +9,21 @@
 mod entry;
 mod extract;
 pub mod facts;
+mod importers;
 mod overlay;
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex, Once, PoisonError};
 
 use serde_json::Value;
 use tsrs_ast::{Diagnostic, SourceFile};
-use tsrs_compiler::{ProgramOptions, new_compiler_host};
+use tsrs_compiler::{Program, ProgramOptions, new_compiler_host};
 use tsrs_core::context::Context;
 use tsrs_core::{CompilerOptions, P, tspath};
-use tsrs_tsoptions::{ParseConfigHost, get_parsed_command_line_of_config_file};
+use tsrs_tsoptions::get_parsed_command_line_of_config_file;
 use tsrs_vfs::{FS, bundled, osvfs};
 
 use crate::facts::{Location, ProgramFacts, TypeError};
@@ -157,14 +158,52 @@ fn analyze_here(
     overlay: &BTreeMap<String, FileOverride>,
     diagnostics: Diagnostics,
 ) -> Result<(ProgramFacts, Vec<TypeError>), Error> {
-    let loaded = load_own_files(root, options, overlay)?;
+    let (loaded, outside) = load_own_files(root, options, overlay)?;
     let surface = entry::public_declarations(&loaded.root, &*loaded.fs, &loaded.program, &loaded.ctx, &loaded.files)?;
+    let (mut files_facts, mut raw_errors) = extract_facts(&loaded, &surface.public, diagnostics)?;
+    let fake_timers_everywhere = fake_timers_everywhere(&loaded.root, &*loaded.fs);
+    let project: BTreeSet<String> = files_facts.iter().map(|facts| facts.path.clone()).collect();
+    let (root, program_files) = into_project_files(loaded);
+    for_each_outside_program(&root, options, overlay, &outside, &program_files, |outside| {
+        let (mut facts, errors) = extract_facts(outside, &surface.public, diagnostics)?;
+        facts.iter_mut().for_each(|facts| keep_project_evidence(facts, &project));
+        files_facts.extend(facts);
+        raw_errors.extend(errors);
+        Ok(())
+    })?;
+    files_facts.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok((
+        ProgramFacts {
+            files: files_facts,
+            public: surface.public,
+            fake_timers_everywhere,
+            cli_only_packages: surface.cli_only_packages,
+        },
+        finish_errors(raw_errors),
+    ))
+}
+
+fn extract_facts(
+    loaded: &LoadedProgram,
+    public: &BTreeSet<facts::SymbolKey>,
+    diagnostics: Diagnostics,
+) -> Result<(Vec<facts::FileFacts>, Vec<TypeError>), Error> {
     let results = Mutex::new((Vec::with_capacity(loaded.files.len()), Vec::new()));
     let caches = Mutex::new(BTreeMap::new());
-    run_checkers(&loaded, |checker, file| {
+    let host = importers::Host::new(Arc::clone(&loaded.fs), &loaded.root);
+    let modules = importers::Modules::new(&host, loaded.program.options());
+    let own_module = |specifier: &str, containing: &str| {
+        modules
+            .resolve(specifier, containing)
+            .and_then(|file_name| loaded.program.get_source_file(file_name))
+            .filter(|&file| is_own_source(&loaded.root, file))
+    };
+    run_checkers(loaded, |checker, file| {
         let checker_id = std::ptr::from_ref(&*checker) as usize;
         let mut cache = caches.lock().unwrap_or_else(PoisonError::into_inner).remove(&checker_id).unwrap_or_default();
-        let facts = extract::file_facts(&loaded.root, checker, file, &surface.public, &mut cache);
+        let context =
+            extract::FileContext { root: &loaded.root, public, outside: loaded.outside, own_module: &own_module };
+        let facts = extract::file_facts(&context, checker, file, &mut cache);
         caches.lock().unwrap_or_else(PoisonError::into_inner).insert(checker_id, cache);
         let file_errors = if diagnostics == Diagnostics::Collect {
             collect_file_errors(&loaded.root, &loaded.program, &loaded.ctx, checker, file)
@@ -175,19 +214,40 @@ fn analyze_here(
         out.0.push(facts);
         out.1.extend(file_errors);
     })?;
-    let (mut files_facts, raw_errors) = results.into_inner().unwrap_or_else(PoisonError::into_inner);
-    files_facts.sort_by(|a, b| a.path.cmp(&b.path));
-    let type_errors = finish_errors(raw_errors);
-    let fake_timers_everywhere = fake_timers_everywhere(&loaded.root, &*loaded.fs);
-    Ok((
-        ProgramFacts {
-            files: files_facts,
-            public: surface.public,
-            fake_timers_everywhere,
-            cli_only_packages: surface.cli_only_packages,
-        },
-        type_errors,
-    ))
+    Ok(results.into_inner().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Keeps what an outside file says about the project: its uses and imports of project declarations, and its classes
+/// that implement or extend one. Everything else describes the outside file itself, which nothing checks. Its classes
+/// have no members in the facts, as in every file that is not production code, so references to them say nothing.
+fn keep_project_evidence(facts: &mut facts::FileFacts, project: &BTreeSet<String>) {
+    let in_project = |key: &facts::SymbolKey| project.contains(&*key.file);
+    let all = std::mem::take(facts);
+    *facts = facts::FileFacts {
+        path: all.path,
+        kind: all.kind,
+        outside: all.outside,
+        classes: all
+            .classes
+            .into_iter()
+            .filter(|class| {
+                class.extends.as_ref().is_some_and(in_project)
+                    || class.implements.iter().any(|entry| in_project(&entry.target))
+            })
+            .collect(),
+        refs: all.refs.into_iter().filter(|reference| in_project(&reference.to)).collect(),
+        calls: all.calls.into_iter().filter(|call| in_project(&call.callee)).collect(),
+        whole_reads: all.whole_reads.into_iter().filter(in_project).collect(),
+        instantiations: all.instantiations.into_iter().filter(|new| in_project(&new.target)).collect(),
+        import_bindings: all.import_bindings.into_iter().filter(|binding| in_project(&binding.target)).collect(),
+        structural_reads: all.structural_reads,
+        name_compares: all.name_compares,
+        fake_timers: all.fake_timers,
+        date_mocked: all.date_mocked,
+        test_cases: all.test_cases,
+        is_worker_thread: all.is_worker_thread,
+        ..facts::FileFacts::default()
+    };
 }
 
 fn diagnose_here(
@@ -195,15 +255,75 @@ fn diagnose_here(
     options: &Options,
     overlay: &BTreeMap<String, FileOverride>,
 ) -> Result<Vec<TypeError>, Error> {
-    let loaded = load_own_files(root, options, overlay)?;
+    let (loaded, outside) = load_own_files(root, options, overlay)?;
+    let mut errors = collect_errors(&loaded)?;
+    let (root, program_files) = into_project_files(loaded);
+    for_each_outside_program(&root, options, overlay, &outside, &program_files, |outside| {
+        errors.extend(collect_errors(outside)?);
+        Ok(())
+    })?;
+    Ok(finish_errors(errors))
+}
+
+fn collect_errors(loaded: &LoadedProgram) -> Result<Vec<TypeError>, Error> {
     let errors = Mutex::new(Vec::new());
-    run_checkers(&loaded, |checker, file| {
+    run_checkers(loaded, |checker, file| {
         let file_errors = collect_file_errors(&loaded.root, &loaded.program, &loaded.ctx, checker, file);
         if !file_errors.is_empty() {
             errors.lock().unwrap_or_else(PoisonError::into_inner).extend(file_errors);
         }
     })?;
-    Ok(finish_errors(errors.into_inner().unwrap_or_else(PoisonError::into_inner)))
+    Ok(errors.into_inner().unwrap_or_else(PoisonError::into_inner))
+}
+
+/// Frees the project's program, keeping the root and the file names its outside programs must leave out.
+fn into_project_files(loaded: LoadedProgram) -> (String, BTreeSet<String>) {
+    let files = loaded.files.iter().map(|file| file.file_name().to_owned()).collect();
+    (loaded.root, files)
+}
+
+/// Outside files go through programs of their own, this many at a time, once the project's program is freed: a
+/// program with all of them holds the project, their test libraries and their facts at once.
+const OUTSIDE_BATCH: usize = 160;
+
+/// The files outside `tsconfig.json` that import its files.
+struct Outside {
+    /// The importers, in path order.
+    importers: Vec<String>,
+    /// The project's files, and the importers, that declare globals or augment modules. A program has only its roots
+    /// and what they import, so without these roots an outside file sees other types than in the project.
+    ambient: Vec<String>,
+}
+
+/// Builds a program for each batch of importers and visits it with its files that are neither in the project
+/// nor visited before, such as a helper that two batches import.
+fn for_each_outside_program(
+    root: &str,
+    options: &Options,
+    overlay: &BTreeMap<String, FileOverride>,
+    outside: &Outside,
+    project: &BTreeSet<String>,
+    mut visit: impl FnMut(&LoadedProgram) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    for batch in outside.importers.chunks(OUTSIDE_BATCH) {
+        let roots: Vec<String> =
+            outside.ambient.iter().filter(|path| !batch.contains(path)).chain(batch).cloned().collect();
+        let (program, fs, _) = load_program(root, options, overlay, Some(&roots))?;
+        let mut files = Vec::new();
+        for &file in program.source_files() {
+            if is_own_source(root, file)
+                && !project.contains(file.file_name())
+                && visited.insert(file.file_name().to_owned())
+            {
+                files.push(file);
+            }
+        }
+        let loaded =
+            LoadedProgram { root: root.to_owned(), fs, ctx: Context::default(), files, outside: true, program };
+        visit(&loaded)?;
+    }
+    Ok(())
 }
 
 fn run_checkers(
@@ -227,20 +347,32 @@ fn finish_errors(mut type_errors: Vec<TypeError>) -> Vec<TypeError> {
 
 mod owned {
     use std::ops::Deref;
+    use std::sync::Arc;
 
     use tsrs_ast::{Diagnostic, SourceFile};
     use tsrs_checker::Checker;
-    use tsrs_compiler::{Program, ProgramOptions, new_program};
+    use tsrs_compiler::{Program, ProgramOptions, ProgramRegions, new_program};
     use tsrs_core::P;
     use tsrs_core::context::{Context, ContextError};
 
     /// Owns a one-shot `tsrs` `Program` and frees its allocations on drop. The `&'static Program` never leaves this
     /// module: only `new` makes one, and no `Deref` borrow outlives it.
-    pub(crate) struct OwnedProgram(&'static Program);
+    pub(crate) struct OwnedProgram {
+        program: &'static Program,
+        /// The memory of the program's files and checkers, given back after the program. Facts own their data, so
+        /// nothing that outlives the program points into it.
+        #[expect(dead_code, reason = "held only for its drop")]
+        regions: Arc<ProgramRegions>,
+    }
 
     impl OwnedProgram {
-        pub(crate) fn new(options: ProgramOptions) -> Result<Self, ContextError> {
-            new_program(&Context::default(), options).map(Self)
+        pub(crate) fn new(mut options: ProgramOptions) -> Result<Self, ContextError> {
+            // Without regions, what a program allocates stays in the threads' arenas after the program is freed, and
+            // every further program of the run adds its whole size.
+            let regions = Arc::new(ProgramRegions::default());
+            options.regions = Some(Arc::clone(&regions));
+            options.checker_regions = true;
+            new_program(&Context::default(), options).map(|program| Self { program, regions })
         }
 
         /// `tsrs` wants the program as `&'static` here, which `Deref` does not give out.
@@ -250,7 +382,7 @@ mod owned {
             checker: &mut Checker,
             file: P<SourceFile>,
         ) -> Vec<P<Diagnostic>> {
-            self.0.get_semantic_diagnostics_with_checker(ctx, checker, file)
+            self.program.get_semantic_diagnostics_with_checker(ctx, checker, file)
         }
     }
 
@@ -258,7 +390,7 @@ mod owned {
         type Target = Program;
 
         fn deref(&self) -> &Self::Target {
-            self.0
+            self.program
         }
     }
 
@@ -270,10 +402,10 @@ mod owned {
             if std::thread::panicking() {
                 return;
             }
-            // SAFETY: `new` made `self.0` with `new_program` and nothing passes it to `update_program`, so no other
+            // SAFETY: `new` made `self.program` with `new_program` and nothing passes it to `update_program`, so no other
             // `Program` shares its processed files or mapper. The reference never leaves this module and every
             // borrow from `Deref` ends before `self` is dropped, so nothing uses the program afterwards.
-            unsafe { tsrs_compiler::free_unshared_program(self.0) };
+            unsafe { tsrs_compiler::free_unshared_program(self.program) };
         }
     }
 }
@@ -283,14 +415,17 @@ struct LoadedProgram {
     fs: Arc<dyn FS>,
     ctx: Context,
     files: Vec<P<SourceFile>>,
+    /// The files are outside `tsconfig.json`, read only because they import its files.
+    outside: bool,
     program: OwnedProgram,
 }
 
+/// Loads the program of `tsconfig.json`, and finds the files outside it that import its files.
 fn load_own_files(
     root: &Path,
     options: &Options,
     overlay: &BTreeMap<String, FileOverride>,
-) -> Result<LoadedProgram, Error> {
+) -> Result<(LoadedProgram, Outside), Error> {
     let canonical =
         std::fs::canonicalize(root).map_err(|source| Error::Io { path: root.display().to_string(), source })?;
     let Some(canonical_str) = canonical.to_str() else {
@@ -300,8 +435,7 @@ fn load_own_files(
         });
     };
     let root = normalize_fs_path_str(canonical_str);
-    let (program, fs, config_source) = load(&root, options, overlay)?;
-    let ctx = Context::default();
+    let (program, fs, config_source) = load_program(&root, options, overlay, None)?;
     let files: Vec<P<SourceFile>> =
         program.source_files().iter().copied().filter(|file| is_own_source(&root, *file)).collect();
     if files.is_empty() {
@@ -310,7 +444,14 @@ fn load_own_files(
             ConfigSource::Default => Error::NoTypeScriptFiles { root },
         });
     }
-    Ok(LoadedProgram { root, fs, ctx, files, program })
+    let found = find_importers(&root, &program, &files, overlay);
+    let ambient = if found.files.is_empty() {
+        Vec::new()
+    } else {
+        ambient_files(&root, &program).into_iter().chain(found.ambient).collect()
+    };
+    let outside = Outside { importers: found.files, ambient };
+    Ok((LoadedProgram { root, fs, ctx: Context::default(), files, outside: false, program }, outside))
 }
 
 fn collect_file_errors(
@@ -349,7 +490,13 @@ fn to_type_error(root: &str, fallback: P<SourceFile>, diagnostic: P<Diagnostic>)
         }
         None => (fallback, 1, 1, 1, 1),
     };
-    let at = Location { file: relative(root, file.file_name()), line, column, end_line, end_column };
+    let at = Location {
+        file: extract::intern(under_root(root, file.file_name()).unwrap_or(file.file_name())),
+        line,
+        column,
+        end_line,
+        end_column,
+    };
     Some(TypeError { at, code: diagnostic.code(), message: diagnostic.localize() })
 }
 
@@ -443,30 +590,55 @@ const DEFAULT_TSCONFIG: &str = r#"{
   "exclude": ["node_modules", "dist", "build"]
 }"#;
 
-struct ConfigHost {
-    cwd: String,
-    fs: Arc<dyn FS>,
+fn ambient_files(root: &str, program: &Program) -> Vec<String> {
+    program
+        .source_files()
+        .iter()
+        .filter(|file| is_own_path(root, file.file_name()))
+        .filter(|file| file.is_declaration_file() || declares_ambient(file.text()))
+        .map(|file| file.file_name().to_owned())
+        .collect()
 }
 
-impl ParseConfigHost for ConfigHost {
-    fn fs(&self) -> &dyn FS {
-        &*self.fs
-    }
-    fn get_current_directory(&self) -> &str {
-        &self.cwd
-    }
+pub(crate) fn declares_ambient(text: &str) -> bool {
+    text.contains("declare global") || text.contains("declare module")
 }
 
-fn load(
+/// The files outside `program` that import its files, in path order.
+fn find_importers(
+    root: &str,
+    program: &Program,
+    files: &[P<SourceFile>],
+    overlay: &BTreeMap<String, FileOverride>,
+) -> importers::Importers {
+    // Discovery reads the disk, not the overlay: a file that a fix deletes still has its importers, whose type errors
+    // then reject the fix.
+    let mut known: BTreeSet<String> = files.iter().map(|file| file.file_name().to_owned()).collect();
+    known.extend(
+        overlay
+            .iter()
+            .filter(|(_, change)| **change == FileOverride::Delete)
+            .map(|(path, _)| tspath::get_normalized_absolute_path(path, root)),
+    );
+    let disk: Arc<dyn FS> = Arc::new(bundled::wrap_fs(osvfs::fs()));
+    let host = importers::Host::new(Arc::clone(&disk), root);
+    let modules = importers::Modules::new(&host, program.options());
+    importers::importers(root, &*disk, &modules, &program.options(), &known)
+}
+
+fn load_program(
     root: &str,
     options: &Options,
     overlay: &BTreeMap<String, FileOverride>,
+    roots: Option<&[String]>,
 ) -> Result<(OwnedProgram, Arc<dyn FS>, ConfigSource), Error> {
-    // Process-wide tsrs initialization: enables fast paths and lazy `.d.ts` emission once per process.
+    // Process-wide tsrs initialization, once per process. Lazy `.d.ts` parsing stays off: the checkers fill in the
+    // lazy parts of declaration files outside the program's regions, so every program of a run adds memory that is
+    // never given back. Fast mode would give a checker to every core, and each checker adds memory.
     static TSRS_INIT: Once = Once::new();
     TSRS_INIT.call_once(|| {
         tsrs_core::fast::set_enabled(true);
-        tsrs_compiler::enable_lazy_dts();
+        tsrs_compiler::use_go_default_checker_count();
     });
     let tsconfig = tspath::combine_paths(root, &["tsconfig.json"]);
     let (fs, config_source): (Arc<dyn FS>, _) = if overlay.is_empty() && osvfs::fs().file_exists(&tsconfig) {
@@ -481,17 +653,20 @@ fn load(
         };
         (Arc::new(bundled::wrap_fs(overlay_fs)), config_source)
     };
-    let host = ConfigHost { cwd: root.to_string(), fs: Arc::clone(&fs) };
+    let host = importers::Host::new(Arc::clone(&fs), root);
     let overrides = CompilerOptions {
         checkers: options.checkers.map(|checkers| i64::try_from(checkers).unwrap_or(i64::MAX)),
         skip_lib_check: tsrs_core::Tristate::True,
         ..CompilerOptions::default()
     };
     let (config, errors) = get_parsed_command_line_of_config_file(&tsconfig, Some(&overrides), None, &host, None);
-    let Some(config) = config else {
+    let Some(mut config) = config else {
         let message = errors.first().map_or_else(|| "cannot be read".to_owned(), |error| error.localize());
         return Err(Error::TsConfig { path: tsconfig, message });
     };
+    if let Some(roots) = roots {
+        config.parsed_config.file_names = roots.to_vec();
+    }
     let compiler_host = new_compiler_host(root, Arc::clone(&fs), &bundled::default_lib_path(), None, None, None);
     let mut program_options = ProgramOptions::new(P::new(config), compiler_host);
     program_options.use_source_of_project_reference = true;
@@ -556,7 +731,7 @@ fn is_own_source(root: &str, file: P<SourceFile>) -> bool {
 
 /// Under `root` and not in a dependency. Only the path below `root` is checked for `node_modules`, so a project
 /// that itself sits in a `node_modules` directory still has sources.
-fn is_own_path(root: &str, file_name: &str) -> bool {
+pub(crate) fn is_own_path(root: &str, file_name: &str) -> bool {
     under_root(root, file_name).is_some_and(|rel| !rel.split('/').any(|segment| segment == "node_modules"))
 }
 

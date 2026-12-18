@@ -94,6 +94,7 @@ Without the plugin, add one line to `AGENTS.md` or `CLAUDE.md`:
 
 - **Published packages stay safe.** Reads `package.json` (`exports`, `main`, `module`, `types`, including monorepo workspace packages) so library APIs never get closed-world findings, while CLI-only `bin` apps are checked in full.
 - **Tests and generated code are understood.** Tests count as real call-site variation (mocks, alternate arguments, test seams), and `@generated`, `@ts-nocheck`, stories, mocks, fixtures, benchmarks, and E2E files are left out of production rules.
+- **Callers outside `tsconfig.json` count.** Tests, scripts, and other files below the project root that `tsconfig.json` leaves out but that import its files are read as evidence and type-checked by `tsuka fix`; nothing in them is reported or edited. A module loaded with an untyped `require()` is treated as used in ways tsuka cannot see.
 - **No nondeterminism or partial guesswork.** Runs strictly on ordered maps/sets for byte-identical output across threads, accounts for unchecked index access when `noUncheckedIndexedAccess` is off, and aborts with exit code `2` on invalid config.
 
 ## What it checks
