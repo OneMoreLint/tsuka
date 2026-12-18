@@ -14,19 +14,19 @@ mod overlay;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::ops::Deref;
 use std::path::Path;
 use std::sync::{Arc, Mutex, Once, PoisonError};
 
 use serde_json::Value;
 use tsrs_ast::{Diagnostic, SourceFile};
-use tsrs_compiler::{Program, ProgramOptions, new_compiler_host, new_program};
+use tsrs_compiler::{ProgramOptions, new_compiler_host};
 use tsrs_core::context::Context;
 use tsrs_core::{CompilerOptions, P, tspath};
 use tsrs_tsoptions::{ParseConfigHost, get_parsed_command_line_of_config_file};
 use tsrs_vfs::{FS, bundled, osvfs};
 
 use crate::facts::{Location, ProgramFacts, TypeError};
+use crate::owned::OwnedProgram;
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -218,24 +218,56 @@ fn finish_errors(mut type_errors: Vec<TypeError>) -> Vec<TypeError> {
     type_errors
 }
 
-/// Owns a one-shot `tsrs` `Program` created by `new_program` and frees its allocations on drop.
-struct OwnedProgram(&'static Program);
+mod owned {
+    use std::ops::Deref;
 
-impl Deref for OwnedProgram {
-    type Target = Program;
+    use tsrs_ast::{Diagnostic, SourceFile};
+    use tsrs_checker::Checker;
+    use tsrs_compiler::{Program, ProgramOptions, new_program};
+    use tsrs_core::P;
+    use tsrs_core::context::{Context, ContextError};
 
-    fn deref(&self) -> &Self::Target {
-        self.0
+    /// Owns a one-shot `tsrs` `Program` and frees its allocations on drop. The `&'static Program` never leaves this
+    /// module: only `new` makes one, and no `Deref` borrow outlives it.
+    pub(crate) struct OwnedProgram(&'static Program);
+
+    impl OwnedProgram {
+        pub(crate) fn new(options: ProgramOptions) -> Result<Self, ContextError> {
+            new_program(&Context::default(), options).map(Self)
+        }
+
+        /// `tsrs` wants the program as `&'static` here, which `Deref` does not give out.
+        pub(crate) fn semantic_diagnostics(
+            &self,
+            ctx: &Context,
+            checker: &mut Checker,
+            file: P<SourceFile>,
+        ) -> Vec<P<Diagnostic>> {
+            self.0.get_semantic_diagnostics_with_checker(ctx, checker, file)
+        }
     }
-}
 
-impl Drop for OwnedProgram {
-    #[allow(unsafe_code)]
-    fn drop(&mut self) {
-        // SAFETY: `self.0` was created by `tsrs_compiler::new_program` and never passed to `update_program`, so no
-        // other `Program` shares its processed files or mapper. `OwnedProgram` is the last field of `LoadedProgram`
-        // and all checker handles, `CheckerCache`s, and `P<SourceFile>` vectors live strictly shorter than it.
-        unsafe { tsrs_compiler::free_unshared_program(self.0) };
+    impl Deref for OwnedProgram {
+        type Target = Program;
+
+        fn deref(&self) -> &Self::Target {
+            self.0
+        }
+    }
+
+    impl Drop for OwnedProgram {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            // A panic may have stopped a checker half way through its work: leak the program rather than run the
+            // `tsrs` teardown over state whose invariants may no longer hold.
+            if std::thread::panicking() {
+                return;
+            }
+            // SAFETY: `new` made `self.0` with `new_program` and nothing passes it to `update_program`, so no other
+            // `Program` shares its processed files or mapper. The reference never leaves this module and every
+            // borrow from `Deref` ends before `self` is dropped, so nothing uses the program afterwards.
+            unsafe { tsrs_compiler::free_unshared_program(self.0) };
+        }
     }
 }
 
@@ -244,7 +276,6 @@ struct LoadedProgram {
     fs: Arc<dyn FS>,
     ctx: Context,
     files: Vec<P<SourceFile>>,
-    // Declared last so `files` and `ctx` are dropped before `OwnedProgram::drop` frees the program.
     program: OwnedProgram,
 }
 
@@ -281,7 +312,7 @@ fn collect_file_errors(
 ) -> Vec<TypeError> {
     let mut diagnostics = program.get_syntactic_diagnostics(ctx, Some(file));
     diagnostics.extend(program.get_bind_diagnostics(ctx, Some(file)));
-    diagnostics.extend(program.0.get_semantic_diagnostics_with_checker(ctx, checker, file));
+    diagnostics.extend(program.semantic_diagnostics(ctx, checker, file));
     diagnostics.into_iter().filter_map(|diagnostic| to_type_error(root, file, diagnostic)).collect()
 }
 
@@ -374,13 +405,9 @@ fn compact_js_without_line_comments(text: &str) -> String {
             }
             i += 1;
         }
-        if let Some(code) = line.get(..i) {
-            for ch in code.chars() {
-                if !ch.is_whitespace() && !matches!(ch, '"' | '\'') {
-                    out.push(ch);
-                }
-            }
-        }
+        // A backslash ending the line steps `i` past its end; the whole line is code then.
+        let code = line.get(..i).unwrap_or(line);
+        out.extend(code.chars().filter(|&ch| !ch.is_whitespace() && !matches!(ch, '"' | '\'')));
     }
     out
 }
@@ -448,9 +475,8 @@ fn load(
     let compiler_host = new_compiler_host(root, Arc::clone(&fs), &bundled::default_lib_path(), None, None, None);
     let mut program_options = ProgramOptions::new(P::new(config), compiler_host);
     program_options.use_source_of_project_reference = true;
-    let program =
-        new_program(&Context::default(), program_options).map_err(|error| Error::Compiler(error.to_string()))?;
-    Ok((OwnedProgram(program), fs))
+    let program = OwnedProgram::new(program_options).map_err(|error| Error::Compiler(error.to_string()))?;
+    Ok((program, fs))
 }
 
 pub(crate) fn trim_trailing_slashes(mut normalized: &str) -> &str {
@@ -485,10 +511,11 @@ fn normalize_fs_path_str(raw: &str) -> String {
     normalized
 }
 
-/// The path of `file_name` relative to `root`, if `file_name` is under `root`.
+/// The path of `file_name` relative to `root`, if `file_name` is under `root`. Only a root (`/`, `C:/`,
+/// `//server/`) keeps its trailing slash, so no separator follows it.
 pub(crate) fn under_root<'a>(root: &str, file_name: &'a str) -> Option<&'a str> {
-    let rest = if root == "/" { Some(file_name) } else { file_name.strip_prefix(root) };
-    rest?.strip_prefix('/')
+    let rest = file_name.strip_prefix(root)?;
+    if root.ends_with('/') { Some(rest) } else { rest.strip_prefix('/') }
 }
 
 fn is_own_source(root: &str, file: P<SourceFile>) -> bool {
@@ -565,6 +592,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_project_at_a_drive_root_owns_its_files() {
+        let drive = normalize_fs_path_str(r"\\?\C:\");
+        assert_eq!(drive, "C:/");
+        assert_eq!(relative(&drive, "C:/src/index.ts"), "src/index.ts");
+        assert!(is_own_path(&drive, "C:/src/index.ts"));
+        assert!(!is_own_path(&drive, "C:/node_modules/dep/index.ts"));
+        assert!(!is_own_path(&drive, "D:/src/index.ts"));
+        let share = normalize_fs_path_str(r"\\?\UNC\server\share\");
+        assert_eq!(share, "//server/share");
+        assert_eq!(relative(&share, "//server/share/src/index.ts"), "src/index.ts");
+    }
+
+    #[test]
     fn analyze_survives_a_deeply_nested_expression_with_one_checker() {
         let dir = TempDir::new("deep-expression");
         std::fs::create_dir_all(dir.path().join("src")).unwrap();
@@ -628,5 +668,7 @@ pub(crate) mod tests {
         assert!(!compact_js_without_line_comments(commented).contains("enableGlobally:true"));
         let active = "export default { fakeTimers: { enableGlobally: true } };\n";
         assert!(compact_js_without_line_comments(active).contains("enableGlobally:true"));
+        let continued = "export default { timers: 'fake', note: 'line \\\n  continues' };\n";
+        assert!(compact_js_without_line_comments(continued).contains("timers:fake"));
     }
 }
