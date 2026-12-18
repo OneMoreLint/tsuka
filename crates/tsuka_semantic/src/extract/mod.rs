@@ -158,7 +158,7 @@ impl Extractor<'_> {
         self.loc(decl.name().unwrap_or(decl))
     }
 
-    pub(super) fn span_loc(&self, start: u32, end: u32) -> Location {
+    fn span_loc(&self, start: u32, end: u32) -> Location {
         let (line, column) = line_and_column(self.file, start);
         let (end_line, end_column) = line_and_column(self.file, end);
         Location { file: self.facts.path.clone(), line, column, end_line, end_column }
@@ -216,6 +216,10 @@ impl Extractor<'_> {
             Kind::Constructor | Kind::GetAccessor | Kind::SetAccessor if prod => {
                 entered_async = Some(false);
             }
+            // Instance initializers run as part of the constructor; static ones run where the class is evaluated.
+            Kind::PropertyDeclaration if prod && !ast::is_static(node) => {
+                entered_async = Some(false);
+            }
             Kind::CallExpression => {
                 self.call(node);
                 if prod {
@@ -232,16 +236,16 @@ impl Extractor<'_> {
             Kind::NewExpression => self.new_expression(node),
             Kind::MethodDeclaration if prod => {
                 self.body_shape(node, node);
-                if node.body().is_some()
-                    && let Some(key) = self.decl_key(node)
-                {
-                    let at = self.name_loc(node);
+                if node.body().is_some() {
                     let is_async = is_async_fn(node);
-                    if is_async {
-                        self.record_async_callable(&key, &at);
-                    }
-                    entered = Some((key, at));
                     entered_async = Some(is_async);
+                    if let Some(key) = self.decl_key(node) {
+                        let at = self.name_loc(node);
+                        if is_async {
+                            self.record_async_callable(&key, &at);
+                        }
+                        entered = Some((key, at));
+                    }
                 }
             }
             Kind::PropertyAccessExpression if prod => self.null_check(node),
@@ -452,7 +456,10 @@ pub(super) fn implementation(symbol: P<Symbol>) -> Option<P<Node>> {
     declarations
         .iter()
         .copied()
-        .find(|declaration| declaration.kind() != Kind::FunctionDeclaration || declaration.body().is_some())
+        .find(|declaration| {
+            !matches!(declaration.kind(), Kind::FunctionDeclaration | Kind::MethodDeclaration)
+                || declaration.body().is_some()
+        })
         .or_else(|| declarations.first().copied())
 }
 
@@ -628,7 +635,7 @@ mod tests {
     }
 
     #[test]
-    fn constructor_and_accessors_inside_async_fn_are_not_async() {
+    fn instance_members_inside_async_fn_are_not_async() {
         let facts = analyze_files(
             "async-ctor",
             &[
@@ -639,6 +646,8 @@ mod tests {
                     import { readFileSync } from "node:fs";
                     export async function make() {
                         class Local {
+                            field = readFileSync("d");
+                            static shared = readFileSync("e");
                             constructor() { readFileSync("a"); }
                             get data() { return readFileSync("b"); }
                             set data(_v: string) { readFileSync("c"); }
@@ -650,8 +659,10 @@ mod tests {
             ],
         );
         let file = facts.files.iter().find(|f| f.path == "src/a.ts").unwrap();
-        assert_eq!(file.blocking_calls.len(), 3);
-        assert!(file.blocking_calls.iter().all(|c| !c.in_async));
+        assert_eq!(file.blocking_calls.len(), 5);
+        let in_async: Vec<_> = file.blocking_calls.iter().filter(|c| c.in_async).collect();
+        assert_eq!(in_async.len(), 1);
+        assert_eq!(in_async[0].at.line, 6);
     }
 
     #[test]

@@ -222,9 +222,11 @@ impl Extractor<'_> {
     fn param_key(&mut self, identifier: P<Node>) -> Option<SymbolKey> {
         let &declaration = self
             .checker
-            .get_symbol_at_location_exported(identifier)
-            .and_then(|symbol| symbol.declarations().first())?;
-        (declaration.kind() == Kind::Parameter).then(|| self.decl_key(declaration))?
+            .get_symbol_at_location_exported(identifier)?
+            .declarations()
+            .first()
+            .filter(|declaration| declaration.kind() == Kind::Parameter)?;
+        self.decl_key(declaration)
     }
 
     /// If `expr` is strictly a nullish test of one parameter (`x == null`, `x === undefined`, `typeof x === "undefined"`,
@@ -244,7 +246,10 @@ impl Extractor<'_> {
             }
             Kind::EqualsEqualsToken | Kind::EqualsEqualsEqualsToken => {
                 let target = ast::skip_parentheses(nullish_compared(left, right)?);
-                (target.kind() == Kind::Identifier).then(|| self.param_key(target))?
+                if target.kind() != Kind::Identifier {
+                    return None;
+                }
+                self.param_key(target)
             }
             _ => None,
         }
@@ -392,7 +397,7 @@ pub(super) fn type_params(declaration: P<Node>) -> Vec<TypeParam> {
         .collect()
 }
 
-pub(super) fn explicit_nullish_annotation(annotation: P<Node>) -> bool {
+fn explicit_nullish_annotation(annotation: P<Node>) -> bool {
     let annotation = ast::skip_type_parentheses(annotation);
     is_nullish_type_node(annotation)
         || (annotation.kind() == Kind::UnionType
@@ -442,8 +447,8 @@ fn admits_nullish(t: P<Type>) -> bool {
 }
 
 /// Whether a value of type `t` may be `null` or `undefined` (`nullish` is `TypeFlags::Nullable`), or `undefined`
-/// (`TypeFlags::Undefined`), as far as the type tells: `any`, `unknown` and type parameters may be anything, and `never` means the checker
-/// believes the code unreachable when it is not.
+/// (`TypeFlags::Undefined`), as far as the type tells: `any`, `unknown` and type parameters may be anything, and
+/// `never` means the checker believes the code unreachable when it is not.
 fn type_may_be_nullish(t: P<Type>, nullish: TypeFlags) -> bool {
     let flags = t.flags();
     flags.intersects(TypeFlags::AnyOrUnknown | nullish | TypeFlags::Void | TypeFlags::Never | TypeFlags::Instantiable)
