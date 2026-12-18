@@ -1,0 +1,19 @@
+A blocking API re-exported under another name is still blocking, whether imported by name or through a namespace.
+
+--- src/io.ts
++++
+export { readFileSync as readText } from "node:fs";
+--- src/server.ts
+import { loadTemplate } from "./templates.js";
++++
+import { loadTemplate } from "./templates.js";
+import * as io from "./io.js";
+import { readText } from "./io.js";
+
+export async function readConfig(path: string): Promise<string> {
+  return readText(path, "utf8");
+}
+
+export async function readSecrets(path: string): Promise<string> {
+  return io.readText(path, "utf8");
+}

@@ -66,14 +66,19 @@ pub(crate) fn public_declarations(
         let Some(text) = fs.read_file(&manifest_path) else {
             continue;
         };
-        let manifest =
-            serde_json::from_str::<Value>(&text).map_err(|source| Error::Manifest { path: manifest_path, source })?;
+        let rel = crate::relative(root, pkg_dir);
+        let manifest = match serde_json::from_str::<Value>(&text) {
+            Ok(manifest) => manifest,
+            // A nested package with a broken manifest, such as a test fixture, publishes nothing.
+            Err(_) if !rel.is_empty() => continue,
+            Err(source) => return Err(Error::Manifest { path: manifest_path, source }),
+        };
+        let private = manifest.get("private") == Some(&Value::Bool(true));
+        let nested = !rel.is_empty();
         if is_cli_only_manifest(&manifest) {
-            let rel = if pkg_dir == root { String::new() } else { crate::relative(root, pkg_dir) };
             cli_only_packages.insert(rel);
         }
-        let private = manifest.get("private") == Some(&Value::Bool(true));
-        if pkg_dir != root && private {
+        if nested && private {
             continue;
         }
         collect_package_entries(pkg_dir, &manifest, private, pkg_files, &by_output, &mut entries);
@@ -133,19 +138,18 @@ fn nearest_package(root: &str, fs: &dyn FS, dir: &str, cache: &mut BTreeMap<Stri
     let mut visited = Vec::new();
     let mut cur = dir.to_owned();
     let found = loop {
-        if cur != root && crate::under_root(root, &cur).is_none() {
+        let Some(at_root) = crate::under_root(root, &cur).map(str::is_empty) else {
             break None;
-        }
+        };
         if let Some(cached) = cache.get(&cur) {
             break cached.clone();
         }
         let manifest = tspath::combine_paths(&cur, &["package.json"]);
+        visited.push(cur.clone());
         if fs.file_exists(&manifest) {
-            visited.push(cur.clone());
             break Some(cur);
         }
-        visited.push(cur.clone());
-        if cur == root {
+        if at_root {
             break None;
         }
         let parent = tspath::get_directory_path(&cur);
@@ -335,5 +339,31 @@ fn collect_exports(
         {
             collect_exports(root, checker, target, visited, public);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::TempDir;
+    use crate::{Error, Options, analyze};
+
+    #[test]
+    fn only_a_broken_root_manifest_stops_the_analysis() {
+        let dir = TempDir::new("broken-manifests");
+        let fixture = dir.path().join("tests/fixtures/broken");
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(&fixture).unwrap();
+        std::fs::write(dir.path().join("tsconfig.json"), "{}").unwrap();
+        std::fs::write(dir.path().join("package.json"), r#"{ "main": "src/index.ts" }"#).unwrap();
+        std::fs::write(dir.path().join("src/index.ts"), "export const a = 1;\n").unwrap();
+        std::fs::write(fixture.join("package.json"), "{ broken").unwrap();
+        std::fs::write(fixture.join("index.ts"), "export const b = 2;\n").unwrap();
+        let facts = analyze(dir.path(), &Options { checkers: Some(1) }).unwrap();
+        let public: Vec<_> = facts.public.iter().map(|key| key.name.as_str()).collect();
+        assert_eq!(public, ["a"]);
+
+        std::fs::write(dir.path().join("package.json"), "{ broken").unwrap();
+        let result = analyze(dir.path(), &Options { checkers: Some(1) });
+        assert!(matches!(result, Err(Error::Manifest { .. })), "{result:?}");
     }
 }

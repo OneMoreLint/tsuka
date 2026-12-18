@@ -1,9 +1,9 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use tsrs_ast::{Node, SourceFile};
+use tsrs_ast::{Kind, Node, SourceFile};
 use tsrs_core::P;
 
-use super::node_pos;
+use super::{node_end, node_pos};
 use crate::facts::{Directive, DirectiveScope, Location};
 use crate::line_and_column;
 
@@ -18,14 +18,21 @@ pub(super) fn directives(path: &str, file: P<SourceFile>) -> Vec<Directive> {
     // Every comment is trivia before a node: on the line of the token before it, or on lines of its own. A comment
     // alone before a closing brace is missed, but it precedes no code to silence.
     let mut comments = BTreeSet::new();
-    collect_comments(text, file.as_node(), &mut comments);
+    let mut decorator_spans = BTreeMap::new();
+    collect(text, file.as_node(), &mut comments, &mut decorator_spans);
+    // The line of a declaration's first decorator -> the line where the declaration itself starts.
+    let mut decorated: BTreeMap<u32, u32> = BTreeMap::new();
+    for (start, end) in decorator_spans.into_values() {
+        let (first, _) = line_and_column(file, start);
+        let (declaration, _) = line_and_column(file, tsrs_scanner::skip_trivia(text, end));
+        let last = decorated.entry(first).or_insert(first);
+        *last = (*last).max(declaration);
+    }
     // Lines as `line_and_column` counts them: CR, LS and PS end a line too.
     let starts = tsrs_scanner::get_ecma_line_starts(&*file);
-    let lines: Vec<&str> = starts
-        .iter()
-        .zip(starts.iter().skip(1).map(|&next| next as usize).chain([text.len()]))
-        .map(|(&start, end)| text.get(start as usize..end).unwrap_or_default())
-        .collect();
+    let line_ends: Vec<usize> = starts.iter().skip(1).map(|&next| next as usize).chain([text.len()]).collect();
+    let lines: Vec<&str> =
+        starts.iter().zip(&line_ends).map(|(&start, &end)| text.get(start as usize..end).unwrap_or_default()).collect();
     comments
         .into_iter()
         .filter_map(|(pos, end)| {
@@ -45,8 +52,15 @@ pub(super) fn directives(path: &str, file: P<SourceFile>) -> Vec<Directive> {
                 Scope::File => DirectiveScope::File,
                 Scope::Lines => {
                     let line_start = starts.get((line as usize).saturating_sub(1)).map_or(0, |&start| start as usize);
-                    let code_before = !text.get(line_start..pos as usize)?.trim().is_empty();
-                    let (first, last) = covered_lines(&lines, code_before, line, end_line);
+                    let line_end = line_ends.get((end_line as usize).saturating_sub(1)).copied().unwrap_or(text.len());
+                    let followed_by = if !text.get(line_start..pos as usize)?.trim().is_empty() {
+                        Followed::CodeBefore
+                    } else if is_code(text.get(end as usize..line_end)?) {
+                        Followed::CodeAfter
+                    } else {
+                        Followed::NextLines
+                    };
+                    let (first, last) = covered_lines(&lines, &decorated, followed_by, line, end_line);
                     DirectiveScope::Lines(first..=last)
                 }
             };
@@ -56,7 +70,14 @@ pub(super) fn directives(path: &str, file: P<SourceFile>) -> Vec<Directive> {
         .collect()
 }
 
-fn collect_comments(text: &'static str, node: P<Node>, comments: &mut BTreeSet<(u32, u32)>) {
+/// Collects the spans of comments that mention the marker, and for each decorated declaration the span from the start
+/// of its first decorator to the end of its last.
+fn collect(
+    text: &'static str,
+    node: P<Node>,
+    comments: &mut BTreeSet<(u32, u32)>,
+    decorator_spans: &mut BTreeMap<P<Node>, (u32, u32)>,
+) {
     let pos = node_pos(node);
     let found =
         tsrs_scanner::get_trailing_comment_ranges(text, pos).chain(tsrs_scanner::get_leading_comment_ranges(text, pos));
@@ -66,8 +87,15 @@ fn collect_comments(text: &'static str, node: P<Node>, comments: &mut BTreeSet<(
             comments.insert((start, end));
         }
     }
+    if node.kind() == Kind::Decorator
+        && let Some(declaration) = node.parent()
+    {
+        let (start, end) = (tsrs_scanner::skip_trivia(text, pos), node_end(node));
+        let span = decorator_spans.entry(declaration).or_insert((start, end));
+        *span = (span.0.min(start), span.1.max(end));
+    }
     node.for_each_child(&mut |child| {
-        collect_comments(text, child, comments);
+        collect(text, child, comments, decorator_spans);
         false
     });
 }
@@ -84,17 +112,21 @@ struct ParsedDirective {
     reason: Option<String>,
 }
 
-/// Reads `tsuka-ignore[a, b]: reason` or `tsuka-ignore-file[a]: reason` from a comment's text.
+/// Whether a comment's text is a `tsuka-ignore` directive, well-formed or not.
+pub(super) fn is_directive(body: &str) -> bool {
+    parse(body).is_some()
+}
+
+/// Reads `tsuka-ignore[a, b]: reason` or `tsuka-ignore-file[a]: reason` from a comment's text. A longer word such as
+/// `tsuka-ignored` is prose, but another form such as `tsuka-ignore-files[a]` or `tsuka-ignore-next-line` reads as a
+/// `tsuka-ignore` that names no rule, so that the mistake gets a note rather than passing in silence.
 fn parse(body: &str) -> Option<ParsedDirective> {
-    let rest = body.strip_prefix(MARKER)?;
+    let in_word = |rest: &str| rest.starts_with(|c: char| c.is_alphanumeric() || c == '_');
+    let rest = body.strip_prefix(MARKER).filter(|rest| !in_word(rest))?;
     let (scope, rest) = match rest.strip_prefix("-file") {
-        Some(rest) => (Scope::File, rest),
-        None => (Scope::Lines, rest),
+        Some(rest) if !in_word(rest) => (Scope::File, rest),
+        _ => (Scope::Lines, rest),
     };
-    // A longer word such as `tsuka-ignored` is prose.
-    if rest.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
-        return None;
-    }
     let (rules, rest) = match rest.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
         Some((names, rest)) => {
             let mut rules: Vec<String> =
@@ -108,22 +140,38 @@ fn parse(body: &str) -> Option<ParsedDirective> {
     Some(ParsedDirective { scope, rules, reason: (!reason.is_empty()).then(|| reason.to_owned()) })
 }
 
-/// The comment's own line when code comes before it on that line. Otherwise the next line of code, through the
-/// decorator lines that start there to the declaration below them.
-fn covered_lines(lines: &[&str], code_before: bool, line: u32, end_line: u32) -> (u32, u32) {
-    let code = |line: &&str| {
-        let line = line.trim();
-        !(line.is_empty() || line.starts_with("//") || line.starts_with("/*") || line.starts_with('*'))
+#[derive(Clone, Copy)]
+enum Followed {
+    CodeBefore,
+    CodeAfter,
+    NextLines,
+}
+
+/// The comment's own line when code comes before it on that line. Otherwise the line of the code that follows it, on
+/// its last line or below, through the decorators that start there to the declaration they decorate.
+fn covered_lines(
+    lines: &[&str],
+    decorated: &BTreeMap<u32, u32>,
+    followed_by: Followed,
+    line: u32,
+    end_line: u32,
+) -> (u32, u32) {
+    let first = match followed_by {
+        Followed::CodeBefore => return (line, line),
+        Followed::CodeAfter => end_line,
+        Followed::NextLines => {
+            let Some(skipped) = lines.iter().skip(end_line as usize).position(|line| is_code(line)) else {
+                return (line, line);
+            };
+            u32::try_from(skipped).map_or(u32::MAX, |skipped| end_line.saturating_add(skipped).saturating_add(1))
+        }
     };
-    let next_code = lines.iter().skip(end_line as usize).position(code);
-    let Some(first) = next_code.filter(|_| !code_before).map(|skipped| end_line as usize + skipped) else {
-        return (line, line);
-    };
-    let decorators = lines.iter().skip(first).take_while(|line| line.trim_start().starts_with('@')).count();
-    let last = (first + decorators).min(lines.len().saturating_sub(1));
-    let start = u32::try_from(first).unwrap_or(u32::MAX - 1) + 1;
-    let end = u32::try_from(last).unwrap_or(u32::MAX - 1) + 1;
-    (start, end)
+    (first, decorated.get(&first).copied().unwrap_or(first))
+}
+
+fn is_code(line: &str) -> bool {
+    let line = line.trim();
+    !(line.is_empty() || line.starts_with("//") || line.starts_with("/*") || line.starts_with('*'))
 }
 
 #[cfg(test)]
@@ -151,8 +199,11 @@ mod tests {
 
         assert!(parse("see tsuka-ignore in the README").is_none());
         assert!(parse("tsuka-ignored until the migration lands").is_none());
-        assert!(parse("tsuka-ignore-files[module-cycle]: typo").is_none());
-        assert!(parse("tsuka-ignore-next-line").is_some());
+        assert!(parse("tsuka-ignore_me").is_none());
+        for typo in ["tsuka-ignore-files[module-cycle]: typo", "tsuka-ignore-next-line"] {
+            let parsed = parse(typo).unwrap();
+            assert!(parsed.scope == Scope::Lines && parsed.rules.is_empty(), "{typo}");
+        }
     }
 
     #[test]
@@ -170,9 +221,31 @@ mod tests {
     }
 
     #[test]
-    fn covers_the_next_code_line_through_decorators() {
-        let lines = ["// tsuka-ignore[x]: y", "", "@Injectable()", "@Other()", "export class A {}", "const b = 1;"];
-        assert_eq!(covered_lines(&lines, false, 1, 1), (3, 5));
-        assert_eq!(covered_lines(&lines, true, 1, 1), (1, 1));
+    fn covers_the_code_that_follows_through_decorators() {
+        let dir = crate::tests::TempDir::new("directive-coverage");
+        let source = r#"// tsuka-ignore[x]: a
+
+@Injectable()
+@Other()
+export class A {}
+/* tsuka-ignore[x]: b */ export const b = 1;
+// tsuka-ignore[x]: c
+@Component({
+  selector: "c",
+}) @Other()
+export class C {}
+const d = 1; // tsuka-ignore[x]: d
+/* tsuka-ignore[x]: e */
+export const e = d;
+"#;
+        let overlay = BTreeMap::from([
+            ("tsconfig.json".to_owned(), FileOverride::Replace(r#"{ "include": ["src"] }"#.to_owned())),
+            ("src/a.ts".to_owned(), FileOverride::Replace(source.to_owned())),
+        ]);
+        let facts = analyze_overlay(dir.path(), &Options { checkers: Some(1) }, &overlay).unwrap();
+        let file = facts.files.iter().find(|file| file.path == "src/a.ts").unwrap();
+        let scopes: Vec<_> = file.directives.iter().map(|directive| directive.scope.clone()).collect();
+        let expected = [3..=5, 6..=6, 8..=11, 12..=12, 14..=14].map(DirectiveScope::Lines);
+        assert_eq!(scopes, expected);
     }
 }

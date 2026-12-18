@@ -4,8 +4,8 @@ use tsrs_ast::{self as ast, Kind, ModifierFlags, Node, SourceFile};
 use tsrs_core::P;
 
 use super::{
-    Extractor, KEYED_COLLECTIONS, contains_ascii_ci, literal, member_or_ident, node_end, node_pos, own_params,
-    single_var_statement, source_text, static_member_names, token_pos_in,
+    Extractor, KEYED_COLLECTIONS, contains_ascii_ci, directives, literal, member_or_ident, node_end, node_pos,
+    own_params, single_var_statement, source_text, static_member_names, token_pos_in,
 };
 use crate::facts::{MethodOwner, Stub, SymbolKey};
 
@@ -293,7 +293,7 @@ fn clean_comment(raw: &str) -> Option<String> {
             .collect::<Vec<_>>()
             .join(" ")
     };
-    (!body.is_empty() && !body.starts_with("tsuka-ignore")).then_some(body)
+    (!body.is_empty() && !directives::is_directive(&body)).then_some(body)
 }
 
 #[cfg(test)]
@@ -307,5 +307,6 @@ mod tests {
         assert_eq!(clean_comment("/*/* nested */").as_deref(), Some("/* nested"));
         assert_eq!(clean_comment("/**/"), None);
         assert_eq!(clean_comment("// tsuka-ignore[fake-implementation]: ok"), None);
+        assert_eq!(clean_comment("// tsuka-ignored for now").as_deref(), Some("tsuka-ignored for now"));
     }
 }
