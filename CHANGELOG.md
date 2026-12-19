@@ -12,6 +12,7 @@ All notable changes to `tsuka` are documented here. The format follows
 - `write-only-state` now reports constructor parameter properties (`constructor(readonly hint: string)`) that nothing reads, and suggests making them plain parameters.
 - `write-only-state` treats a class instance cast with `as` to another type, as in `new Http2Request() as unknown as ClientRequest`, as read whole, and no longer reports its fields.
 - `write-only-state` no longer treats passing a class itself to external code, as in `expect(run).toThrow(RciError)`, as reading every field of its instances.
+- A class or interface that outside code receives through an entry point's exports, such as the type an exported function returns or an exported interface's property holds, now counts as public like a named export. Its members are no longer reported as if only the project used them. Parameter types do not count, since outside code passes those in.
 - `speculative-generic` now checks type parameters of class methods, and treats a defaulted `T = unknown` that no use sets as `unknown` in every use instead of skipping it.
 
 ## [0.4.1] - 2026-12-18

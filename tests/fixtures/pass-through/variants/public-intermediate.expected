@@ -1,2 +1,3 @@
 - error[pass-through]: `createCache` only passes its arguments to `new Cache`
+- error[write-only-state]: `Cache.size` is written but never read
 + error[pass-through]: `makeCache` only passes its arguments to `createCache`

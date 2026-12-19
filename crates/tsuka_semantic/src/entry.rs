@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
-use tsrs_ast::{Kind, SourceFile, Symbol, SymbolFlags};
-use tsrs_checker::Checker;
+use tsrs_ast::{self as ast, Kind, ModifierFlags, SourceFile, Symbol, SymbolFlags};
+use tsrs_checker::types::{ObjectFlags, SignatureKind, TypeFlags};
+use tsrs_checker::{Checker, Type};
 use tsrs_compiler::Program;
 use tsrs_core::P;
 use tsrs_core::context::Context;
@@ -90,14 +91,24 @@ pub(crate) fn public_declarations(
 
     let mut checker = program.get_type_checker(ctx);
     let mut public = BTreeSet::new();
+    let mut exported = Vec::new();
     let mut visited: BTreeSet<&'static str> = BTreeSet::new();
     for file in entries {
         if visited.insert(file.get().file_name())
             && let Some(module) = file.symbol()
         {
-            collect_exports(root, &mut checker, module, &mut visited, &mut public);
+            collect_exports(root, &mut checker, module, &mut visited, &mut public, &mut exported);
         }
     }
+    let mut exposure = Exposure {
+        root,
+        checker: &mut checker,
+        public: &mut public,
+        walked: BTreeSet::new(),
+        members_walked: BTreeSet::new(),
+        pending: Vec::new(),
+    };
+    exposure.run(exported);
     Ok(PackageSurface { public, cli_only_packages })
 }
 
@@ -323,6 +334,7 @@ fn collect_exports(
     module: P<Symbol>,
     visited: &mut BTreeSet<&'static str>,
     public: &mut BTreeSet<SymbolKey>,
+    exported: &mut Vec<P<Symbol>>,
 ) {
     for export in checker.get_exports_of_module_exported(module) {
         let target = resolve_alias(checker, export);
@@ -331,13 +343,103 @@ fn collect_exports(
         };
         if declaration.kind() == Kind::SourceFile {
             if visited.insert(declaration.as_source_file_p().get().file_name()) {
-                collect_exports(root, checker, target, visited, public);
+                collect_exports(root, checker, target, visited, public, exported);
             }
         } else if let Some(key) = key_of_declaration(root, declaration)
             && public.insert(key)
-            && target.flags().intersects(SymbolFlags::NamespaceModule | SymbolFlags::ValueModule)
         {
-            collect_exports(root, checker, target, visited, public);
+            exported.push(target);
+            if target.flags().intersects(SymbolFlags::NamespaceModule | SymbolFlags::ValueModule) {
+                collect_exports(root, checker, target, visited, public, exported);
+            }
+        }
+    }
+}
+
+/// The project declarations that code outside the package receives through the types of what it exports:
+/// `export interface Client { rci: Rci }` hands out `Rci`, and every public member of it, though nothing exports
+/// `Rci` by name. A parameter type is what outside code passes in, so it is not handed out, but a callback
+/// parameter's own parameters are.
+struct Exposure<'a> {
+    root: &'a str,
+    checker: &'a mut Checker,
+    public: &'a mut BTreeSet<SymbolKey>,
+    /// Each type with whether outside code receives it (`true`) or passes it in.
+    walked: BTreeSet<(P<Type>, bool)>,
+    /// The project types whose members were walked, once each and for each direction: as an instance type, or as
+    /// the anonymous type of a class's constructor or a function. Each instantiation of a generic type still has
+    /// its arguments walked.
+    members_walked: BTreeSet<(P<Symbol>, bool, bool)>,
+    pending: Vec<(P<Type>, bool)>,
+}
+
+impl Exposure<'_> {
+    fn run(&mut self, exported: Vec<P<Symbol>>) {
+        for symbol in exported {
+            let flags = symbol.flags();
+            if flags.intersects(SymbolFlags::Class | SymbolFlags::Interface | SymbolFlags::TypeAlias) {
+                let declared = self.checker.get_declared_type_of_symbol_exported(symbol);
+                self.pending.push((declared, true));
+            }
+            if flags.intersects(SymbolFlags::Value) {
+                let value = self.checker.get_type_of_symbol_exported(symbol);
+                self.pending.push((value, true));
+            }
+        }
+        while let Some((t, out)) = self.pending.pop() {
+            self.walk(t, out);
+        }
+    }
+
+    fn walk(&mut self, t: P<Type>, out: bool) {
+        if !self.walked.insert((t, out)) {
+            return;
+        }
+        if t.flags().intersects(TypeFlags::UnionOrIntersection) {
+            self.pending.extend(t.types().iter().map(|&part| (part, out)));
+            return;
+        }
+        if !t.flags().contains(TypeFlags::Object) {
+            return;
+        }
+        if t.object_flags().contains(ObjectFlags::Reference) {
+            let arguments = self.checker.get_type_arguments_exported(t);
+            self.pending.extend(arguments.iter().map(|&argument| (argument, out)));
+        }
+        // A lib type such as `Promise<Rci>` hands out its type arguments, not its own members.
+        let Some(symbol) = t.symbol() else {
+            return;
+        };
+        let Some(key) =
+            symbol.declarations().first().and_then(|&declaration| key_of_declaration(self.root, declaration))
+        else {
+            return;
+        };
+        if out {
+            self.public.insert(key);
+        }
+        if !self.members_walked.insert((symbol, t.object_flags().contains(ObjectFlags::Anonymous), out)) {
+            return;
+        }
+        for &property in self.checker.get_properties_of_type_exported(t) {
+            let hidden = property.declarations().first().is_some_and(|&declaration| {
+                ast::has_syntactic_modifier(declaration, ModifierFlags::Private | ModifierFlags::Protected)
+                    || declaration.name().is_some_and(|name| name.kind() == Kind::PrivateIdentifier)
+            });
+            if !hidden {
+                let property_type = self.checker.get_type_of_symbol_exported(property);
+                self.pending.push((property_type, out));
+            }
+        }
+        for kind in [SignatureKind::Call, SignatureKind::Construct] {
+            for &signature in self.checker.get_signatures_of_type_exported(t, kind) {
+                for &parameter in signature.parameters() {
+                    let parameter_type = self.checker.get_type_of_symbol_exported(parameter);
+                    self.pending.push((parameter_type, !out));
+                }
+                let returned = self.checker.get_return_type_of_signature(signature);
+                self.pending.push((returned, out));
+            }
         }
     }
 }
