@@ -1,0 +1,21 @@
+Wording thrown from one place is no reason for a subclass: `new Error` can carry it there.
+
+--- src/errors.ts
+export class NotFoundError extends Error {}
++++
+export class NotFoundError extends Error {}
+
+export class LockedError extends Error {
+  constructor() {
+    super("The store is locked by another process. Try again in a minute.");
+  }
+}
+--- src/main.ts
+  throw new NotFoundError(id);
++++
+  if (id === "locked") throw new LockedError();
+  throw new NotFoundError(id);
+--- src/main.ts
+import { NotFoundError, TimeoutError, ValidationError } from "./errors.js";
++++
+import { LockedError, NotFoundError, TimeoutError, ValidationError } from "./errors.js";

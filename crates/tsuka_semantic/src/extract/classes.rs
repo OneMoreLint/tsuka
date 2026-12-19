@@ -5,7 +5,7 @@ use tsrs_checker::Type;
 use tsrs_core::P;
 
 use super::refs::COLLECTIONS;
-use super::{Extractor, declared_in_libs, is_equality, string_literal, stubs, types};
+use super::{Extractor, declared_in_libs, errors, is_equality, string_literal, stubs, types};
 use crate::facts::{
     Class, ImplementsEntry, Interface, Member, MemberKind, MethodForward, SharedObject, SymbolKey, Variable, Visibility,
 };
@@ -38,6 +38,7 @@ impl Extractor<'_> {
             error,
             decorated: ast::has_decorators(class),
             error_names,
+            message_template: error && passes_own_text(class),
             type_params: types::type_params(class),
             members,
         });
@@ -372,6 +373,27 @@ fn this_member(node: P<Node>) -> Option<&'static str> {
 }
 
 /// String literals that a class assigns to `name`, in a property initializer or in its constructor.
+/// Whether a constructor's `super(...)` call passes text of its own, beyond the parameters it forwards.
+fn passes_own_text(class: P<Node>) -> bool {
+    let has_words = |argument: P<Node>| {
+        let mut chunks = Vec::new();
+        errors::collect_static_chunks(argument, &mut chunks);
+        chunks.iter().any(|chunk| chunk.chars().any(char::is_alphabetic))
+    };
+    class
+        .members()
+        .iter()
+        .filter(|member| member.kind() == Kind::Constructor)
+        .flat_map(|constructor| constructor.body().map_or(&[][..], |body| body.statements()))
+        .filter(|statement| statement.kind() == Kind::ExpressionStatement)
+        .filter_map(|statement| statement.expression())
+        .filter(|call| {
+            call.kind() == Kind::CallExpression
+                && call.expression().is_some_and(|callee| callee.kind() == Kind::SuperKeyword)
+        })
+        .any(|call| call.arguments().iter().any(|&argument| has_words(argument)))
+}
+
 fn assigned_names(class: P<Node>) -> Vec<String> {
     let mut names = Vec::new();
     for &member in class.members() {

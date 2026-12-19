@@ -330,7 +330,7 @@ fn extract_message(node: P<Node>) -> Option<ErrorMessage> {
     (!parts.is_empty()).then_some(ErrorMessage::Parts(parts))
 }
 
-fn collect_static_chunks(root: P<Node>, out: &mut Vec<String>) {
+pub(super) fn collect_static_chunks(root: P<Node>, out: &mut Vec<String>) {
     const MAX_DEPTH: u32 = 32;
     let mut work = vec![(root, 0u32)];
     while let Some((mut cur, depth)) = work.pop() {

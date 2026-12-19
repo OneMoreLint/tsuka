@@ -1,0 +1,15 @@
+A subclass that hands `super` wording of its own, thrown in more than one place, keeps that text in one place.
+
+--- src/errors.ts
+export class NotFoundError extends Error {}
++++
+export class NotFoundError extends Error {
+  constructor(id: string) {
+    super(`No record has the id ${id}. List the records to see which ids exist.`);
+  }
+}
+--- src/main.ts
+  throw new NotFoundError(id);
++++
+  if (id === "gone") throw new NotFoundError(id);
+  throw new NotFoundError(id);

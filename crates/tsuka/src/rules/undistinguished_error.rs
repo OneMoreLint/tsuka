@@ -27,6 +27,13 @@ fn check(index: &Index<'_>) -> Vec<Finding> {
         if refs.is_empty() || refs.iter().any(|reference| reference.kind != RefKind::Call) {
             continue;
         }
+        // `super(cause, "Check the network.")` keeps that wording in one place. Throwing the base error instead
+        // would repeat it at every `throw`, or is not possible when the base is abstract.
+        if class.message_template
+            && (refs.len() > 1 || index.ancestors(&class.key).any(|ancestor| ancestor.is_abstract))
+        {
+            continue;
+        }
         let name = &class.key.name;
         findings.push(Finding {
             rule: &RULE,
