@@ -8,6 +8,7 @@ All notable changes to `tsuka` are documented here. The format follows
 
 ### Fixed
 
+- `undistinguished-error` no longer reports an error subclass whose constructor passes text of its own to `super(...)`, as in `super(cause, "Check the network.")`, if it is thrown from more than one place or extends an abstract project error. Throwing the base error would repeat that text at every `throw`, or is impossible when the base is abstract. A subclass with fixed text that is thrown from one place is still reported.
 - `write-only-state` no longer lets a read of the same name on an unrelated type hide a field. A read by name through an interface or object type now counts only when the class's instances fit that type, and a read through the class's own constructor parameter (`this.path = details.path`) never counts. Reads through `any`, a type parameter, or code outside `tsconfig.json` still count for every field of that name.
 - `write-only-state` now reports constructor parameter properties (`constructor(readonly hint: string)`) that nothing reads, and suggests making them plain parameters.
 - `write-only-state` treats a class instance cast with `as` to another type, as in `new Http2Request() as unknown as ClientRequest`, as read whole, and no longer reports its fields.

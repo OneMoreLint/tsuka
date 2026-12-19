@@ -20,6 +20,7 @@ error[undistinguished-error]: nothing tells `NotFoundError` apart from other err
 
 - Error classes checked with `instanceof`, compared by `.name`, named in a type signature, serialized, or distinguished in tests.
 - Subclasses with read fields (own fields or inherited from a project base error with read fields).
+- Subclasses whose constructor passes text of its own to `super(...)`, as in `super(cause, "Check the network.")`, when they are thrown from more than one place or extend an abstract project error. The subclass keeps that wording in one place.
 - Entry-point exports, generated, vendored, and support files. See [`tests/fixtures/undistinguished-error/variants/`](../../tests/fixtures/undistinguished-error/variants/).
 
 ## Suppressing

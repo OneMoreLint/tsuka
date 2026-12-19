@@ -464,6 +464,8 @@ pub struct Class {
     pub decorated: bool,
     /// String literals the class assigns to its `name`.
     pub error_names: Vec<String>,
+    /// An error whose constructor hands `super(...)` wording of its own, as in `super(cause, "Check the network.")`.
+    pub message_template: bool,
     pub type_params: Vec<TypeParam>,
     pub members: Vec<Member>,
 }
