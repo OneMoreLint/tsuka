@@ -20,6 +20,8 @@ pub(crate) struct Index<'a> {
     null_cleanups: BTreeMap<&'a SymbolKey, Vec<&'a NullCleanup>>,
     import_bindings: BTreeMap<&'a SymbolKey, Vec<&'a ImportBinding>>,
     structural_reads: BTreeSet<&'a str>,
+    fitted_reads: BTreeSet<&'a SymbolKey>,
+    untyped_reads: BTreeSet<&'a str>,
     whole_reads: BTreeSet<&'a SymbolKey>,
     name_compares: BTreeSet<&'a str>,
 }
@@ -40,6 +42,8 @@ impl<'a> Index<'a> {
             null_cleanups: BTreeMap::new(),
             import_bindings: BTreeMap::new(),
             structural_reads: BTreeSet::new(),
+            fitted_reads: BTreeSet::new(),
+            untyped_reads: BTreeSet::new(),
             whole_reads: BTreeSet::new(),
             name_compares: BTreeSet::new(),
         };
@@ -63,6 +67,8 @@ impl<'a> Index<'a> {
                 index.import_bindings.entry(&binding.target).or_default().push(binding);
             }
             index.structural_reads.extend(file.structural_reads.iter().map(String::as_str));
+            index.fitted_reads.extend(&file.fitted_reads);
+            index.untyped_reads.extend(file.untyped_reads.iter().map(String::as_str));
             index.whole_reads.extend(&file.whole_reads);
             index.name_compares.extend(file.name_compares.iter().map(String::as_str));
         }
@@ -121,6 +127,12 @@ impl<'a> Index<'a> {
     /// Whether code may read the property `name` without naming a particular class member.
     pub(crate) fn read_structurally(&self, name: &str) -> bool {
         self.structural_reads.contains(name)
+    }
+
+    /// Whether code may read the class field `field` without naming it: through a type its class fits, or through
+    /// a type that says nothing about the classes it holds.
+    pub(crate) fn field_read_structurally(&self, field: &SymbolKey) -> bool {
+        self.fitted_reads.contains(field) || self.untyped_reads.contains(&*field.name)
     }
 
     pub(crate) fn read_whole(&self, class: &SymbolKey) -> bool {

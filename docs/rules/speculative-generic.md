@@ -2,7 +2,7 @@
 
 **Profile:** experimental · **Severity:** warning · **Category:** Overwide interfaces
 
-Catches constrained, defaulted, or explicitly instantiated type parameters that every use (`>= 3`, at least 1 in production) resolves to the same concrete type.
+Catches constrained, defaulted, or explicitly instantiated type parameters of functions, classes, interfaces, type aliases and methods that every use (`>= 3`, at least 1 in production) resolves to the same concrete type. A defaulted `T = unknown` that no use sets counts as `unknown` in every use.
 
 ```text
 warning[speculative-generic]: type parameter `T` of `firstOf` is `Item` in every use
@@ -20,7 +20,7 @@ warning[speculative-generic]: type parameter `T` of `firstOf` is `Item` in every
 
 - Unconstrained, non-defaulted type parameters inferred at every call site (standard parametric utilities like `withLock<T>`).
 - Fewer than 3 uses, test-only uses, uses with `any`, uses forwarding an outer type parameter, or uses spanning two or more distinct types.
-- Declarations exported from an entry point or passed around as values.
+- Declarations exported from an entry point or passed around as values, and methods of a class that another class extends or that is exported from an entry point.
 - Generated, vendored, and support files. See [`tests/fixtures/speculative-generic/variants/`](../../tests/fixtures/speculative-generic/variants/).
 
 ## Suppressing

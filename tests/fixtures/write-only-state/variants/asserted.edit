@@ -1,0 +1,6 @@
+An instance passed off as another type with `as` may have its fields read through that type.
+
+--- src/request.ts
+  new Request({ path: "/a", code: "404" }, "retry");
++++
+  console.log((new Request({ path: "/a", code: "404" }, "retry") as unknown as Status).status);

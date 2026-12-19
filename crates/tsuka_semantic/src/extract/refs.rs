@@ -1,11 +1,13 @@
-use tsrs_ast::{self as ast, Kind, Node, Symbol, SymbolFlags};
+use std::collections::BTreeMap;
+
+use tsrs_ast::{self as ast, Kind, ModifierFlags, Node, Symbol, SymbolFlags};
 use tsrs_checker::Type;
 use tsrs_checker::types::{ContextFlags, ObjectFlags, TypeFlags};
 use tsrs_core::P;
 
 use super::{
-    Extractor, KEYED_COLLECTIONS, declared_in_libs, in_declaration_file, is_statement_list, is_top_level_var,
-    member_or_ident, resolve_alias, string_literal,
+    ClassField, Extractor, KEYED_COLLECTIONS, declared_in_libs, in_declaration_file, is_statement_list,
+    is_top_level_var, member_or_ident, resolve_alias, string_literal,
 };
 use crate::facts::{Import, Location, Ref, RefKind, SymbolKey, WriteMeta};
 
@@ -84,8 +86,11 @@ impl Extractor<'_> {
         }
         let symbol = raw_symbol.map(|symbol| resolve_alias(self.checker, symbol));
         let member_read = member && kinds.iter().any(|kind| matches!(kind, RefKind::Read | RefKind::Call));
-        if member_read && symbol.is_none_or(structural) {
-            self.push_structural_read(identifier.text());
+        if member_read
+            && symbol.is_none_or(structural)
+            && let Some(object) = parent.expression()
+        {
+            self.structural_read(object, identifier.text(), symbol.is_some());
         }
         let Some(symbol) = symbol else {
             return;
@@ -544,13 +549,95 @@ impl Extractor<'_> {
     }
 
     fn read_named_property(&mut self, container_node: P<Node>, prop_name: &str, site: P<Node>) {
-        self.push_structural_read(prop_name);
         let container = self.checker.get_type_at_location(container_node);
         let container = self.checker.get_non_nullable_type(container);
-        if let Some(prop) = self.checker.get_property_of_type_exported(container, prop_name) {
+        let prop = self.checker.get_property_of_type_exported(container, prop_name);
+        if prop.is_none_or(structural) {
+            self.structural_read(container_node, prop_name, prop.is_some());
+        } else {
+            self.push_structural_read(prop_name);
+        }
+        if let Some(prop) = prop {
             let keys = self.keys(prop);
             self.push_refs(keys, &[RefKind::Read], site, RefMeta::default());
         }
+    }
+
+    /// Records a read of the property `name` of `object` that names no class member. Through an interface or a
+    /// type literal (`declared`), it reaches the fields `name` of the classes whose instances fit `object`'s type.
+    /// Through anything else, it may reach any field `name`.
+    ///
+    /// A class's own constructor reading its parameter, as in `this.path = details.path`, copies a value into the
+    /// field rather than reading the field, so that class is left out.
+    fn structural_read(&mut self, object: P<Node>, name: &str, declared: bool) {
+        self.push_structural_read(name);
+        let target = self.checker.get_type_at_location(object);
+        let target = self.checker.get_non_nullable_type(target);
+        if !declared
+            || self.facts.outside
+            || target.flags().intersects(TypeFlags::Instantiable | TypeFlags::AnyOrUnknown)
+        {
+            if !self.facts.untyped_reads.contains(name) {
+                self.facts.untyped_reads.insert(name.to_owned());
+            }
+            return;
+        }
+        let constructing = self.constructor_parameter_class(object);
+        for field in self.class_fields(name) {
+            if Some(field.class) != constructing
+                && (field.generic || self.checker.is_type_assignable_to_exported(field.instance, target))
+            {
+                self.facts.fitted_reads.insert(field.key);
+            }
+        }
+    }
+
+    /// The class whose constructor declares `object` as a parameter, directly or by destructuring it.
+    fn constructor_parameter_class(&mut self, object: P<Node>) -> Option<P<Node>> {
+        let object = ast::skip_parentheses(object);
+        let parameter = match object.kind() {
+            Kind::Identifier => self.resolve_decl(object)?,
+            Kind::ObjectBindingPattern => object.parent()?,
+            _ => return None,
+        };
+        let constructor = parameter.parent().filter(|_| parameter.kind() == Kind::Parameter)?;
+        if constructor.kind() != Kind::Constructor {
+            return None;
+        }
+        constructor.parent()
+    }
+
+    fn class_fields(&mut self, name: &str) -> Vec<ClassField> {
+        if self.cache.class_fields.is_none() {
+            let fields = self.collect_class_fields();
+            self.cache.class_fields = Some(fields);
+        }
+        self.cache.class_fields.as_ref().and_then(|fields| fields.get(name)).cloned().unwrap_or_default()
+    }
+
+    fn collect_class_fields(&mut self) -> BTreeMap<String, Vec<ClassField>> {
+        let mut classes = Vec::new();
+        for &file in self.files {
+            collect_classes(file.as_node(), &mut classes);
+        }
+        let mut fields: BTreeMap<String, Vec<ClassField>> = BTreeMap::new();
+        for class in classes {
+            let Some(symbol) = class.symbol() else {
+                continue;
+            };
+            let instance = self.checker.get_declared_type_of_symbol_exported(symbol);
+            let generic = !class.type_parameters().is_empty();
+            for field in instance_fields(class) {
+                let Some(name) = field.name() else {
+                    continue;
+                };
+                let name = ast::get_property_name_for_property_name_node(name);
+                if let Some(key) = self.decl_key(field) {
+                    fields.entry(name.to_string()).or_default().push(ClassField { class, instance, generic, key });
+                }
+            }
+        }
+        fields
     }
 
     pub(super) fn destructured(&mut self, element: P<Node>) {
@@ -686,6 +773,31 @@ impl Extractor<'_> {
         }
     }
 
+    /// `value as T` passes a class instance off as another type, as in `new Http2Request() as unknown as
+    /// ClientRequest`: code then reads its fields through `T`, which names none of them. A union such as
+    /// `ChildProcess | Launched` passes off each of its classes.
+    pub(super) fn asserted(&mut self, assertion: P<Node>) {
+        let Some(operand) = assertion.expression() else {
+            return;
+        };
+        let value = self.checker.get_type_at_location(operand);
+        let value = self.checker.get_non_nullable_type(value);
+        let target = self.checker.get_type_at_location(assertion);
+        if value == target {
+            return;
+        }
+        let parts = if value.flags().contains(TypeFlags::Union) { value.types() } else { std::slice::from_ref(&value) };
+        let mut keys = Vec::new();
+        for &part in parts {
+            let instance = part.symbol().is_some_and(|symbol| symbol.flags().contains(SymbolFlags::Class))
+                && part.object_flags().intersects(ObjectFlags::Class | ObjectFlags::Reference);
+            if instance {
+                self.collect_whole_read_type(part, &mut keys);
+            }
+        }
+        self.facts.whole_reads.extend(keys);
+    }
+
     pub(super) fn whole_read(&mut self, expression: P<Node>) {
         let t = self.checker.get_type_at_location(expression);
         let t = self.checker.get_non_nullable_type(t);
@@ -703,7 +815,10 @@ impl Extractor<'_> {
         if let Some(symbol) =
             t.symbol().filter(|symbol| symbol.flags().intersects(SymbolFlags::Class | SymbolFlags::Interface))
         {
-            if let Some(key) = self.symbol_decl_key(symbol) {
+            // `typeof C`, the class itself as in `expect(f).toThrow(C)`, holds no instance whose fields are read.
+            let constructor = symbol.flags().contains(SymbolFlags::Class)
+                && !t.object_flags().intersects(ObjectFlags::Class | ObjectFlags::Reference);
+            if !constructor && let Some(key) = self.symbol_decl_key(symbol) {
                 out.push(key);
             }
             return;
@@ -724,6 +839,39 @@ impl Extractor<'_> {
             }
         }
     }
+}
+
+fn collect_classes(node: P<Node>, classes: &mut Vec<P<Node>>) {
+    node.for_each_child(&mut |child| {
+        if child.kind() == Kind::ClassDeclaration {
+            classes.push(child);
+        }
+        collect_classes(child, classes);
+        false
+    });
+}
+
+/// The non-private instance fields of a class, parameter properties included.
+fn instance_fields(class: P<Node>) -> Vec<P<Node>> {
+    let visible = |node: P<Node>| {
+        !ast::has_syntactic_modifier(node, ModifierFlags::Private | ModifierFlags::Static)
+            && node.name().is_some_and(|name| name.kind() != Kind::PrivateIdentifier)
+    };
+    let mut fields = Vec::new();
+    for &member in class.members() {
+        match member.kind() {
+            Kind::PropertyDeclaration if visible(member) => fields.push(member),
+            Kind::Constructor => fields.extend(
+                member
+                    .parameters()
+                    .iter()
+                    .copied()
+                    .filter(|&param| ast::is_parameter_property_declaration(param, member) && visible(param)),
+            ),
+            _ => {}
+        }
+    }
+    fields
 }
 
 /// A project interface or type literal may describe a class's instances, so a member read through one, or through

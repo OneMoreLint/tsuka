@@ -19,3 +19,24 @@ error[write-only-state]: `lastRun` is written but never read
    = fix: remove `lastRun` and the assignments to it
    = legit if: code outside the project reads it, then export `lastRun` from an entry point; or a serializer or framework reads it without naming it
 
+error[write-only-state]: `Request.path` is written but never read
+  --> src/request.ts:12:12
+   = evidence: written at src/request.ts:17:10
+   = evidence: no code, tests included, reads it by name or reads the whole object; `Request` is not reachable from an entry point
+   = fix: remove `Request.path` and the assignments to it
+   = legit if: code outside the project reads it, then export `Request` from an entry point; or a serializer or framework reads it without naming it
+
+error[write-only-state]: `Request.code` is written but never read
+  --> src/request.ts:13:12
+   = evidence: written at src/request.ts:18:10
+   = evidence: no code, tests included, reads it by name or reads the whole object; `Request` is not reachable from an entry point
+   = fix: remove `Request.code` and the assignments to it
+   = legit if: code outside the project reads it, then export `Request` from an entry point; or a serializer or framework reads it without naming it
+
+error[write-only-state]: `Request.hint` is written but never read
+  --> src/request.ts:15:42
+   = evidence: set only by its constructor parameter
+   = evidence: no code, tests included, reads it by name or reads the whole object; `Request` is not reachable from an entry point
+   = fix: make `hint` a plain constructor parameter: drop its `readonly` or access modifier
+   = legit if: code outside the project reads it, then export `Request` from an entry point; or a serializer or framework reads it without naming it
+

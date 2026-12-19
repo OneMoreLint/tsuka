@@ -1,0 +1,17 @@
+A class that outside code receives through an entry point's types has a public API, though nothing exports it by name.
+
+--- package.json
+{ "name": "app", "private": true }
++++
+{ "name": "app", "main": "./src/client.ts" }
+--- src/client.ts
++++
+import { Rci } from "./rci.js";
+
+export interface Client {
+  readonly rci: Rci;
+}
+
+export function connect(): Client {
+  return { rci: new Rci("http://router") };
+}

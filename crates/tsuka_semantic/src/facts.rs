@@ -70,6 +70,12 @@ pub struct FileFacts {
     /// Names of properties read where no class member can be named: through `any`, an interface, a type literal
     /// or destructuring.
     pub structural_reads: BTreeSet<String>,
+    /// Class fields that a structural read may reach: the property is read through an interface or a type literal
+    /// that the class's instances fit.
+    pub fitted_reads: BTreeSet<SymbolKey>,
+    /// Names of properties read through a type that says nothing about which classes it holds: `any`, a type
+    /// parameter, or code outside `tsconfig.json`.
+    pub untyped_reads: BTreeSet<String>,
     /// Classes and interfaces whose values are read as a whole: spread, iterated over by key, serialized or handed
     /// to code outside the project.
     pub whole_reads: BTreeSet<SymbolKey>,
@@ -489,6 +495,8 @@ pub struct Member {
     pub pure_initializer: bool,
     /// True when the member carries the `override` modifier.
     pub is_override: bool,
+    /// The type parameters of a method.
+    pub type_params: Vec<TypeParam>,
 }
 
 #[derive(Debug)]

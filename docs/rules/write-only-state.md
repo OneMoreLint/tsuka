@@ -2,7 +2,7 @@
 
 **Profile:** experimental · **Severity:** warning · **Category:** State & layers · **Autofix:** yes
 
-Catches class fields and exported module variables that code assigns and nothing ever reads, tests included.
+Catches class fields and exported module variables that code assigns and nothing ever reads, tests included. A constructor parameter property (`constructor(readonly hint: string)`) counts as written by every `new`, so one that nothing reads through `this` or an instance is reported too, with the fix to make it a plain parameter.
 
 ```text
 warning[write-only-state]: `Counter.count` is written but never read
@@ -22,8 +22,9 @@ warning[write-only-state]: `Counter.count` is written but never read
 
 ## When it stays silent
 
-- Fields read directly, via destructuring, through an interface, via a namespace import, in a test, or via a postfix expression whose old value is used (`count++`).
-- Objects spread, serialized, or handed out to external code (directly or inside an array), `private` fields (covered by `tsc`), and interface-implemented fields.
+- Fields read directly, via destructuring, via a namespace import, in a test, or via a postfix expression whose old value is used (`count++`).
+- Fields read by name through an interface or object type that the class's instances fit, through `any` or a type parameter, or by code outside `tsconfig.json`. A read through the type of the class's own constructor parameter, as in `this.path = details.path`, does not count.
+- Objects spread, serialized, handed out to external code (directly or inside an array), or cast with `as` to another type, `private` fields (covered by `tsc`), and interface-implemented fields.
 - Entry-point exports, generated, vendored, and support files. See [`tests/fixtures/write-only-state/variants/`](../../tests/fixtures/write-only-state/variants/).
 
 ## Suppressing

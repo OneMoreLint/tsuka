@@ -27,3 +27,10 @@ error[speculative-generic]: type parameter `T` of `Source` is `number` in every 
    = fix: replace `T` with `number` in `Source` and remove the type parameter
    = legit if: code outside the project uses `Source` with other types; then export it from an entry point
 
+error[speculative-generic]: type parameter `T` of `Rci.get` is `unknown` in every use
+  --> src/rci.ts:4:9
+   = evidence: 3 uses, tests included, give `T` the type `unknown`: src/status.ts:5:17, src/status.ts:5:43, src/status.ts:5:68
+   = evidence: `Rci.get` is not passed around as a value and is not reachable from an entry point
+   = fix: replace `T` with `unknown` in `Rci.get` and remove the type parameter
+   = legit if: code outside the project uses `Rci.get` with other types; then export it from an entry point
+

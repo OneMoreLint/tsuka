@@ -1,0 +1,16 @@
+A subclass overrides the generic method, and calls through the base type name the base method, so the override's uses are out of sight.
+
+--- src/rci.ts
+    return (await response.json()) as T;
+  }
+}
++++
+    return (await response.json()) as T;
+  }
+}
+
+export class CachedRci extends Rci {
+  override async get<T = unknown>(path: string): Promise<T> {
+    return super.get<T>(path);
+  }
+}
