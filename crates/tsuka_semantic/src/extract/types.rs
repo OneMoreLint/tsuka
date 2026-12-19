@@ -482,7 +482,9 @@ impl Extractor<'_> {
         if let Some(cached) = self.cache.type_names.get(&t) {
             return cached.clone();
         }
-        let result = if self.opaque(t, 0) {
+        // A bare `unknown` is a definite answer: it is what a defaulted `T = unknown` gives every use that does not
+        // set it. Only `unknown` nested in another type, as in `Box<unknown>`, stays opaque like `any`.
+        let result = if !t.flags().contains(TypeFlags::Unknown) && self.opaque(t, 0) {
             None
         } else {
             let flags = TypeFormatFlags::UseFullyQualifiedType | TypeFormatFlags::NoTruncation;

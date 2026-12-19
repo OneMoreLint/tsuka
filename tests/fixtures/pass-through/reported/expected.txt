@@ -1,3 +1,10 @@
+error[write-only-state]: `Cache.size` is written but never read
+  --> src/repo.ts:10:24
+   = evidence: set only by its constructor parameter
+   = evidence: no code, tests included, reads it by name or reads the whole object; `Cache` is not reachable from an entry point
+   = fix: make `size` a plain constructor parameter: drop its `readonly` or access modifier
+   = legit if: code outside the project reads it, then export `Cache` from an entry point; or a serializer or framework reads it without naming it
+
 error[pass-through]: `loadUser` only passes its arguments on: loadUser → getUser → findUser
   --> src/service.ts:7:14
    = evidence: parameter and return types are identical to those of `findUser`

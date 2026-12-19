@@ -1,8 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use tsuka_semantic::facts::{Instantiation, Location, SymbolKey};
+use tsuka_semantic::facts::{Instantiation, Location, MemberKind, SymbolKey};
 
-use super::{Check, OVERWIDE, key, list, snippet};
+use super::{Check, OVERWIDE, callable_key, callable_name, list, snippet};
 use crate::index::Index;
 use crate::{Finding, Profile, Rule};
 
@@ -28,8 +28,17 @@ fn check(index: &Index<'_>) -> Vec<Finding> {
     let functions = index.functions.values().map(|function| (&function.key, &function.at, &function.type_params));
     let classes = index.classes.values().map(|class| (&class.key, &class.at, &class.type_params));
     let interfaces = index.interfaces.values().map(|interface| (&interface.key, &interface.at, &interface.type_params));
+    // A call through a base type names the base method, so an override's uses are out of sight.
+    let extended: BTreeSet<&SymbolKey> = index.classes.values().filter_map(|class| class.extends.as_ref()).collect();
+    let methods = index
+        .classes
+        .values()
+        .filter(|class| !index.is_public(&class.key) && !extended.contains(&class.key))
+        .flat_map(|class| &class.members)
+        .filter(|member| member.kind == MemberKind::Method && !member.inherited)
+        .map(|method| (&method.key, &method.at, &method.type_params));
     let mut findings = Vec::new();
-    for (symbol, at, params) in functions.chain(classes).chain(interfaces) {
+    for (symbol, at, params) in functions.chain(classes).chain(interfaces).chain(methods) {
         // A generic passed around as a value is instantiated where it is called, out of sight.
         if params.is_empty() || index.is_public(symbol) || index.used_as_value(symbol) {
             continue;
@@ -55,19 +64,26 @@ fn check(index: &Index<'_>) -> Vec<Finding> {
                 continue;
             };
             if rest.iter().all(|used| used.args.get(position) == first_arg) {
-                findings.push(report(symbol, at, &param.name, &first.shown, uses));
+                findings.push(report(index, symbol, at, &param.name, &first.shown, uses));
             }
         }
     }
     findings
 }
 
-fn report(symbol: &SymbolKey, at: &Location, param: &str, argument: &str, uses: &[&Instantiation]) -> Finding {
-    let name = &symbol.name;
+fn report(
+    index: &Index<'_>,
+    symbol: &SymbolKey,
+    at: &Location,
+    param: &str,
+    argument: &str,
+    uses: &[&Instantiation],
+) -> Finding {
+    let name = callable_name(index, symbol);
     let shown = snippet(argument, 60);
     Finding {
         rule: &RULE,
-        key: key(&symbol.file, format_args!("{name}<{param}>")),
+        key: format!("{}<{param}>", callable_key(index, symbol)),
         at: at.clone(),
         message: format!("type parameter `{param}` of `{name}` is `{shown}` in every use"),
         evidence: vec![

@@ -1,0 +1,10 @@
+A read through `any` may read a field of any class.
+
+--- src/request.ts
+export function send(): void {
++++
+export function codeOfAny(value: any): unknown {
+  return value.code;
+}
+
+export function send(): void {

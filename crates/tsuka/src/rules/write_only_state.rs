@@ -25,40 +25,75 @@ fn check(index: &Index<'_>) -> Vec<Finding> {
                 || field.visibility == Visibility::Private
                 || field.decorated
                 || field.inherited
-                || index.read_structurally(&field.key.name)
+                || index.field_read_structurally(&field.key)
             {
                 continue;
             }
-            if let Some((writes, has_mapped)) = only_writes(index, &field.key) {
+            // `constructor(readonly x: T)` sets `x` on every `new`, and a plain `x` in the constructor reads the
+            // parameter, not the field.
+            let state =
+                if field.decl_extent.is_none() { State::ParameterProperty(&field.key.name) } else { State::Field };
+            if let Some((writes, has_mapped)) = only_writes(index, &field.key, state) {
                 let name = format!("{}.{}", class.key.name, field.key.name);
                 let autofix =
                     pure_autofix(field.decl_extent.as_ref().filter(|_| field.pure_initializer && !has_mapped), &writes);
-                findings.push(report(key(&field.key.file, &name), &name, &field.at, &writes, &class.key.name, autofix));
+                findings.push(report(
+                    key(&field.key.file, &name),
+                    &name,
+                    &field.at,
+                    state,
+                    &writes,
+                    &class.key.name,
+                    autofix,
+                ));
             }
         }
     }
     for file in &index.facts.files {
         for variable in &file.mutable_exports {
             if !index.is_public(&variable.key)
-                && let Some((writes, has_mapped)) = only_writes(index, &variable.key)
+                && let Some((writes, has_mapped)) = only_writes(index, &variable.key, State::Field)
             {
                 let name = &variable.key.name;
                 let autofix = pure_autofix(
                     variable.decl_extent.as_ref().filter(|_| variable.pure_initializer && !has_mapped),
                     &writes,
                 );
-                findings.push(report(key(&variable.key.file, name), name, &variable.at, &writes, name, autofix));
+                findings.push(report(
+                    key(&variable.key.file, name),
+                    name,
+                    &variable.at,
+                    State::Field,
+                    &writes,
+                    name,
+                    autofix,
+                ));
             }
         }
     }
     findings
 }
 
+/// The state a finding is about: a field or variable, or a field declared as a constructor parameter.
+#[derive(Clone, Copy)]
+enum State<'a> {
+    Field,
+    ParameterProperty(&'a str),
+}
+
 /// Where the state is written, if nothing reads it, plus whether any write goes through a mapped type.
 /// Writes through a mapped type, such as `Partial<T>`, do not count: they fill in some other object.
-fn only_writes<'a>(index: &Index<'a>, key: &SymbolKey) -> Option<(Vec<&'a Ref>, bool)> {
-    let refs = index.refs_of(key);
-    if refs.is_empty() || refs.iter().any(|reference| reference.kind != RefKind::Write) {
+/// A parameter property is written by its declaration, so it needs no other write, and its bare uses are the
+/// parameter's.
+fn only_writes<'a>(index: &Index<'a>, key: &SymbolKey, state: State<'_>) -> Option<(Vec<&'a Ref>, bool)> {
+    let parameter_property = matches!(state, State::ParameterProperty(_));
+    let refs: Vec<&Ref> = index
+        .refs_of(key)
+        .iter()
+        .copied()
+        .filter(|reference| !(parameter_property && reference.direct_ident))
+        .collect();
+    if (refs.is_empty() && !parameter_property) || refs.iter().any(|reference| reference.kind != RefKind::Write) {
         return None;
     }
     let writes: Vec<&Ref> = refs
@@ -67,7 +102,7 @@ fn only_writes<'a>(index: &Index<'a>, key: &SymbolKey) -> Option<(Vec<&'a Ref>, 
         .filter(|reference| !reference.write.as_deref().is_some_and(|w| w.mapped_receiver))
         .collect();
     let has_mapped = writes.len() != refs.len();
-    (!writes.is_empty()).then_some((writes, has_mapped))
+    (!writes.is_empty() || parameter_property).then_some((writes, has_mapped))
 }
 
 fn pure_autofix(decl_extent: Option<&Location>, writes: &[&Ref]) -> Vec<FixOp> {
@@ -86,20 +121,45 @@ fn pure_autofix(decl_extent: Option<&Location>, writes: &[&Ref]) -> Vec<FixOp> {
 }
 
 /// `exported` is what an entry point would have to export for the state to be read outside the project.
-fn report(key: String, name: &str, at: &Location, writes: &[&Ref], exported: &str, autofix: Vec<FixOp>) -> Finding {
+fn report(
+    key: String,
+    name: &str,
+    at: &Location,
+    state: State<'_>,
+    writes: &[&Ref],
+    exported: &str,
+    autofix: Vec<FixOp>,
+) -> Finding {
+    let written = match state {
+        State::Field => format!("written at {}", list(writes.iter().map(|write| &write.at))),
+        State::ParameterProperty(_) if writes.is_empty() => "set only by its constructor parameter".to_owned(),
+        State::ParameterProperty(_) => {
+            format!("set by its constructor parameter and written at {}", list(writes.iter().map(|write| &write.at)))
+        }
+    };
+    let fix = match state {
+        State::Field => format!("remove `{name}` and the assignments to it"),
+        State::ParameterProperty(parameter) if writes.is_empty() => {
+            format!("make `{parameter}` a plain constructor parameter: drop its `readonly` or access modifier")
+        }
+        State::ParameterProperty(parameter) => format!(
+            "make `{parameter}` a plain constructor parameter: drop its `readonly` or access modifier, and remove \
+             the assignments to it"
+        ),
+    };
     Finding {
         rule: &RULE,
         key,
         at: at.clone(),
         message: format!("`{name}` is written but never read"),
         evidence: vec![
-            format!("written at {}", list(writes.iter().map(|write| &write.at))),
+            written,
             format!(
                 "no code, tests included, reads it by name or reads the whole object; `{exported}` is not reachable \
                  from an entry point"
             ),
         ],
-        fix: format!("remove `{name}` and the assignments to it"),
+        fix,
         legit_if: format!(
             "code outside the project reads it, then export `{exported}` from an entry point; or a serializer or \
              framework reads it without naming it"

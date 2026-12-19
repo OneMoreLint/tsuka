@@ -1,0 +1,12 @@
+A parameter property read through `this` is read; a bare use in the constructor reads only the parameter.
+
+--- src/request.ts
+    this.code = details.code;
+  }
++++
+    this.code = details.code;
+  }
+
+  describe(): string {
+    return this.hint;
+  }

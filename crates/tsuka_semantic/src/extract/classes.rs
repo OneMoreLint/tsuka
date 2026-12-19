@@ -227,6 +227,7 @@ impl Extractor<'_> {
             decl_extent,
             pure_initializer,
             is_override: ast::has_syntactic_modifier(member, ModifierFlags::Override),
+            type_params: if kind == MemberKind::Method { types::type_params(member) } else { Vec::new() },
         })
     }
 

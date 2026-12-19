@@ -224,6 +224,12 @@ impl Extractor<'_> {
             }
         }
         let sym = if is_prop_access { self.resolve(callee) } else { direct_sym };
+        if let Some(&[method]) = sym.as_ref().map(|symbol| symbol.declarations())
+            && method.kind() == Kind::MethodDeclaration
+            && !method.type_parameters().is_empty()
+        {
+            self.instantiate(call, method, method);
+        }
         let resolved = sym.and_then(|symbol| Some((symbol, self.callable_key(symbol)?)));
         let Some((symbol, key)) = resolved else {
             self.pass_out(call);

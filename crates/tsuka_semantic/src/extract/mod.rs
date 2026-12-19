@@ -30,6 +30,17 @@ pub(crate) struct CheckerCache {
     nullable_param: BTreeMap<P<Node>, bool>,
     type_names: BTreeMap<P<Type>, Option<TypeName>>,
     handed_out: BTreeMap<P<Type>, Vec<SymbolKey>>,
+    /// The instance fields of every class in the program, by name, built on the first structural read.
+    class_fields: Option<BTreeMap<String, Vec<ClassField>>>,
+}
+
+/// A class instance field that a read through an interface or a type literal may reach.
+#[derive(Clone)]
+struct ClassField {
+    class: P<Node>,
+    instance: P<Type>,
+    generic: bool,
+    key: SymbolKey,
 }
 
 /// What the extraction of one file needs to know about the rest of the program.
@@ -40,6 +51,8 @@ pub(crate) struct FileContext<'a> {
     pub(crate) outside: bool,
     /// The project file that a module specifier names from a containing file.
     pub(crate) own_module: &'a (dyn Fn(&str, &str) -> Option<P<SourceFile>> + Sync),
+    /// Every file of the program being read.
+    pub(crate) files: &'a [P<SourceFile>],
 }
 
 pub(crate) fn file_facts(
@@ -48,7 +61,7 @@ pub(crate) fn file_facts(
     file: P<SourceFile>,
     cache: &mut CheckerCache,
 ) -> FileFacts {
-    let FileContext { root, public, outside, own_module } = *context;
+    let FileContext { root, public, outside, own_module, files } = *context;
     let path = relative(root, file.file_name());
     let kind = match classify_path(&path, is_generated(file)) {
         // Code that `tsconfig.json` leaves out is evidence like a test: it varies arguments, but its own bodies,
@@ -70,6 +83,7 @@ pub(crate) fn file_facts(
         public,
         cache,
         own_module,
+        files,
         path: intern(&path),
         facts: FileFacts { kind, directives, path, outside, ..FileFacts::default() },
         enclosing: None,
@@ -175,6 +189,7 @@ struct Extractor<'a> {
     public: &'a BTreeSet<SymbolKey>,
     cache: &'a mut CheckerCache,
     own_module: &'a (dyn Fn(&str, &str) -> Option<P<SourceFile>> + Sync),
+    files: &'a [P<SourceFile>],
     facts: FileFacts,
     path: Arc<str>,
     enclosing: Option<(SymbolKey, Location)>,
@@ -318,7 +333,12 @@ impl Extractor<'_> {
                 }
             }
             Kind::TypeAliasDeclaration if prod => self.config_type_alias(node),
-            Kind::AsExpression | Kind::TypeAssertionExpression if prod => self.config_load_assertion(node),
+            Kind::AsExpression | Kind::TypeAssertionExpression => {
+                self.asserted(node);
+                if prod {
+                    self.config_load_assertion(node);
+                }
+            }
             Kind::ObjectLiteralExpression => self.contextually_typed(node),
             Kind::VariableStatement if prod => self.exported_variables(node),
             Kind::SpreadAssignment | Kind::SpreadElement | Kind::ForInStatement => {

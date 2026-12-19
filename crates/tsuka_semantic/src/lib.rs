@@ -201,8 +201,13 @@ fn extract_facts(
     run_checkers(loaded, |checker, file| {
         let checker_id = std::ptr::from_ref(&*checker) as usize;
         let mut cache = caches.lock().unwrap_or_else(PoisonError::into_inner).remove(&checker_id).unwrap_or_default();
-        let context =
-            extract::FileContext { root: &loaded.root, public, outside: loaded.outside, own_module: &own_module };
+        let context = extract::FileContext {
+            root: &loaded.root,
+            public,
+            outside: loaded.outside,
+            own_module: &own_module,
+            files: &loaded.files,
+        };
         let facts = extract::file_facts(&context, checker, file, &mut cache);
         caches.lock().unwrap_or_else(PoisonError::into_inner).insert(checker_id, cache);
         let file_errors = if diagnostics == Diagnostics::Collect {
@@ -241,6 +246,7 @@ fn keep_project_evidence(facts: &mut facts::FileFacts, project: &BTreeSet<String
         instantiations: all.instantiations.into_iter().filter(|new| in_project(&new.target)).collect(),
         import_bindings: all.import_bindings.into_iter().filter(|binding| in_project(&binding.target)).collect(),
         structural_reads: all.structural_reads,
+        untyped_reads: all.untyped_reads,
         name_compares: all.name_compares,
         fake_timers: all.fake_timers,
         date_mocked: all.date_mocked,
